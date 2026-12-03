@@ -36,6 +36,19 @@ To add a second Mac: start the scheduler with `--host 0.0.0.0`, copy
 `~/.sparepool/token` to the same path on the other Mac, and run
 `python3 -m sparepool agent --scheduler http://<first-mac>:7878` there.
 
+## Run a test suite through it
+
+```sh
+python3 -m sparepool pytest --cwd ~/code/myproject --python ~/code/myproject/.venv/bin/python --wait
+```
+
+This cuts the suite into pieces by test file. Short files are grouped so a
+piece lasts about a minute (`--target-s`), because every piece pays to start
+Python and load the project again; a file longer than that is a piece by
+itself. Give `--junit report.xml` from an earlier run so it knows how long
+each file takes. The summary shows what failed, the slowest pieces and how
+much memory each piece held.
+
 ## How it is laid out
 
 Each file is one part, and each part can be replaced without touching the rest.

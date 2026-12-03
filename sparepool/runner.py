@@ -40,6 +40,7 @@ class Piece:
         self.background = background
         self.paused = False
         self.paused_s = 0.0
+        self.peak_gb = 0.0                    # the most memory it was seen holding
         self._paused_at = None
         self._out = tempfile.NamedTemporaryFile(prefix="sparepool-", suffix=".out", delete=False)
         cmd = ["/bin/sh", "-c", info["cmd"]]
@@ -61,11 +62,17 @@ class Piece:
         """Exit code if it has finished, else None."""
         return self.proc.poll()
 
+    def ran_s(self):
+        """Seconds it has actually been running: time frozen does not count."""
+        frozen = self.paused_s + (time.time() - self._paused_at if self._paused_at else 0.0)
+        return time.time() - self.started - frozen
+
     def used_gb(self, usage):
         return usage.get(self.pgid, ([], 0.0))[1]
 
     def view(self, usage):
         """What the rules in policy.py are shown about this piece."""
+        self.peak_gb = max(self.peak_gb, self.used_gb(usage))
         paused_now_s = time.time() - self._paused_at if self._paused_at else 0.0
         paused_s = self.paused_s + paused_now_s
         return {

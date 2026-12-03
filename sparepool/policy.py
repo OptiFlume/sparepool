@@ -146,7 +146,8 @@ def offer(reading, machine, running):
     away = owner_is_away(reading)
     promised = sum(max(0.0, p["need_gb"] - p["used_gb"]) for p in running)
     idle = sum(1 - b for b in reading["busy"])
-    cores = idle - settings["spare_cores"]
+    # A piece started seconds ago is not yet visible in how busy the cores are.
+    cores = idle - settings["spare_cores"] - sum(p["need_cores"] for p in running if p["running_s"] < 10)
     if not away:
         # While the owner works, pieces run at background priority, which
         # macOS keeps on the efficiency cores: offer no more than those.

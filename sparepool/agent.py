@@ -41,8 +41,8 @@ class Agent:
     def _report(self, piece, outcome, exit_code=None, note=""):
         self.pieces.remove(piece)
         self._outbox.append((piece.info["id"], outcome, {
-            "exit_code": exit_code, "note": note, "output": piece.tail(),
-            "seconds": round(time.time() - piece.started - piece.paused_s, 1)}))
+            "exit_code": exit_code, "note": note, "output": piece.tail(), "peak_gb": round(piece.peak_gb, 2),
+            "seconds": round(piece.ran_s(), 1)}))
         piece.cleanup()
         self.log(piece.info["id"], outcome, note)
         self._flush()
@@ -65,6 +65,9 @@ class Agent:
             elif p.used_gb(usage) > p.info["need_gb"] * policy.settings["over_memory"] + 0.25:
                 p.stop()
                 self._report(p, "failed", note="used more memory than it asked for")
+            elif p.info.get("limit_s") and p.ran_s() > p.info["limit_s"]:
+                p.stop()                          # a piece that hangs must not hold its slot for ever
+                self._report(p, "failed", note="ran past its time limit of %d s" % p.info["limit_s"])
             else:
                 try:
                     if not self.client.beat(self.name, p.info["id"]):
@@ -111,13 +114,19 @@ class Agent:
 
     def _ask_for_work(self, reading, views, away):
         offer = policy.offer(reading, self.machine, views)
-        try:
-            info = self.client.pull(self.name, offer, self.machine)   # also tells the scheduler we are here
-        except OSError:
-            return
-        if info:
+        while len(self.pieces) < self.max_pieces:
+            try:
+                info = self.client.pull(self.name, offer, self.machine)   # also tells the scheduler we are here
+            except OSError:
+                return
+            if not info:
+                return
             self.pieces.append(runner.Piece(info, background=not away))
             self.log(info["id"], "started", "(%s GB, %s cores)" % (info["need_gb"], info["need_cores"]))
+            # What this piece was promised is no longer on offer.
+            offer = dict(offer, gb=round(offer["gb"] - info["need_gb"], 2), cores=offer["cores"] - info["need_cores"])
+            if offer["gb"] <= 0 or offer["cores"] <= 0:
+                return
 
     # --- running until told to stop -----------------------------------
 
@@ -131,9 +140,18 @@ class Agent:
                     self.step()
                 except Exception as e:            # one bad tick never takes the agent down
                     self.log("tick skipped:", repr(e))
-                self._halt.wait(max(0.2, self.tick_s - (time.time() - began)))
+                self._wait(max(0.2, self.tick_s - (time.time() - began)))
         finally:
             self.shutdown()
+
+    def _wait(self, seconds):
+        """Until the next tick, or sooner if a piece finishes: its room should not sit empty."""
+        deadline = time.time() + seconds
+        self._halt.wait(0.2)
+        while not self._halt.is_set() and time.time() < deadline:
+            if any(p.poll() is not None for p in self.pieces):
+                return
+            self._halt.wait(0.25)
 
     def halt(self):
         self._halt.set()

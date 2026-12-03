@@ -121,6 +121,33 @@ class EndToEnd(unittest.TestCase):
         time.sleep(0.7)
         self.until_done(a, job)
 
+    def test_a_mac_with_room_takes_several_pieces_at_once(self):
+        job = self.pool.client.submit("many", [{"cmd": "sleep 1; echo %d" % i} for i in range(6)])
+        a = self.agent(max_pieces=4)
+        a.step()
+        self.assertEqual(len(a.pieces), 4)                                 # up to its limit, in one look
+        state = self.until_done(a, job)
+        self.assertEqual(state["counts"], {"ok": 6})
+
+    def test_it_takes_no_more_than_it_has_room_for(self):
+        self.pool.client.submit("big", [{"cmd": "sleep 30", "need_gb": 4} for _ in range(4)])
+        a = self.agent(max_pieces=4)                                       # this Mac can lend 9.45 GB
+        a.step()
+        self.assertEqual(len(a.pieces), 2)
+
+    def test_the_most_memory_a_piece_held_is_reported(self):
+        hog = "/usr/bin/python3 -c \"x = b'x' * (200 * 2**20); import time; time.sleep(1.5)\""
+        job = self.pool.client.submit("hog", [{"cmd": hog}])
+        piece = self.until_done(self.agent(), job)["pieces"][0]
+        self.assertEqual(piece["state"], "ok")
+        self.assertGreater(piece["peak_gb"], 0.15)
+
+    def test_a_piece_that_hangs_is_ended_at_its_time_limit(self):
+        job = self.pool.client.submit("hung", [{"cmd": "sleep 30", "limit_s": 0.5}])
+        piece = self.until_done(self.agent(), job)["pieces"][0]
+        self.assertEqual(piece["state"], "failed")
+        self.assertIn("time limit", piece["note"])
+
     def test_stopping_the_agent_hands_its_work_back(self):
         job = self.pool.client.submit("one", [{"cmd": "sleep 30"}])
         a = self.agent()

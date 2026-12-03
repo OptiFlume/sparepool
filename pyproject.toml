@@ -13,4 +13,4 @@ dependencies = []
 sparepool = "sparepool.cli:main"
 
 [tool.setuptools]
-packages = ["sparepool"]
+packages = ["sparepool", "sparepool.adapters"]

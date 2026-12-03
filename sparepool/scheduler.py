@@ -19,11 +19,12 @@ create table if not exists jobs (id text primary key, name text, created real);
 create table if not exists pieces (
   id text primary key, job text, idx integer,
   cmd text, cwd text, need_gb real, need_cores integer, est_s real,
+  limit_s real,                  -- stopped as failed after running this long; null = no limit
   state text,                    -- waiting, running, ok, failed
   agent text, lease_until real,
   cut_offs integer default 0,    -- times a Mac took its room back mid-run
   lost integer default 0,        -- times a Mac went silent mid-run
-  exit_code integer, seconds real, output text, note text);
+  exit_code integer, seconds real, peak_gb real, output text, note text);
 create table if not exists agents (name text primary key, seen real, offer text, machine text);
 """
 DONE = ("ok", "failed")
@@ -38,21 +39,24 @@ class Store:
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self._db.row_factory = sqlite3.Row
         self._db.executescript(SCHEMA)
+        if "limit_s" not in {row[1] for row in self._db.execute("pragma table_info(pieces)")}:
+            self._db.execute("alter table pieces add column limit_s real")     # a pool file from before limits
 
     def _rows(self, sql, args=()):
         return [dict(r) for r in self._db.execute(sql, args)]
 
     def add_job(self, name, pieces):
-        """`pieces` is a list of {"cmd", and optionally "cwd", "need_gb", "need_cores", "est_s"}."""
+        """`pieces` is a list of {"cmd", and optionally "cwd", "need_gb", "need_cores", "est_s", "limit_s"}."""
         job = uuid.uuid4().hex[:8]
         with self._lock:
             self._db.execute("insert into jobs values (?,?,?)", (job, name, time.time()))
             for i, p in enumerate(pieces):
                 self._db.execute(
-                    "insert into pieces (id, job, idx, cmd, cwd, need_gb, need_cores, est_s, state)"
-                    " values (?,?,?,?,?,?,?,?, 'waiting')",
+                    "insert into pieces (id, job, idx, cmd, cwd, need_gb, need_cores, est_s, limit_s, state)"
+                    " values (?,?,?,?,?,?,?,?,?, 'waiting')",
                     ("%s-%d" % (job, i), job, i, p["cmd"], p.get("cwd"),
-                     float(p.get("need_gb", 1)), int(p.get("need_cores", 1)), float(p.get("est_s", 60))))
+                     float(p.get("need_gb", 1)), int(p.get("need_cores", 1)), float(p.get("est_s", 60)),
+                     float(p["limit_s"]) if p.get("limit_s") else None))
         return job
 
     def _reclaim(self, now):
@@ -83,7 +87,7 @@ class Store:
                 (time.time() + self.lease_s, piece_id, agent))
             return done.rowcount == 1
 
-    def finish(self, agent, piece_id, outcome, exit_code=None, seconds=None, output="", note=""):
+    def finish(self, agent, piece_id, outcome, exit_code=None, seconds=None, output="", note="", peak_gb=None):
         """outcome: "ok", "failed", or "cut_off" (the Mac took its room back; run it again)."""
         with self._lock:
             rows = self._rows("select * from pieces where id=? and agent=? and state='running'", (piece_id, agent))
@@ -96,8 +100,8 @@ class Store:
             if outcome == "cut_off":
                 outcome, note = "failed", "cut off %d times; no Mac kept room for it" % (rows[0]["cut_offs"] + 1)
             self._db.execute(
-                "update pieces set state=?, exit_code=?, seconds=?, output=?, note=? where id=?",
-                ("ok" if outcome == "ok" else "failed", exit_code, seconds, output, note, piece_id))
+                "update pieces set state=?, exit_code=?, seconds=?, peak_gb=?, output=?, note=? where id=?",
+                ("ok" if outcome == "ok" else "failed", exit_code, seconds, peak_gb, output, note, piece_id))
             return True
 
     def job(self, job_id):
@@ -168,7 +172,7 @@ def make_server(store, host="127.0.0.1", port=7878, token=""):
                 if self.path == "/done":
                     return self._reply(200, {"taken": store.finish(
                         body["agent"], body["piece"], body["outcome"], body.get("exit_code"),
-                        body.get("seconds"), body.get("output", ""), body.get("note", ""))})
+                        body.get("seconds"), body.get("output", ""), body.get("note", ""), body.get("peak_gb"))})
             except (KeyError, ValueError, TypeError) as e:
                 return self._reply(400, {"error": "bad request: %r" % (e,)})
             self._reply(404, {"error": "no such path"})

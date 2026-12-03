@@ -3,6 +3,7 @@
     sparepool serve                  run the scheduler on this Mac
     sparepool agent                  lend this Mac's spare room to a scheduler
     sparepool submit --cmd "..."     give the pool a job (one --cmd per piece)
+    sparepool pytest --cwd DIR       give the pool a test suite, cut into pieces
     sparepool status [JOB]           what the pool, or one job, is doing
     sparepool capacity               what this Mac could lend right now
     sparepool config [name=value]    show or change this Mac's rules
@@ -11,12 +12,14 @@ import argparse
 import json
 import os
 import secrets
+import shlex
 import signal
 import sys
 import time
 import urllib.error
 
 from . import capacity, policy
+from .adapters import pytest as pytest_adapter
 from .agent import Agent
 from .client import Client
 from .scheduler import Store, make_server
@@ -59,8 +62,45 @@ def agent(a):
     ag.run()
 
 
+def _counts(job):
+    return ", ".join("%d %s" % (n, s) for s, n in sorted(job["counts"].items()))
+
+
+def _wait(client, job, every_s=2.0, say_every_s=30.0):
+    """Wait for a job, saying how it stands now and then. Returns (final state, seconds waited)."""
+    began = said = time.time()
+    while True:
+        state = client.job(job)
+        if state["done"]:
+            return state, time.time() - began
+        if time.time() - said >= say_every_s:
+            said = time.time()
+            print("  %4d s: %s" % (said - began, _counts(state)), flush=True)
+        time.sleep(every_s)
+
+
+def _print_summary(job, wall_s):
+    """A large job in a few lines: totals, what failed, what was slow or big."""
+    pieces = job["pieces"]
+    ran = [p for p in pieces if p["seconds"] is not None]
+    print("job %s %s: %s" % (job["id"], job["name"], _counts(job)))
+    print("  wall time %.0f s; work done %.0f s; cut off %d times; lost %d times" % (
+        wall_s, sum(p["seconds"] for p in ran), sum(p["cut_offs"] for p in pieces), sum(p["lost"] for p in pieces)))
+    peaks = sorted((p["peak_gb"] or 0.0 for p in ran), reverse=True)
+    if peaks:
+        print("  memory per piece: most %.2f GB, typical %.2f GB" % (peaks[0], peaks[len(peaks) // 2]))
+    for p in sorted(ran, key=lambda p: -p["seconds"])[:5]:
+        print("  slow: %5.0f s  %.2f GB  %s" % (p["seconds"], p["peak_gb"] or 0.0, " ".join(pytest_adapter.files_of(p)) or p["cmd"][:60]))
+    for p in pieces:
+        if p["state"] == "failed":
+            print("  FAILED %s (%s) %s" % (" ".join(pytest_adapter.files_of(p)) or p["cmd"][:60],
+                                          "exit %s" % p["exit_code"] if p["exit_code"] is not None else "no exit code", p["note"] or ""))
+            for line in (p["output"] or "").strip().splitlines()[-6:]:
+                print("      " + line)
+
+
 def _print_job(job):
-    print("job %s %s: %s" % (job["id"], job["name"], ", ".join("%d %s" % (n, s) for s, n in sorted(job["counts"].items()))))
+    print("job %s %s: %s" % (job["id"], job["name"], _counts(job)))
     for p in job["pieces"]:
         extra = []
         if p["agent"]:
@@ -83,18 +123,36 @@ def submit(a):
         name, pieces = spec.get("name", a.name), spec["pieces"]
     else:
         name = a.name
-        pieces = [{"cmd": c, "cwd": a.cwd, "need_gb": a.need_gb, "need_cores": a.cores, "est_s": a.est_s} for c in a.cmd]
+        pieces = [{"cmd": c, "cwd": a.cwd, "need_gb": a.need_gb, "need_cores": a.cores, "est_s": a.est_s,
+                   "limit_s": a.limit_s} for c in a.cmd]
     if not pieces:
         sys.exit("Nothing to run: give --cmd once per piece, or a job file.")
     job = client.submit(name, pieces)
     print(job)
     if a.wait:
-        while True:
-            state = client.job(job)
-            if state["done"]:
-                _print_job(state)
-                return 0 if state["counts"].get("failed", 0) == 0 else 1
-            time.sleep(2)
+        state, _ = _wait(client, job)
+        _print_job(state)
+        return 0 if state["counts"].get("failed", 0) == 0 else 1
+
+
+def run_pytest(a):
+    client = Client(a.scheduler, _token())
+    cwd = os.path.abspath(a.cwd)
+    files = pytest_adapter.find_files(cwd, a.paths or ["tests"])
+    if not files:
+        sys.exit("No test files (test_*.py) under %s in %s." % (", ".join(a.paths or ["tests"]), cwd))
+    seconds = pytest_adapter.seconds_from_junit(a.junit, cwd) if a.junit else {}
+    seconds.update(pytest_adapter.recall(HOME, cwd))             # our own runs know better than an old report
+    pieces = pytest_adapter.pieces(cwd, a.python, files, seconds, a.target_s, a.need_gb, a.cores,
+                                   shlex.split(a.pytest_args), a.limit_s)
+    job = client.submit(a.name or "pytest " + os.path.basename(cwd), pieces)
+    print("%s: %d test files in %d pieces, %d with a known time (expected work %.0f s)" % (
+        job, len(files), len(pieces), sum(1 for f in files if f in seconds), sum(p["est_s"] for p in pieces)), flush=True)
+    if a.wait:
+        state, wall_s = _wait(client, job)
+        _print_summary(state, wall_s)
+        print("  remembered how long %d files took" % pytest_adapter.remember(HOME, cwd, state))
+        return 0 if state["counts"].get("failed", 0) == 0 else 1
 
 
 def status(a):
@@ -172,8 +230,26 @@ def main(argv=None):
     p.add_argument("--need-gb", type=float, default=1.0)
     p.add_argument("--cores", type=int, default=1)
     p.add_argument("--est-s", type=float, default=60, help="roughly how long one piece takes")
+    p.add_argument("--limit-s", type=float, default=0, help="stop a piece as failed after this long (0: no limit)")
     p.add_argument("--wait", action="store_true", help="wait for the job and print how it went")
     p.set_defaults(run=submit)
+
+    p = sub.add_parser("pytest", help="give the pool a test suite, cut into pieces")
+    p.add_argument("paths", nargs="*", help="test folders or files, relative to --cwd (default: tests)")
+    p.add_argument("--cwd", default=".", help="the project folder (must exist on every Mac that runs a piece)")
+    p.add_argument("--python", default="python3", help="the Python that has pytest and the project's libraries")
+    p.add_argument("--pytest-args", default="", help='extra arguments for every piece, e.g. "--timeout=600"')
+    p.add_argument("--junit", help="junit.xml from an earlier run, for how long each file takes")
+    p.add_argument("--target-s", type=float, default=60,
+                   help="group short test files into pieces about this long (0: one file per piece)")
+    p.add_argument("--limit-s", type=float, default=0,
+                   help="stop a piece as hung after this long (0: five times its expected length, at least 600)")
+    p.add_argument("--need-gb", type=float, default=1.0)
+    p.add_argument("--cores", type=int, default=1)
+    p.add_argument("--scheduler", default=URL)
+    p.add_argument("--name")
+    p.add_argument("--wait", action="store_true", help="wait for the job and print how it went")
+    p.set_defaults(run=run_pytest)
 
     p = sub.add_parser("status", help="what the pool, or one job, is doing")
     p.add_argument("job", nargs="?")
