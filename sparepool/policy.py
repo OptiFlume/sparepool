@@ -1,0 +1,228 @@
+"""The rules.
+
+Every judgement sparepool makes about someone's Mac is in this one file: how
+much counts as spare, what to offer, which piece of work goes where, and when
+to give the room back.
+
+Each Mac's owner can change them without touching code. The numbers, and the
+choice of give-back rule, are settings: `sparepool config` shows them,
+`sparepool config give_back=patient` changes one, and a running agent picks
+the change up within seconds. Settings belong to the Mac they are set on.
+"""
+import json
+import os
+
+DEFAULTS = {
+    "cache_share": 0.5,       # share of the file cache counted as lendable
+    "reserve_share": 0.10,    # share of the machine's memory always kept for the owner
+    "reserve_min_gb": 1.0,    # and never less than this
+    "away_after_s": 300.0,    # seconds without a key press or mouse move before the owner counts as away
+    "spare_cores": 1,         # cores never offered
+    "over_memory": 1.5,       # a piece using this many times what it asked for is stopped as failed
+    "give_back": "cautious",  # which give-back rule this Mac follows (see GIVE_BACK below)
+    "pause_limit_s": 120.0,   # a piece frozen longer than this is stopped
+    "cool_down_s": 60.0,      # after giving room back, wait this long before asking for more work
+}
+settings = dict(DEFAULTS)
+_source = {"path": None, "stamp": None}
+
+
+# --- settings -----------------------------------------------------------
+
+def _checked(changes):
+    """The changes with their values made the right kind, or ValueError naming what is wrong."""
+    out = {}
+    for name, value in changes.items():
+        if name not in DEFAULTS:
+            raise ValueError("unknown setting %r (known: %s)" % (name, ", ".join(sorted(DEFAULTS))))
+        if name == "give_back":
+            if value not in GIVE_BACK:
+                raise ValueError("unknown give-back rule %r (known: %s)" % (value, ", ".join(sorted(GIVE_BACK))))
+            out[name] = value
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            raise ValueError("%s must be a number, not %r" % (name, value))
+        if number < 0:
+            raise ValueError("%s cannot be negative" % name)
+        out[name] = int(number) if isinstance(DEFAULTS[name], int) else number
+    return out
+
+
+def configure(**changes):
+    """Change settings for this process. A bad name or value is refused and nothing changes."""
+    settings.update(_checked(changes))
+
+
+def reset():
+    """Back to the defaults, following no file."""
+    settings.clear()
+    settings.update(DEFAULTS)
+    _source.update(path=None, stamp=None)
+
+
+def follow(path):
+    """Take settings from this JSON file, now and whenever it changes (see refresh)."""
+    _source.update(path=path, stamp=None)
+    return refresh()
+
+
+def refresh():
+    """Re-read the settings file if it changed.
+
+    Returns a line saying what changed, or "" if nothing did. A file that
+    cannot be used is reported in that line and leaves the settings as they were.
+    """
+    path = _source["path"]
+    if not path:
+        return ""
+    try:
+        stamp = os.stat(path).st_mtime_ns
+    except OSError:
+        stamp = 0                                      # no file means the defaults
+    if stamp == _source["stamp"]:
+        return ""
+    _source["stamp"] = stamp
+    before = dict(settings)
+    try:
+        wanted = {}
+        if stamp:
+            with open(path) as f:
+                wanted = json.load(f)
+            if not isinstance(wanted, dict):
+                raise ValueError("it must hold one JSON object")
+        fresh = dict(DEFAULTS, **_checked(wanted))
+    except (OSError, ValueError) as e:
+        return "settings file %s ignored: %s" % (path, e)
+    settings.clear()
+    settings.update(fresh)
+    return ", ".join("%s=%s" % (k, settings[k]) for k in DEFAULTS if settings[k] != before[k])
+
+
+def save(path, changes):
+    """Write changes into the settings file, keeping what it already holds. Bad changes are refused."""
+    checked = _checked(changes)
+    held = {}
+    if os.path.exists(path):
+        with open(path) as f:
+            held = json.load(f)
+    held.update(checked)
+    with open(path, "w") as f:
+        json.dump(held, f, indent=2)
+        f.write("\n")
+
+
+# --- what is spare ------------------------------------------------------
+
+def headroom_gb(reading):
+    """Memory beyond the owner's reserve, in GB. Negative means the reserve is being eaten."""
+    m = reading["mem_gb"]
+    total = m["free"] + m["active"] + m["inactive"] + m["speculative"] + m["wired"] + m["compressor"]
+    cache = m["file_backed"] + m["purgeable"]          # what Activity Monitor calls Cached Files
+    reserve = max(settings["reserve_min_gb"], settings["reserve_share"] * total)
+    return m["free"] + settings["cache_share"] * cache - reserve
+
+
+def lendable_gb(reading):
+    """How many GB could be lent right now without the owner noticing."""
+    if reading["pressure"] > 1:                        # the Mac is already short
+        return 0.0
+    return max(0.0, headroom_gb(reading))
+
+
+def owner_is_away(reading):
+    idle = reading.get("idle_s")
+    return idle is not None and idle >= settings["away_after_s"]
+
+
+def offer(reading, machine, running):
+    """What this Mac can take on now, on top of the pieces it already runs.
+
+    `running` is a list of piece views (see should_yield). A piece that has
+    just started has not taken its memory yet, so what it was promised is held
+    back from the offer.
+    """
+    away = owner_is_away(reading)
+    promised = sum(max(0.0, p["need_gb"] - p["used_gb"]) for p in running)
+    idle = sum(1 - b for b in reading["busy"])
+    cores = idle - settings["spare_cores"]
+    if not away:
+        # While the owner works, pieces run at background priority, which
+        # macOS keeps on the efficiency cores: offer no more than those.
+        cores = min(cores, (machine.get("efficiency_cores") or 2) - sum(p["need_cores"] for p in running))
+    return {"gb": round(max(0.0, lendable_gb(reading) - promised), 2), "cores": max(0, int(cores)), "away": away}
+
+
+# --- when to give room back ----------------------------------------------
+
+def _frozen_too_long(running):
+    return any(p["paused"] and p["paused_now_s"] > settings["pause_limit_s"] for p in running)
+
+
+def cautious(reading, running):
+    """The owner comes first: stop as soon as the memory kept for them is touched."""
+    if reading["pressure"] >= 4 or headroom_gb(reading) < 0:
+        return "stop"                                  # memory is short: only stopping gives it back
+    if _frozen_too_long(running):
+        return "stop"                                  # a frozen piece still holds memory
+    if reading["pressure"] == 2:
+        return "pause"
+    return "keep"
+
+
+def patient(reading, running):
+    """The work comes first: stop only when macOS itself says memory is critical."""
+    if reading["pressure"] >= 4 or _frozen_too_long(running):
+        return "stop"
+    if reading["pressure"] == 2:
+        return "pause"
+    return "keep"
+
+
+# The give-back rules a Mac's owner can choose between. To add one, write a
+# function like the two above and name it here.
+GIVE_BACK = {"cautious": cautious, "patient": patient}
+
+
+def should_yield(reading, running):
+    """Decide, every few seconds, whether running work must give room back.
+
+    Follows whichever rule the `give_back` setting names. Every rule is shown
+    the same two things.
+
+    `reading` is the Mac right now (capacity.Meter.read):
+      reading["pressure"]     1 normal, 2 warning, 4 critical
+      reading["idle_s"]       seconds since the owner last touched the Mac
+      reading["busy"]         how busy each core is, 0 to 1
+      headroom_gb(reading)    GB beyond the owner's reserve; negative = eating into it
+      owner_is_away(reading)  True or False
+
+    `running` is the pieces on this Mac, each a dict:
+      "need_gb", "need_cores"   what it asked for
+      "used_gb"                 what it holds now
+      "running_s"               seconds since it started
+      "paused"                  whether it is frozen now
+      "paused_now_s"            how long this freeze has lasted
+      "paused_s"                all its time frozen, this freeze included
+
+    And every rule answers one of:
+      "keep"    carry on (frozen pieces are woken)
+      "pause"   freeze every piece: the processor comes back at once, the memory does not
+      "stop"    end the newest piece: its memory comes back, its work is lost and
+                the scheduler runs it again elsewhere. Asked again a few seconds
+                later, so a Mac sheds one piece at a time.
+    """
+    return GIVE_BACK[settings["give_back"]](reading, running)
+
+
+# --- which piece goes where (scheduler side) -----------------------------
+
+def choose(waiting, offer):
+    """Which waiting piece goes to a Mac making this offer.
+
+    The longest piece that fits goes first, so the short ones are left to fill
+    the gaps at the end. Return None when nothing fits.
+    """
+    fits = [p for p in waiting if p["need_gb"] <= offer["gb"] and p["need_cores"] <= offer["cores"]]
+    return max(fits, key=lambda p: p["est_s"]) if fits else None

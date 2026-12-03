@@ -1,0 +1,48 @@
+"""Stand-ins the tests share: a Mac whose readings are scripted, and a simple give-back rule."""
+import threading
+
+from sparepool.client import Client
+from sparepool.scheduler import Store, make_server
+
+MACHINE = {"model": "TestMac", "memory_gb": 16, "cores": 8, "efficiency_cores": 4}
+
+
+def reading(pressure=1, idle_s=1000, free=10.0):
+    """A quiet 16 GB Mac whose owner is away, unless told otherwise.
+
+    The kinds of memory add up to 16 GB whatever `free` is, so the owner's
+    reserve is 1.6 GB and headroom is `free` minus 0.55.
+    """
+    return {"t": 0, "idle_s": idle_s, "pressure": pressure, "busy": [0.0] * 8,
+            "mem_gb": {"free": free, "speculative": 0.2, "inactive": 2.0, "active": 12.0 - free, "wired": 1.5,
+                       "purgeable": 0.1, "file_backed": 2.0, "compressor": 0.3}}
+
+
+class ScriptedMeter:
+    """Plays back the readings it is given, then stays quiet."""
+
+    def __init__(self, *readings):
+        self.readings = list(readings)
+
+    def read(self):
+        return self.readings.pop(0) if self.readings else reading()
+
+
+def simple_rule(r, running):
+    """Stop on critical pressure, freeze on a warning, else carry on."""
+    return "stop" if r["pressure"] >= 4 else "pause" if r["pressure"] == 2 else "keep"
+
+
+class Pool:
+    """A real scheduler on a free local port, for the length of one test."""
+
+    def __init__(self, **store_args):
+        self.store = Store(**store_args)
+        self.server = make_server(self.store, "127.0.0.1", 0, "test-token")
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.client = Client("http://127.0.0.1:%d" % self.server.server_address[1], "test-token")
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
