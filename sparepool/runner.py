@@ -1,41 +1,27 @@
-"""Hold one piece of work on this Mac: start it, watch it, slow it, freeze it, end it.
+"""Hold one piece of work on this machine: start it, watch it, slow it, freeze it, end it.
 
-This first box is a plain process group. It keeps a piece from getting in the
+The box (hosts/) is a group of processes. It keeps a piece from getting in the
 owner's way; it does not keep a piece from reading the owner's files. That is
-fine for work you wrote, on Macs you own, and for nothing else. A stronger box
-(a virtual machine) would replace this file and nothing around it: the agent
-only uses the methods of Piece.
+fine for work you wrote, on machines you own, and for nothing else. A stronger
+box (a separate user, a virtual machine) would replace the box and nothing
+around it: the agent only uses the methods of Piece.
 """
 import os
-import signal
-import subprocess
 import tempfile
 import time
 
-TASKPOLICY = "/usr/sbin/taskpolicy"
+from .hosts import need
 
 
-def group_usage():
-    """Every process group on this Mac: {group id: (process ids, memory in GB)}.
-
-    One `ps` call serves all the pieces an agent is running.
-    """
-    groups = {}
-    out = subprocess.run(["ps", "-axo", "pid=,pgid=,rss="], capture_output=True, text=True).stdout
-    for line in out.splitlines():
-        parts = line.split()
-        if len(parts) != 3:
-            continue
-        pid, pgid, rss_kb = (int(x) for x in parts)
-        pids, gb = groups.get(pgid, ([], 0.0))
-        groups[pgid] = (pids + [pid], gb + rss_kb / 2**20)
-    return groups
+def usage(pieces):
+    """{piece's box: (process ids, memory in GB)}. One look serves all the pieces an agent runs."""
+    return need().usage([p.box for p in pieces])
 
 
 class Piece:
-    """One piece of work, running as its own process group."""
+    """One piece of work, running as its own group of processes."""
 
-    def __init__(self, info, background=True):
+    def __init__(self, info, background=True, env=None):
         self.info = info                      # what the scheduler sent: id, cmd, need_gb, need_cores, ...
         self.background = background
         self.paused = False
@@ -43,32 +29,26 @@ class Piece:
         self.peak_gb = 0.0                    # the most memory it was seen holding
         self._paused_at = None
         self._out = tempfile.NamedTemporaryFile(prefix="sparepool-", suffix=".out", delete=False)
-        cmd = ["/bin/sh", "-c", info["cmd"]]
-        if background:
-            # Background priority: macOS keeps the work on the efficiency
-            # cores and behind everything the owner is doing.
-            cmd = [TASKPOLICY, "-b"] + cmd
-        self.proc = subprocess.Popen(
-            cmd, cwd=info.get("cwd") or None, stdin=subprocess.DEVNULL,
-            stdout=self._out, stderr=subprocess.STDOUT,
-            start_new_session=True,           # its own group, so one signal reaches all of it
-        )
-        self.pgid = self.proc.pid
+        self.box = need().Box(info["cmd"], cwd=info.get("cwd"), env=dict(os.environ, **env) if env else None,
+                              background=background, out=self._out)
         self.started = time.time()
 
     # --- watching -----------------------------------------------------
 
     def poll(self):
         """Exit code if it has finished, else None."""
-        return self.proc.poll()
+        return self.box.poll()
 
     def ran_s(self):
         """Seconds it has actually been running: time frozen does not count."""
         frozen = self.paused_s + (time.time() - self._paused_at if self._paused_at else 0.0)
         return time.time() - self.started - frozen
 
+    def pids(self, usage):
+        return usage.get(self.box, ([], 0.0))[0]
+
     def used_gb(self, usage):
-        return usage.get(self.pgid, ([], 0.0))[1]
+        return usage.get(self.box, ([], 0.0))[1]
 
     def view(self, usage):
         """What the rules in policy.py are shown about this piece."""
@@ -79,6 +59,7 @@ class Piece:
             "id": self.info["id"], "need_gb": self.info["need_gb"], "need_cores": self.info["need_cores"],
             "used_gb": round(self.used_gb(usage), 3), "running_s": round(time.time() - self.started, 1),
             "paused": self.paused, "paused_now_s": round(paused_now_s, 1), "paused_s": round(paused_s, 1),
+            "full_speed": bool(self.info.get("full_speed")),
         }
 
     def tail(self, limit=4000):
@@ -93,21 +74,15 @@ class Piece:
 
     # --- giving room back ---------------------------------------------
 
-    def _signal(self, sig):
-        try:
-            os.killpg(self.pgid, sig)
-        except (ProcessLookupError, PermissionError):
-            pass
-
     def pause(self):
         """Freeze it: the processor comes back at once, the memory stays held."""
         if not self.paused:
-            self._signal(signal.SIGSTOP)
+            self.box.pause()
             self.paused, self._paused_at = True, time.time()
 
     def resume(self):
         if self.paused:
-            self._signal(signal.SIGCONT)
+            self.box.resume()
             self.paused_s += time.time() - self._paused_at
             self.paused, self._paused_at = False, None
 
@@ -115,27 +90,21 @@ class Piece:
         """Move a running piece behind the owner's work, or back out when they leave."""
         if background == self.background:
             return
-        for pid in usage.get(self.pgid, ([], 0.0))[0]:
-            subprocess.run([TASKPOLICY, "-b" if background else "-B", "-p", str(pid)],
-                           capture_output=True)
+        self.box.set_background(background, self.pids(usage))
         self.background = background
 
     def stop(self, grace_s=2.0):
         """End it and everything it started. Its memory comes back; its work is lost."""
-        self._signal(signal.SIGCONT)          # a frozen process cannot hear a polite request
-        self._signal(signal.SIGTERM)
+        self.box.terminate()
         deadline = time.time() + grace_s
-        while time.time() < deadline and self.proc.poll() is None:
+        while time.time() < deadline and self.box.poll() is None:
             time.sleep(0.05)
-        self._signal(signal.SIGKILL)
-        try:
-            self.proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
+        self.box.kill()
+        self.box.wait(5)
 
     def cleanup(self):
         """After it has finished or been stopped: no stragglers, no temp file."""
-        self._signal(signal.SIGKILL)
+        self.box.close()
         try:
             self._out.close()
             os.unlink(self._out.name)

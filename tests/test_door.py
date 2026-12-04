@@ -1,0 +1,127 @@
+"""The encrypted door, and joining through the real commands."""
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+
+from sparepool import door
+from sparepool.client import Client
+from sparepool.scheduler import Store, make_server
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+class Door(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.server = make_server(Store(), "127.0.0.1", 0, "owner")
+        self.server.socket = door.server_context(self.home).wrap_socket(
+            self.server.socket, server_side=True, do_handshake_on_connect=False)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.url = "https://127.0.0.1:%d" % self.server.server_address[1]
+        self.cert = door.cert_paths(self.home)[0]
+
+    def test_the_pinned_certificate_opens_it_and_no_other(self):
+        self.assertIn("agents", Client(self.url, "owner", self.cert).status())
+        stranger = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, stranger, True)
+        with self.assertRaises(urllib.error.URLError):
+            Client(self.url, "owner", door.ensure_cert(stranger)[0]).status()
+
+    def test_a_join_code_pins_the_right_scheduler_only(self):
+        fp = door.fingerprint(open(self.cert).read())
+        code = door.make_code(self.url, "air", "secret", fp)
+        self.assertEqual(door.read_code(code), {"u": self.url, "n": "air", "k": "secret", "f": fp})
+        pin = os.path.join(self.home, "pin.pem")
+        door.fetch_and_pin(self.url, fp, pin)
+        self.assertEqual(door.fingerprint(open(pin).read()), fp)
+        with self.assertRaises(ValueError):
+            door.fetch_and_pin(self.url, "0" * 64, pin)
+        with self.assertRaises(ValueError):
+            door.read_code(code[:-6])
+        with self.assertRaises(ValueError):
+            door.read_code("hello")
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class JoinThroughTheCommands(unittest.TestCase):
+    """A scheduler and a second machine, each with its own home, driven only by `sparepool ...` commands."""
+
+    def run_cmd(self, home, *args, check=True):
+        env = dict(os.environ, SPAREPOOL_HOME=home, PYTHONPATH=ROOT)
+        env.pop("SPAREPOOL_TOKEN", None)
+        done = subprocess.run([sys.executable, "-m", "sparepool"] + list(args), env=env,
+                              capture_output=True, text=True, timeout=60)
+        if check and done.returncode != 0:
+            self.fail("sparepool %s failed:\n%s%s" % (" ".join(args), done.stdout, done.stderr))
+        return done
+
+    def start(self, home, *args):
+        env = dict(os.environ, SPAREPOOL_HOME=home, PYTHONPATH=ROOT)
+        out = open(os.path.join(home, "out.log"), "a")
+        self.addCleanup(out.close)
+        proc = subprocess.Popen([sys.executable, "-m", "sparepool"] + list(args), env=env,
+                                stdout=out, stderr=subprocess.STDOUT)
+        self.addCleanup(proc.wait, 10)
+        self.addCleanup(proc.terminate)
+        return proc
+
+    def until(self, test, seconds=30):
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            got = test()
+            if got:
+                return got
+            time.sleep(0.5)
+        self.fail("waited %d s" % seconds)
+
+    def test_join_watch_then_lend(self):
+        owner, air = tempfile.mkdtemp(), tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, owner, True)
+        self.addCleanup(shutil.rmtree, air, True)
+        port = free_port()
+        url = "https://127.0.0.1:%d" % port
+        self.start(owner, "serve", "--port", str(port))
+        self.until(lambda: self.run_cmd(owner, "status", "--scheduler", url, check=False).returncode == 0)
+
+        added = self.run_cmd(owner, "key", "add", "air", "--url", url).stdout
+        code = [w for w in added.split() if w.startswith(door.CODE_PREFIX)][0]
+        joined = self.run_cmd(air, "join", code, "--no-login").stdout
+        self.assertIn("Joined", joined)
+        self.assertEqual(open(os.path.join(air, "mode")).read().strip(), "watch")
+        self.assertFalse(os.path.exists(os.path.join(air, "token")))          # it never holds the owner's key
+
+        refused = self.run_cmd(air, "status", check=False)                     # a lend key cannot look around
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("403", refused.stderr)
+
+        # Small enough to fit whatever this machine really has spare: its readings are real.
+        job = self.run_cmd(owner, "submit", "--scheduler", url, "--cmd", "echo from-the-air",
+                           "--need-gb", "0.05").stdout.strip()
+        self.start(air, "agent")
+        self.until(lambda: "watching" in self.run_cmd(owner, "status", "--scheduler", url).stdout)
+        self.assertIn("1 waiting", self.run_cmd(owner, "status", "--scheduler", url, job).stdout)
+
+        self.run_cmd(air, "lend")
+        self.until(lambda: "ok" in self.run_cmd(owner, "status", "--scheduler", url, job).stdout, 45)
+        self.assertIn("air  ", self.run_cmd(owner, "key", "list").stdout)
+
+        self.run_cmd(owner, "key", "remove", "air")
+        own_key = Client(url, open(os.path.join(air, "key")).read().strip(), os.path.join(air, "scheduler.pem"))
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            own_key.pull("air", {"gb": 1, "cores": 1, "away": True})
+        self.assertEqual(caught.exception.code, 401)

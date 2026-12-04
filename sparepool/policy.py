@@ -22,6 +22,8 @@ DEFAULTS = {
     "give_back": "cautious",  # which give-back rule this Mac follows (see GIVE_BACK below)
     "pause_limit_s": 120.0,   # a piece frozen longer than this is stopped
     "cool_down_s": 60.0,      # after giving room back, wait this long before asking for more work
+    "lend_on_battery": 0,     # 1: a laptop lends on battery too; 0: only on mains power
+    "max_heat": 1,            # lend up to this heat (0 nominal, 1 fair, 2 serious); above it, work freezes
 }
 settings = dict(DEFAULTS)
 _source = {"path": None, "stamp": None}
@@ -136,6 +138,24 @@ def owner_is_away(reading):
     return idle is not None and idle >= settings["away_after_s"]
 
 
+def laptop_says(reading):
+    """What a laptop's power and heat ask of running work: "keep", "pause" or "stop".
+
+    Unplugged: freeze, and the usual pause limit turns a long unplugging into
+    a stop, so a moment off the charger loses nothing. Hotter than max_heat:
+    freeze until it cools. Critical heat (3): stop. A reading without power or
+    heat (a desktop, or a system that will not say) asks nothing.
+    """
+    heat = reading.get("heat")
+    if heat is not None and heat >= 3:
+        return "stop"
+    if heat is not None and heat > settings["max_heat"]:
+        return "pause"
+    if reading.get("on_battery") and not settings["lend_on_battery"]:
+        return "pause"
+    return "keep"
+
+
 def offer(reading, machine, running):
     """What this Mac can take on now, on top of the pieces it already runs.
 
@@ -144,6 +164,8 @@ def offer(reading, machine, running):
     back from the offer.
     """
     away = owner_is_away(reading)
+    if laptop_says(reading) != "keep":
+        return {"gb": 0.0, "cores": 0, "away": away}
     promised = sum(max(0.0, p["need_gb"] - p["used_gb"]) for p in running)
     idle = sum(1 - b for b in reading["busy"])
     # A piece started seconds ago is not yet visible in how busy the cores are.
@@ -198,6 +220,8 @@ def should_yield(reading, running):
       reading["busy"]         how busy each core is, 0 to 1
       headroom_gb(reading)    GB beyond the owner's reserve; negative = eating into it
       owner_is_away(reading)  True or False
+      reading["on_battery"], reading["heat"]   laptops only; see laptop_says, which
+                              is always applied on top of the rule
 
     `running` is the pieces on this Mac, each a dict:
       "need_gb", "need_cores"   what it asked for
@@ -214,16 +238,69 @@ def should_yield(reading, running):
                 the scheduler runs it again elsewhere. Asked again a few seconds
                 later, so a Mac sheds one piece at a time.
     """
-    return GIVE_BACK[settings["give_back"]](reading, running)
+    rule = GIVE_BACK[settings["give_back"]](reading, running)
+    laptop = laptop_says(reading)
+    return max(rule, laptop, key=("keep", "pause", "stop").index)     # the stricter of the two
 
 
 # --- which piece goes where (scheduler side) -----------------------------
 
-def choose(waiting, offer):
-    """Which waiting piece goes to a Mac making this offer.
+def suits(piece, offer, machine):
+    """Can this machine run this piece now? Its system must match, and full-speed work needs the owner away."""
+    if piece.get("os") and piece["os"] != machine.get("os"):
+        return False
+    if piece.get("full_speed") and not offer.get("away"):
+        return False
+    return piece["need_gb"] <= offer["gb"] and piece["need_cores"] <= offer["cores"]
 
-    The longest piece that fits goes first, so the short ones are left to fill
-    the gaps at the end. Return None when nothing fits.
+
+def choose(waiting, offer, machine=None):
+    """Which waiting piece goes to a machine making this offer.
+
+    The longest piece that suits it goes first, so the short ones are left to
+    fill the gaps at the end. Return None when nothing suits.
     """
-    fits = [p for p in waiting if p["need_gb"] <= offer["gb"] and p["need_cores"] <= offer["cores"]]
+    fits = [p for p in waiting if suits(p, offer, machine or {})]
     return max(fits, key=lambda p: p["est_s"]) if fits else None
+
+
+# --- keys -----------------------------------------------------------------
+
+KEY_ACTIONS = ("status", "job", "submit", "put_pack", "get_pack", "pull", "beat", "done")
+
+
+def key_may(kind, action, holds_pack=False):
+    """May a key of this kind do this at the scheduler's door?
+
+    `action` is one of KEY_ACTIONS:
+      status     see the whole pool: every machine, what it offers, the jobs
+      job        read one job: its commands and their output
+      submit     give the pool a job (commands that run on every machine)
+      put_pack   store a project pack
+      get_pack   download a project pack; `holds_pack` says whether this
+                 machine is running a piece of a job shipped with that pack
+      pull       offer room and take a piece
+      beat       say a piece is still running
+      done       hand in a piece's result
+
+    A send key belongs to someone who gives the pool work. Work is commands
+    that run on every machine, so a send key is already trusted with
+    everything.
+
+    A lend key belongs to one machine that only takes work. The door already
+    makes it speak only for that machine: it cannot touch another machine's
+    pieces.
+    """
+    if kind == "send":
+        return True
+    if kind != "lend":
+        return False
+    if action in ("pull", "beat", "done"):
+        return True                     # the machine's own work, and nothing else
+    if action == "get_pack":
+        return holds_pack               # a project's files only while it runs a piece of that project
+    # Not "status" (who else is in the pool and what they offer), not "job"
+    # (other people's commands and output), not "submit" or "put_pack"
+    # (giving work to every machine). A stolen lend key gets one machine's
+    # share of work and nothing more.
+    return False

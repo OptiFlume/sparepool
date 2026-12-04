@@ -2,8 +2,20 @@
 
 Every few seconds it reads the Mac, asks the rules in policy.py whether
 running work must give room back, and, if there is room to spare, asks the
-scheduler for one more piece. It never accepts a connection; it only asks.
+scheduler for more pieces. It never accepts a connection; it only asks.
+
+When a job ships its project (see ship.py), the agent first fetches the pack
+and runs the job's setup once (workspace.py). The setup runs under the same
+rules as any piece: behind the owner's work, frozen or stopped when the Mac
+needs its room, and simply started again later.
+
+Three switches belong to the machine's owner, not to whoever sends work:
+  mode file   "lend" (or no file): lend; "watch": take no work, only say what
+              this machine could lend; "pause": hand every piece back, take nothing
+  watch log   once a minute, write down what this machine could have lent
 """
+import json
+import os
 import socket
 import sys
 import threading
@@ -11,10 +23,14 @@ import time
 
 from . import capacity, policy, runner
 
+SETUP_GB = 4.0          # what a setup is assumed to need; it is stopped well past this
+SETUP_LIMIT_S = 1800
+
 
 class Agent:
     def __init__(self, client, name=None, tick_s=5.0, max_pieces=4,
-                 meter=None, machine=None, yield_rule=None, log=None):
+                 meter=None, machine=None, yield_rule=None, log=None, workspaces=None,
+                 watch=False, mode_file=None, watch_log=None):
         self.client = client
         self.name = name or socket.gethostname().split(".")[0]
         self.tick_s, self.max_pieces = tick_s, max_pieces
@@ -22,10 +38,17 @@ class Agent:
         self.machine = machine or capacity.machine()
         self.yield_rule = yield_rule or policy.should_yield
         self.log = log or (lambda *a: print(time.strftime("%H:%M:%S"), *a, file=sys.stderr, flush=True))
-        self.pieces = []            # runner.Piece, the work on this Mac now
+        self.workspaces = workspaces  # where shipped projects are kept; None = this agent takes none
+        self.pieces = []            # runner.Piece: the work, and any setup, running on this Mac now
+        self.parked = []            # pieces taken from the scheduler whose project is not ready here yet
         self._outbox = []           # results the scheduler has not been told yet
         self._quiet_until = 0.0     # no new work before this time: the cool-down after giving room back
         self._halt = threading.Event()
+        self.watch = watch          # True: take no work, only report, whatever the mode file says
+        self.mode_file = mode_file
+        self.watch_log = watch_log
+        self._logged_at = 0.0
+        self._refused = False       # the scheduler turned this machine's key away; said once
 
     # --- telling the scheduler ----------------------------------------
 
@@ -38,14 +61,21 @@ class Agent:
             except OSError:
                 self._outbox.append((piece_id, outcome, details))
 
-    def _report(self, piece, outcome, exit_code=None, note=""):
-        self.pieces.remove(piece)
-        self._outbox.append((piece.info["id"], outcome, {
-            "exit_code": exit_code, "note": note, "output": piece.tail(), "peak_gb": round(piece.peak_gb, 2),
-            "seconds": round(piece.ran_s(), 1)}))
-        piece.cleanup()
-        self.log(piece.info["id"], outcome, note)
+    def _tell(self, piece_id, outcome, note="", **details):
+        self._outbox.append((piece_id, outcome, dict(details, note=note)))
+        self.log(piece_id, outcome, note)
         self._flush()
+
+    def _drop(self, piece):
+        """Take a finished or stopped piece off this Mac."""
+        self.pieces.remove(piece)
+        piece.cleanup()
+
+    def _report(self, piece, outcome, exit_code=None, note=""):
+        details = {"exit_code": exit_code, "output": piece.tail(), "peak_gb": round(piece.peak_gb, 2),
+                   "seconds": round(piece.ran_s(), 1)}
+        self._drop(piece)
+        self._tell(piece.info["id"], outcome, note, **details)
 
     # --- one look at the Mac ------------------------------------------
 
@@ -55,28 +85,26 @@ class Agent:
         if changed:
             self.log("settings:", changed)
         reading = self.meter.read()
-        usage = runner.group_usage()
+        usage = runner.usage(self.pieces)
         self._flush()
+        self._write_watch_log(reading, usage)
+
+        mode = self.mode()
+        held = "watching" if mode == "watch" else "paused" if mode == "pause" else ""
+        if held:
+            if self.pieces or self.parked:
+                self._hand_back("the owner %s" % ("paused lending" if mode == "pause" else "switched to watching"))
+            offer = dict(policy.offer(reading, self.machine, []), held=held)
+            try:
+                self.client.pull(self.name, offer, self.machine, take=False)
+                self._refused = False
+            except OSError as e:
+                self._note_refusal(e)
+            return reading, held
 
         for p in list(self.pieces):
-            code = p.poll()
-            if code is not None:
-                self._report(p, "ok" if code == 0 else "failed", exit_code=code)
-            elif p.used_gb(usage) > p.info["need_gb"] * policy.settings["over_memory"] + 0.25:
-                p.stop()
-                self._report(p, "failed", note="used more memory than it asked for")
-            elif p.info.get("limit_s") and p.ran_s() > p.info["limit_s"]:
-                p.stop()                          # a piece that hangs must not hold its slot for ever
-                self._report(p, "failed", note="ran past its time limit of %d s" % p.info["limit_s"])
-            else:
-                try:
-                    if not self.client.beat(self.name, p.info["id"]):
-                        # The scheduler gave it to someone else (we were silent too long).
-                        p.stop()
-                        self.pieces.remove(p)
-                        p.cleanup()
-                except OSError:
-                    pass                          # scheduler unreachable: keep working, try again next tick
+            self._check(p, usage)
+        self._check_parked()
 
         views = [p.view(usage) for p in self.pieces]
         action = self._ask_rule(reading, views) if views else "keep"
@@ -86,18 +114,125 @@ class Agent:
         if action == "stop":
             newest = max(self.pieces, key=lambda p: p.started)
             newest.stop()
-            self._report(newest, "cut_off", note="this Mac needed the room back")
+            if newest.info.get("setup_for"):
+                self._drop(newest)                # the setup starts again when there is room
+                self.log(newest.info["id"], "put off: this Mac needed the room back")
+            else:
+                self._report(newest, "cut_off", note="this Mac needed the room back")
         elif action == "pause":
             for p in self.pieces:
                 p.pause()
         else:
             away = policy.owner_is_away(reading)
-            for p in self.pieces:
+            for p in list(self.pieces):
+                if p.info.get("full_speed") and not away:
+                    p.stop()                      # its result means nothing at background speed
+                    self._report(p, "cut_off", note="the owner came back; it needs full speed")
+                    continue
                 p.resume()
                 p.set_background(not away, usage)
-            if len(self.pieces) < self.max_pieces and time.time() >= self._quiet_until:
-                self._ask_for_work(reading, views, away)
+            if time.time() >= self._quiet_until:
+                self._start_parked(reading, views, away)
+                if not self.parked and len(self.pieces) < self.max_pieces:
+                    self._ask_for_work(reading, views, away)
         return reading, action
+
+    def _note_refusal(self, e):
+        """Say once, plainly, when the scheduler no longer lets this machine in."""
+        code = getattr(e, "code", None)
+        if code in (401, 403) and not self._refused:
+            self._refused = True
+            self.log("the scheduler refused this machine's key (%d): ask the pool's owner, or `sparepool leave`" % code)
+
+    def mode(self):
+        """"lend", "watch" or "pause": what the machine's owner has chosen, read afresh each tick."""
+        if self.watch:
+            return "watch"
+        try:
+            with open(self.mode_file) as f:
+                chosen = f.read().strip()
+        except (OSError, TypeError):
+            return "lend"
+        return chosen if chosen in ("lend", "watch", "pause") else "pause"     # unreadable: the safe side
+
+    def _write_watch_log(self, reading, usage):
+        """Once a minute, one line: what this machine could have lent, and why not more."""
+        if not self.watch_log or time.time() - self._logged_at < 60:
+            return
+        self._logged_at = time.time()
+        views = [p.view(usage) for p in self.pieces]
+        line = {"t": round(reading["t"]), "away": policy.owner_is_away(reading),
+                "could_lend": policy.offer(reading, self.machine, []),
+                "lending_gb": round(sum(v["used_gb"] for v in views), 2), "pieces": len(views),
+                "headroom_gb": round(policy.headroom_gb(reading), 2), "pressure": reading["pressure"],
+                "on_battery": reading.get("on_battery"), "heat": reading.get("heat"),
+                "busy": round(sum(reading["busy"]) / max(1, len(reading["busy"])), 3)}
+        try:
+            with open(self.watch_log, "a") as f:
+                f.write(json.dumps(line) + "\n")
+        except OSError:
+            pass
+
+    def _hand_back(self, note):
+        """End everything running here and give it back, so another machine can run it."""
+        for p in list(self.pieces):
+            p.stop()
+            if p.info.get("setup_for"):
+                self._drop(p)
+            else:
+                self._report(p, "cut_off", note=note)
+        for info in self.parked:
+            self._tell(info["id"], "cut_off", note)
+        self.parked = []
+
+    def _trouble(self, p, usage):
+        """Why a running piece must be ended now, or ""."""
+        if p.used_gb(usage) > p.info["need_gb"] * policy.settings["over_memory"] + 0.25:
+            return "used more memory than it asked for"
+        if p.info.get("limit_s") and p.ran_s() > p.info["limit_s"]:
+            return "ran past its time limit of %d s" % p.info["limit_s"]     # a hung piece must not hold its slot
+        return ""
+
+    def _check(self, p, usage):
+        """Has this piece finished, misbehaved, or been given to another Mac?"""
+        code, trouble, project = p.poll(), self._trouble(p, usage), p.info.get("setup_for")
+        if project:                               # a setup: its result is this Mac's business, not the scheduler's
+            if code == 0:
+                self.workspaces.mark_ready(project)
+                self.log(p.info["id"], "done in %.0f s" % p.ran_s())
+            elif code is not None or trouble:
+                p.stop()
+                why = trouble or "exited %d" % code
+                self.workspaces.mark_broken(project, "setup %s: %s" % (why, p.tail(600).strip()))
+                self.log(p.info["id"], "failed:", why)
+            else:
+                return
+            return self._drop(p)
+        if code is not None:
+            return self._report(p, "ok" if code == 0 else "failed", exit_code=code)
+        if trouble:
+            p.stop()
+            return self._report(p, "failed", note=trouble)
+        try:
+            if not self.client.beat(self.name, p.info["id"]):
+                p.stop()                          # the scheduler gave it to someone else (we were silent too long)
+                self._drop(p)
+        except OSError:
+            pass                                  # scheduler unreachable: keep working, try again next tick
+
+    def _check_parked(self):
+        """Pieces waiting for their project: keep them ours, and give up on a project this Mac cannot prepare."""
+        for info in list(self.parked):
+            try:
+                if not self.client.beat(self.name, info["id"]):
+                    self.parked.remove(info)
+                    continue
+            except OSError:
+                pass
+            state = self.workspaces.state(info["bundle"])
+            if isinstance(state, tuple):
+                self.parked.remove(info)
+                self._tell(info["id"], "failed", "this Mac could not prepare the project: " + state[1])
 
     def _ask_rule(self, reading, views):
         """The give-back rule's answer. A rule that breaks or answers nonsense freezes the work:
@@ -112,17 +247,56 @@ class Agent:
             return "pause"
         return action
 
+    # --- starting work ------------------------------------------------
+
+    def _start(self, info, away):
+        env = None
+        if info.get("bundle"):                    # run inside this Mac's copy of the project
+            folder = self.workspaces.path(info["bundle"])
+            info = dict(info, cwd=os.path.join(folder, info.get("cwd") or ""))
+        if info.get("bundle") or info.get("setup_for"):
+            env = self.workspaces.env()           # pieces and setups alike are told where the lasting cache is
+        self.pieces.append(runner.Piece(info, background=not (away or info.get("full_speed")), env=env))
+        self.log(info["id"], "started", "(%s GB, %s cores)" % (info["need_gb"], info["need_cores"]))
+
+    def _start_parked(self, reading, views, away):
+        """Move waiting pieces forward: run the setup once the project has arrived, then the pieces."""
+        for info in list(self.parked):
+            project = info["bundle"]
+            state = self.workspaces.state(project)
+            if state == "fetched" and not info.get("setup"):
+                self.workspaces.mark_ready(project)             # nothing to set up
+                state = "ready"
+            if state == "ready":
+                self.parked.remove(info)
+                self._start(info, away)
+            elif state == "fetched" and not any(p.info.get("setup_for") == project for p in self.pieces):
+                room = policy.offer(reading, self.machine, views)
+                if room["gb"] >= 1 and room["cores"] >= 1:
+                    self._start({"id": "setup " + project[:8], "cmd": info["setup"], "need_gb": SETUP_GB,
+                                 "need_cores": 1, "limit_s": SETUP_LIMIT_S, "setup_for": project,
+                                 "cwd": self.workspaces.path(project)}, away)
+
     def _ask_for_work(self, reading, views, away):
         offer = policy.offer(reading, self.machine, views)
         while len(self.pieces) < self.max_pieces:
             try:
                 info = self.client.pull(self.name, offer, self.machine)   # also tells the scheduler we are here
-            except OSError:
-                return
+                self._refused = False
+            except OSError as e:
+                return self._note_refusal(e)
             if not info:
                 return
-            self.pieces.append(runner.Piece(info, background=not away))
-            self.log(info["id"], "started", "(%s GB, %s cores)" % (info["need_gb"], info["need_cores"]))
+            if info.get("bundle"):
+                if not self.workspaces:
+                    self._tell(info["id"], "failed", "the agent on this Mac keeps no project copies")
+                    return
+                if self.workspaces.state(info["bundle"]) != "ready":
+                    self.parked.append(info)      # take no more until this project is ready here
+                    self.workspaces.fetch(info["bundle"])
+                    self.log(info["id"], "waiting for its project to be fetched and set up")
+                    return
+            self._start(info, away)
             # What this piece was promised is no longer on offer.
             offer = dict(offer, gb=round(offer["gb"] - info["need_gb"], 2), cores=offer["cores"] - info["need_cores"])
             if offer["gb"] <= 0 or offer["cores"] <= 0:
@@ -131,8 +305,9 @@ class Agent:
     # --- running until told to stop -----------------------------------
 
     def run(self):
-        self.log("agent %s: %s, %s GB, %s cores" % (
-            self.name, self.machine["model"], self.machine["memory_gb"], self.machine["cores"]))
+        self.log("agent %s: %s, %s GB, %s cores%s" % (
+            self.name, self.machine["model"], self.machine["memory_gb"], self.machine["cores"],
+            "" if self.mode() == "lend" else ", %s (takes no work)" % self.mode()))
         try:
             while not self._halt.is_set():
                 began = time.time()
@@ -157,7 +332,5 @@ class Agent:
         self._halt.set()
 
     def shutdown(self):
-        """Leaving: end every piece and hand it back so another Mac can run it."""
-        for p in list(self.pieces):
-            p.stop()
-            self._report(p, "cut_off", note="the agent on this Mac was stopped")
+        """Leaving: end everything and hand the pieces back so another machine can run them."""
+        self._hand_back("the agent on this machine was stopped")

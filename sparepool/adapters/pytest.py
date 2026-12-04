@@ -67,7 +67,8 @@ def pack(files, seconds, target_s):
     return [g[1] for g in groups]
 
 
-def pieces(cwd, python, files, seconds=None, target_s=0, need_gb=1.0, need_cores=1, extra=(), limit_s=0):
+def pieces(cwd, python, files, seconds=None, target_s=0, need_gb=1.0, need_cores=1, extra=(), limit_s=0,
+           os_name=None, full_speed=False):
     """The job's pieces, ready to give to a scheduler.
 
     With no `limit_s`, a piece may run five times its expected length, and
@@ -82,7 +83,8 @@ def pieces(cwd, python, files, seconds=None, target_s=0, need_gb=1.0, need_cores
         cmd = [python, "-m", "pytest", "-q"] + list(extra) + group
         est = sum(estimate[f] for f in group)
         out.append({"cmd": " ".join(shlex.quote(x) for x in cmd), "cwd": cwd, "need_gb": need_gb,
-                    "need_cores": need_cores, "est_s": round(est, 1), "limit_s": limit_s or max(600.0, 5 * est)})
+                    "need_cores": need_cores, "est_s": round(est, 1), "limit_s": limit_s or max(600.0, 5 * est),
+                    "os": os_name, "full_speed": full_speed})
     return out
 
 

@@ -1,4 +1,5 @@
 """Stand-ins the tests share: a Mac whose readings are scripted, and a simple give-back rule."""
+import tempfile
 import threading
 
 from sparepool.client import Client
@@ -37,6 +38,7 @@ class Pool:
     """A real scheduler on a free local port, for the length of one test."""
 
     def __init__(self, **store_args):
+        store_args.setdefault("bundles", tempfile.mkdtemp())
         self.store = Store(**store_args)
         self.server = make_server(self.store, "127.0.0.1", 0, "test-token")
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)

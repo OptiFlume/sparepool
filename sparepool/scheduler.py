@@ -4,9 +4,18 @@ Agents ask for work; the scheduler never reaches out to them. So a Mac can
 join from behind a home router, and one that sleeps or vanishes simply stops
 asking: its pieces come back when their lease runs out.
 """
+import hashlib
 import hmac
 import json
+import os
+import re
+import secrets
+import shutil
+import socket
 import sqlite3
+import ssl
+import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -15,48 +24,121 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import policy
 
 SCHEMA = """
-create table if not exists jobs (id text primary key, name text, created real);
+create table if not exists jobs (id text primary key, name text, created real,
+  bundle text,                   -- sha256 of the project pack shipped with the job, or null
+  setup text);                   -- command each Mac runs once in the unpacked project, or null
 create table if not exists pieces (
   id text primary key, job text, idx integer,
   cmd text, cwd text, need_gb real, need_cores integer, est_s real,
   limit_s real,                  -- stopped as failed after running this long; null = no limit
+  os text,                       -- the system it must run on (darwin, win32, linux); null = any
+  full_speed integer default 0,  -- 1: only on a machine whose owner is away, never behind the owner
   state text,                    -- waiting, running, ok, failed
   agent text, lease_until real,
   cut_offs integer default 0,    -- times a Mac took its room back mid-run
   lost integer default 0,        -- times a Mac went silent mid-run
   exit_code integer, seconds real, peak_gb real, output text, note text);
 create table if not exists agents (name text primary key, seen real, offer text, machine text);
+create table if not exists keys (
+  name text primary key,         -- the machine the key was made for
+  kind text,                     -- lend: may only take work; send: may give the pool work
+  hash text unique,              -- sha256 of the key; the key itself is never kept
+  created real);
 """
 DONE = ("ok", "failed")
+KINDS = ("lend", "send")
+
+
+def _hash(key):
+    return hashlib.sha256(key.encode("utf-8", "replace")).hexdigest()
 
 
 class Store:
     """Everything the scheduler knows, in one SQLite file."""
 
-    def __init__(self, path=":memory:", lease_s=60, max_cut_offs=20):
+    def __init__(self, path=":memory:", lease_s=60, max_cut_offs=20, bundles=None):
         self.lease_s, self.max_cut_offs = lease_s, max_cut_offs
+        self.bundles = bundles                     # folder where project packs are kept; None = no shipping
         self._lock = threading.Lock()
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self._db.row_factory = sqlite3.Row
         self._db.executescript(SCHEMA)
-        if "limit_s" not in {row[1] for row in self._db.execute("pragma table_info(pieces)")}:
-            self._db.execute("alter table pieces add column limit_s real")     # a pool file from before limits
+        have = {row[1] for row in self._db.execute("pragma table_info(pieces)")}
+        for column, kind in (("limit_s", "real"), ("os", "text"), ("full_speed", "integer default 0")):
+            if column not in have:
+                self._db.execute("alter table pieces add column %s %s" % (column, kind))   # an older pool file
+        have = {row[1] for row in self._db.execute("pragma table_info(jobs)")}
+        for column in ("bundle", "setup"):
+            if column not in have:
+                self._db.execute("alter table jobs add column %s text" % column)   # from before shipping
 
     def _rows(self, sql, args=()):
         return [dict(r) for r in self._db.execute(sql, args)]
 
-    def add_job(self, name, pieces):
-        """`pieces` is a list of {"cmd", and optionally "cwd", "need_gb", "need_cores", "est_s", "limit_s"}."""
+    def bundle_path(self, sha):
+        """Where the pack with this sha256 is kept, or None if packs are not kept or the name is not one."""
+        if not self.bundles or not re.fullmatch(r"[0-9a-f]{64}", sha or ""):
+            return None
+        return os.path.join(self.bundles, sha + ".tar.gz")
+
+    # --- keys: who may come through the door ---------------------------
+
+    def add_key(self, name, kind="lend"):
+        """Make a key for one machine and return it. Only its sha256 is kept, so it cannot be shown again."""
+        if kind not in KINDS:
+            raise ValueError("a key is one of: %s" % ", ".join(KINDS))
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", name or ""):
+            raise ValueError("a key's name is letters, digits, dots, dashes and underscores, e.g. kitchen-laptop")
+        key = secrets.token_urlsafe(32)
+        with self._lock:
+            try:
+                self._db.execute("insert into keys (name, kind, hash, created) values (?,?,?,?)",
+                                 (name, kind, _hash(key), time.time()))
+            except sqlite3.IntegrityError:
+                raise ValueError("there is already a key named %r; remove it first" % name)
+        return key
+
+    def remove_key(self, name):
+        """Forget a machine's key; False if it had none. Work it holds comes back when its lease runs out."""
+        with self._lock:
+            return self._db.execute("delete from keys where name=?", (name,)).rowcount == 1
+
+    def keys(self):
+        """Every key's name, kind, when it was made, and when its machine last asked for work."""
+        with self._lock:
+            return self._rows("select k.name, k.kind, k.created, a.seen from keys k"
+                              " left join agents a on a.name = k.name order by k.name")
+
+    def key_for(self, key):
+        """{"name", "kind"} of the machine this key was made for, or None."""
+        with self._lock:
+            rows = self._rows("select name, kind from keys where hash=?", (_hash(key),))
+        return rows[0] if rows else None
+
+    def holds_pack(self, agent, sha):
+        """Is this machine running a piece of a job that was shipped with this pack?"""
+        with self._lock:
+            return bool(self._rows(
+                "select 1 from pieces p join jobs j on j.id = p.job"
+                " where p.agent=? and p.state='running' and j.bundle=? limit 1", (agent, sha)))
+
+    # --- jobs and pieces -----------------------------------------------
+
+    def add_job(self, name, pieces, bundle=None, setup=None):
+        """`pieces` is a list of {"cmd", and optionally "cwd", "need_gb", "need_cores", "est_s", "limit_s",
+        "os" (the system it must run on), "full_speed" (true: only where the owner is away)}."""
         job = uuid.uuid4().hex[:8]
         with self._lock:
-            self._db.execute("insert into jobs values (?,?,?)", (job, name, time.time()))
+            self._db.execute("insert into jobs (id, name, created, bundle, setup) values (?,?,?,?,?)",
+                             (job, name, time.time(), bundle, setup))
             for i, p in enumerate(pieces):
                 self._db.execute(
-                    "insert into pieces (id, job, idx, cmd, cwd, need_gb, need_cores, est_s, limit_s, state)"
-                    " values (?,?,?,?,?,?,?,?,?, 'waiting')",
+                    "insert into pieces (id, job, idx, cmd, cwd, need_gb, need_cores, est_s, limit_s, os,"
+                    " full_speed, state) values (?,?,?,?,?,?,?,?,?,?,?, 'waiting')",
                     ("%s-%d" % (job, i), job, i, p["cmd"], p.get("cwd"),
                      float(p.get("need_gb", 1)), int(p.get("need_cores", 1)), float(p.get("est_s", 60)),
-                     float(p["limit_s"]) if p.get("limit_s") else None))
+                     float(p["limit_s"]) if p.get("limit_s") else None,
+                     p.get("os") or None, 1 if p.get("full_speed") else 0))
         return job
 
     def _reclaim(self, now):
@@ -64,8 +146,11 @@ class Store:
         self._db.execute("update pieces set state='waiting', agent=null, lost=lost+1"
                          " where state='running' and lease_until < ?", (now,))
 
-    def pull(self, agent, offer, machine=None):
-        """An agent says what room it has; it gets the piece the placement rule picks, or None."""
+    def pull(self, agent, offer, machine=None, take=True):
+        """An agent says what room it has; it gets the piece the placement rule picks, or None.
+
+        With take=False the machine is only watching: it is recorded, and given nothing.
+        """
         now = time.time()
         with self._lock:
             self._reclaim(now)
@@ -73,10 +158,17 @@ class Store:
                 "insert into agents values (?,?,?,?) on conflict(name) do update set"
                 " seen=excluded.seen, offer=excluded.offer, machine=coalesce(excluded.machine, agents.machine)",
                 (agent, now, json.dumps(offer), json.dumps(machine) if machine else None))
-            piece = policy.choose(self._rows("select * from pieces where state='waiting' order by job, idx"), offer)
+            if not take:
+                return None
+            if machine is None:            # an agent that has said what it is before, but not this time
+                known = self._rows("select machine from agents where name=?", (agent,))
+                machine = json.loads(known[0]["machine"] or "null") if known else None
+            waiting = self._rows("select * from pieces where state='waiting' order by job, idx")
+            piece = policy.choose(waiting, offer, machine or {})
             if piece:
                 self._db.execute("update pieces set state='running', agent=?, lease_until=? where id=?",
                                  (agent, now + self.lease_s, piece["id"]))
+                piece.update(self._rows("select bundle, setup from jobs where id=?", (piece["job"],))[0])
             return piece
 
     def beat(self, agent, piece_id):
@@ -127,10 +219,20 @@ class Store:
         return {"agents": agents, "pieces": {c["state"]: c["n"] for c in counts}, "jobs": jobs, "now": time.time()}
 
 
-def make_server(store, host="127.0.0.1", port=7878, token=""):
-    """The scheduler's door. Every request must carry the token."""
+def make_server(store, host="127.0.0.1", port=7878, token="", may=None):
+    """The scheduler's door. Every request must carry a key, and may do only what its kind of key may.
+
+    `token` is the owner's own key, a send key. Every other machine gets its
+    own key from `store.add_key`. `may(kind, action, holds_pack)` is the rule
+    for what each kind may do; by default `policy.key_may`.
+    """
+    may = may or policy.key_may
+    actions = {("GET", "/status"): "status", ("POST", "/jobs"): "submit", ("POST", "/pull"): "pull",
+               ("POST", "/beat"): "beat", ("POST", "/done"): "done"}
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = 60                       # a machine that connects and goes quiet does not hold a thread
+
         def log_message(self, *args):
             pass
 
@@ -142,39 +244,110 @@ def make_server(store, host="127.0.0.1", port=7878, token=""):
             self.end_headers()
             self.wfile.write(data)
 
-        def _allowed(self):
-            if hmac.compare_digest(self.headers.get("Authorization", ""), "Bearer " + token):
-                return True
-            self._reply(401, {"error": "wrong or missing token"})
-            return False
+        def _who(self, method):
+            """The key behind this request, if it may make it; else None, after saying why not.
+
+            No key, or an unknown one: 401. A path that does not exist: 404,
+            and only for a known key. A key of the wrong kind: 403.
+            """
+            sent = self.headers.get("Authorization", "")
+            if token and hmac.compare_digest(sent.encode("utf-8", "replace"), ("Bearer " + token).encode()):
+                key = {"name": None, "kind": "send"}
+            else:
+                key = store.key_for(sent[len("Bearer "):]) if sent.startswith("Bearer ") else None
+            if not key:
+                return self._reply(401, {"error": "wrong or missing key"})
+            sha = None
+            if self.path.startswith("/bundles/"):
+                action, sha = ("put_pack" if method == "PUT" else "get_pack"), self.path[len("/bundles/"):]
+            elif method == "GET" and self.path.startswith("/jobs/"):
+                action = "job"
+            else:
+                action = actions.get((method, self.path))
+            if not action or (sha and not store.bundle_path(sha)):
+                return self._reply(404, {"error": "no such path"})
+            holds = bool(sha) and key["name"] is not None and store.holds_pack(key["name"], sha)
+            if not may(key["kind"], action, holds):
+                return self._reply(403, {"error": "a %s key may not do this" % key["kind"]})
+            return key
+
+        def do_HEAD(self):
+            if self._who("HEAD"):
+                path = store.bundle_path(self.path[len("/bundles/"):])
+                self.send_response(200 if os.path.exists(path) else 404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        def do_PUT(self):
+            """Take a project pack. It is kept only if its contents match the sha256 in its name."""
+            if not self._who("PUT"):
+                return
+            path = store.bundle_path(self.path[len("/bundles/"):])
+            os.makedirs(store.bundles, mode=0o700, exist_ok=True)
+            left, digest = int(self.headers.get("Content-Length", 0)), hashlib.sha256()
+            with tempfile.NamedTemporaryFile(dir=store.bundles, delete=False) as tmp:
+                while left > 0:
+                    block = self.rfile.read(min(left, 1 << 20))
+                    if not block:
+                        break
+                    tmp.write(block)
+                    digest.update(block)
+                    left -= len(block)
+            if digest.hexdigest() != os.path.basename(path)[:64]:
+                os.unlink(tmp.name)
+                return self._reply(400, {"error": "the pack does not match its sha256"})
+            os.replace(tmp.name, path)
+            self._reply(200, {"kept": True})
 
         def do_GET(self):
-            if not self._allowed():
+            if not self._who("GET"):
+                return
+            if self.path.startswith("/bundles/"):
+                path = store.bundle_path(self.path[len("/bundles/"):])
+                if not os.path.exists(path):
+                    return self._reply(404, {"error": "no such pack"})
+                self.send_response(200)
+                self.send_header("Content-Type", "application/gzip")
+                self.send_header("Content-Length", str(os.path.getsize(path)))
+                self.end_headers()
+                with open(path, "rb") as f:
+                    shutil.copyfileobj(f, self.wfile)
                 return
             if self.path == "/status":
                 return self._reply(200, store.status())
-            if self.path.startswith("/jobs/"):
-                job = store.job(self.path[len("/jobs/"):])
-                return self._reply(200, job) if job else self._reply(404, {"error": "no such job"})
-            self._reply(404, {"error": "no such path"})
+            job = store.job(self.path[len("/jobs/"):])
+            return self._reply(200, job) if job else self._reply(404, {"error": "no such job"})
 
         def do_POST(self):
-            if not self._allowed():
+            key = self._who("POST")
+            if not key:
                 return
             try:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
                 if self.path == "/jobs":
-                    return self._reply(200, {"job": store.add_job(body.get("name", ""), body["pieces"])})
+                    return self._reply(200, {"job": store.add_job(
+                        body.get("name", ""), body["pieces"], body.get("bundle"), body.get("setup"))})
+                # A lend key speaks only for the machine it was made for, whatever name the request gives.
+                agent = key["name"] if key["kind"] == "lend" else body["agent"]
                 if self.path == "/pull":
-                    return self._reply(200, {"piece": store.pull(body["agent"], body["offer"], body.get("machine"))})
+                    return self._reply(200, {"piece": store.pull(agent, body["offer"], body.get("machine"),
+                                                                 body.get("take", True))})
                 if self.path == "/beat":
-                    return self._reply(200, {"yours": store.beat(body["agent"], body["piece"])})
-                if self.path == "/done":
-                    return self._reply(200, {"taken": store.finish(
-                        body["agent"], body["piece"], body["outcome"], body.get("exit_code"),
-                        body.get("seconds"), body.get("output", ""), body.get("note", ""), body.get("peak_gb"))})
+                    return self._reply(200, {"yours": store.beat(agent, body["piece"])})
+                return self._reply(200, {"taken": store.finish(
+                    agent, body["piece"], body["outcome"], body.get("exit_code"),
+                    body.get("seconds"), body.get("output", ""), body.get("note", ""), body.get("peak_gb"))})
             except (KeyError, ValueError, TypeError) as e:
                 return self._reply(400, {"error": "bad request: %r" % (e,)})
-            self._reply(404, {"error": "no such path"})
 
-    return ThreadingHTTPServer((host, port), Handler)
+    return _Server((host, port), Handler)
+
+
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        """A machine that fails the handshake or hangs up is its own problem, not one to print."""
+        if isinstance(sys.exc_info()[1], (ssl.SSLError, ConnectionError, socket.timeout)):
+            return
+        super().handle_error(request, client_address)

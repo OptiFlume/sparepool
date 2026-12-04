@@ -1,12 +1,21 @@
 """The commands.
 
-    sparepool serve                  run the scheduler on this Mac
-    sparepool agent                  lend this Mac's spare room to a scheduler
+On the machine that runs the scheduler:
+    sparepool serve                  run the scheduler (an encrypted door)
+    sparepool key add NAME           a key and join code for one machine
+    sparepool key list | remove NAME the keys, and taking one away
     sparepool submit --cmd "..."     give the pool a job (one --cmd per piece)
     sparepool pytest --cwd DIR       give the pool a test suite, cut into pieces
     sparepool status [JOB]           what the pool, or one job, is doing
-    sparepool capacity               what this Mac could lend right now
-    sparepool config [name=value]    show or change this Mac's rules
+
+On a machine that lends (its owner's commands):
+    sparepool selftest               prove this machine's layer works
+    sparepool join CODE              join the pool; starts at login, watching only
+    sparepool lend | watch | pause   lend, only report, or hand everything back
+    sparepool leave                  stop, and no longer start at login
+    sparepool capacity               what this machine could lend right now
+    sparepool config [name=value]    show or change this machine's rules
+    sparepool agent                  run the agent in this window instead
 """
 import argparse
 import json
@@ -14,41 +23,77 @@ import os
 import secrets
 import shlex
 import signal
+import socket
 import sys
 import time
 import urllib.error
 
-from . import capacity, policy
+from . import capacity, door, login, policy, selftest, ship
 from .adapters import pytest as pytest_adapter
 from .agent import Agent
 from .client import Client
 from .scheduler import Store, make_server
+from .workspace import Workspaces
 
 HOME = os.path.expanduser(os.environ.get("SPAREPOOL_HOME", "~/.sparepool"))
-URL = "http://127.0.0.1:7878"
+LOCAL = "https://127.0.0.1:7878"
+
+
+def _path(name):
+    return os.path.join(HOME, name)
+
+
+def _write_secret(path, text):
+    os.makedirs(HOME, mode=0o700, exist_ok=True)
+    os.chmod(HOME, 0o700)                                   # the folder holding a key is the owner's alone
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write(text)
 
 
 def _token(create=False):
-    """The pool's shared secret: whoever holds it can run commands on every Mac in the pool."""
-    if os.environ.get("SPAREPOOL_TOKEN"):
-        return os.environ["SPAREPOOL_TOKEN"]
-    path = os.path.join(HOME, "token")
+    """The owner's own key, on the machine that runs the scheduler: it may do everything."""
+    path = _path("token")
     if not os.path.exists(path):
         if not create:
-            sys.exit("No token at %s. Start `sparepool serve` first, or copy the token file from the Mac that runs it." % path)
-        os.makedirs(HOME, mode=0o700, exist_ok=True)
-        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
-            f.write(secrets.token_urlsafe(32))
+            sys.exit("No owner's key at %s: run `sparepool serve` first on the machine that holds the pool." % path)
+        _write_secret(path, secrets.token_urlsafe(32))
     return open(path).read().strip()
+
+
+def _joined():
+    """What `sparepool join` wrote down: {"scheduler", "name"}, or {} on the scheduler's own machine."""
+    try:
+        with open(_path("join.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _client(url=None):
+    """A client for the scheduler, with this machine's key and the one certificate it trusts."""
+    joined = _joined()
+    url = url or joined.get("scheduler") or LOCAL
+    if os.environ.get("SPAREPOOL_TOKEN"):
+        key = os.environ["SPAREPOOL_TOKEN"]
+    elif os.path.exists(_path("key")):
+        key = open(_path("key")).read().strip()            # a joined machine's own key
+    else:
+        key = _token()                                    # the scheduler's machine: the owner's key
+    pinned = _path("scheduler.pem")
+    cafile = pinned if os.path.exists(pinned) else door.cert_paths(HOME)[0]
+    return Client(url, key, cafile if os.path.exists(cafile) else None)
 
 
 def serve(a):
     token = _token(create=True)
     os.makedirs(HOME, mode=0o700, exist_ok=True)
-    server = make_server(Store(os.path.join(HOME, "pool.db")), a.host, a.port, token)
-    print("scheduler on http://%s:%d  (token in %s)" % (a.host, a.port, os.path.join(HOME, "token")), flush=True)
+    store = Store(_path("pool.db"), bundles=_path("bundles"))
+    server = make_server(store, a.host, a.port, token)
+    server.socket = door.server_context(HOME).wrap_socket(server.socket, server_side=True,
+                                                          do_handshake_on_connect=False)
+    print("scheduler on https://%s:%d  (owner's key in %s)" % (a.host, a.port, _path("token")), flush=True)
     if a.host not in ("127.0.0.1", "localhost"):
-        print("open to other machines: only Macs you own should hold the token", flush=True)
+        print("open to other machines: each needs its own key (`sparepool key add NAME`)", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -56,10 +101,101 @@ def serve(a):
 
 
 def agent(a):
-    ag = Agent(Client(a.scheduler, _token()), name=a.name, max_pieces=a.max_pieces)
+    if a.log:
+        sys.stderr = open(a.log, "a", buffering=1)          # started at login: no window to print to
+    client = _client(a.scheduler)
+    ag = Agent(client, name=a.name or _joined().get("name"), max_pieces=a.max_pieces,
+               workspaces=Workspaces(HOME, client), watch=a.watch, mode_file=_path("mode"),
+               watch_log=_path("watch.jsonl"))
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: ag.halt())
-    ag.run()
+    os.makedirs(HOME, mode=0o700, exist_ok=True)
+    with open(_path("agent.pid"), "w") as f:
+        f.write(str(os.getpid()))
+    try:
+        ag.run()
+    finally:
+        try:
+            os.unlink(_path("agent.pid"))
+        except OSError:
+            pass
+
+
+# --- keys and joining ------------------------------------------------------
+
+def _default_url():
+    """This machine's address on the home network, as other machines will see it."""
+    name = socket.gethostname().split(".")[0]
+    return "https://%s.local:7878" % name
+
+
+def key(a):
+    store = Store(_path("pool.db"), bundles=_path("bundles"))
+    if a.action == "add":
+        if not a.name:
+            sys.exit("Name the machine: sparepool key add NAME")
+        cert, _ = door.ensure_cert(HOME)
+        try:
+            secret = store.add_key(a.name, a.kind)
+        except ValueError as e:
+            sys.exit(str(e))
+        code = door.make_code(a.url or _default_url(), a.name, secret, door.fingerprint(open(cert).read()))
+        print("A %s key for %s. On that machine, run:\n\n  sparepool join %s\n" % (a.kind, a.name, code))
+        print("The code holds the key: send it like a password, and only to that machine.")
+        print("It cannot be shown again; `sparepool key remove %s` takes it away." % a.name)
+    elif a.action == "list":
+        for k in store.keys():
+            seen = "last seen %s" % time.strftime("%Y-%m-%d %H:%M", time.localtime(k["seen"])) if k["seen"] else "never seen"
+            print("  %-20s %-5s made %s, %s" % (k["name"], k["kind"],
+                                             time.strftime("%Y-%m-%d", time.localtime(k["created"])), seen))
+    else:
+        if not a.name:
+            sys.exit("Name the machine: sparepool key remove NAME")
+        print("removed" if store.remove_key(a.name) else "no key named %r" % a.name)
+
+
+def join(a):
+    try:
+        code = door.read_code(a.code)
+        door.fetch_and_pin(code["u"], code["f"], _path("scheduler.pem") + ".new")
+    except ValueError as e:
+        sys.exit("Cannot join: %s" % e)
+    except OSError as e:
+        sys.exit("Cannot reach the scheduler at %s (%s). Is it running, and on this network?" % (code["u"], e))
+    os.makedirs(HOME, mode=0o700, exist_ok=True)
+    os.replace(_path("scheduler.pem") + ".new", _path("scheduler.pem"))
+    _write_secret(_path("key"), code["k"])
+    with open(_path("join.json"), "w") as f:
+        json.dump({"scheduler": code["u"], "name": code["n"]}, f, indent=2)
+    with open(_path("mode"), "w") as f:
+        f.write("watch\n")                                # a new machine only reports until its owner says lend
+    machine = capacity.machine()
+    _client().pull(code["n"], {"gb": 0, "cores": 0, "away": False, "held": "watching"}, machine, take=False)
+    print("Joined %s as %s: the door and the key work." % (code["u"], code["n"]))
+    if a.no_login:
+        print("Start it with: sparepool agent")
+    else:
+        print("Starts at login, watching only: %s" % login.install(HOME))
+    print("It takes no work yet. `sparepool lend` lets it; `sparepool pause` stops it; `sparepool leave` removes it.")
+
+
+def set_mode(a):
+    os.makedirs(HOME, mode=0o700, exist_ok=True)
+    with open(_path("mode"), "w") as f:
+        f.write(a.mode + "\n")
+    print({"lend": "Lending: work runs when this machine has room, behind you while you work.",
+           "watch": "Watching: no work runs; this machine only reports what it could lend.",
+           "pause": "Paused: any work running here is handed back, and none is taken."}[a.mode])
+
+
+def leave(a):
+    removed = login.remove(HOME)
+    print("Stopped%s." % ("; it no longer starts at login (%s removed)" % removed if removed else ""))
+    print("This machine's key and copies stay in %s; ask the pool's owner to remove its key." % HOME)
+
+
+def run_selftest(a):
+    return 0 if selftest.run() else 1
 
 
 def _counts(job):
@@ -116,18 +252,41 @@ def _print_job(job):
         print("  %-12s %-8s %s   %s" % (p["id"], p["state"], p["cmd"][:50], "; ".join(extra)))
 
 
+def _os_need(value):
+    """--os: "here" means this machine's system, "any" means no need."""
+    return sys.platform if value == "here" else None if value in (None, "any") else value
+
+
+def _ship(client, cwd):
+    """Pack the project at `cwd` and make sure the scheduler holds it. Returns (sha256, cwd inside the pack)."""
+    try:
+        sha, path, inside = ship.pack(cwd)
+    except ValueError as e:
+        sys.exit("Cannot ship %s: %s" % (cwd, e))
+    try:
+        if not client.has_bundle(sha):
+            client.put_bundle(sha, path)
+        print("shipped %s (%.0f MB, %s)" % (cwd, os.path.getsize(path) / 1e6, sha[:8]), flush=True)
+    finally:
+        os.unlink(path)
+    return sha, inside
+
+
 def submit(a):
-    client = Client(a.scheduler, _token())
+    client = _client(a.scheduler)
+    bundle = None
     if a.file:
         spec = json.load(open(a.file))
         name, pieces = spec.get("name", a.name), spec["pieces"]
     else:
-        name = a.name
-        pieces = [{"cmd": c, "cwd": a.cwd, "need_gb": a.need_gb, "need_cores": a.cores, "est_s": a.est_s,
-                   "limit_s": a.limit_s} for c in a.cmd]
+        name, cwd = a.name, a.cwd
+        if a.ship:
+            bundle, cwd = _ship(client, os.path.abspath(a.cwd or "."))
+        pieces = [{"cmd": c, "cwd": cwd, "need_gb": a.need_gb, "need_cores": a.cores, "est_s": a.est_s,
+                   "limit_s": a.limit_s, "os": _os_need(a.os), "full_speed": a.full_speed} for c in a.cmd]
     if not pieces:
         sys.exit("Nothing to run: give --cmd once per piece, or a job file.")
-    job = client.submit(name, pieces)
+    job = client.submit(name, pieces, bundle, a.setup if bundle else None)
     print(job)
     if a.wait:
         state, _ = _wait(client, job)
@@ -136,7 +295,7 @@ def submit(a):
 
 
 def run_pytest(a):
-    client = Client(a.scheduler, _token())
+    client = _client(a.scheduler)
     cwd = os.path.abspath(a.cwd)
     files = pytest_adapter.find_files(cwd, a.paths or ["tests"])
     if not files:
@@ -144,8 +303,13 @@ def run_pytest(a):
     seconds = pytest_adapter.seconds_from_junit(a.junit, cwd) if a.junit else {}
     seconds.update(pytest_adapter.recall(HOME, cwd))             # our own runs know better than an old report
     pieces = pytest_adapter.pieces(cwd, a.python, files, seconds, a.target_s, a.need_gb, a.cores,
-                                   shlex.split(a.pytest_args), a.limit_s)
-    job = client.submit(a.name or "pytest " + os.path.basename(cwd), pieces)
+                                   shlex.split(a.pytest_args), a.limit_s, _os_need(a.os), a.full_speed)
+    bundle = None
+    if a.ship:
+        bundle, inside = _ship(client, cwd)
+        for p in pieces:
+            p["cwd"] = inside                      # each Mac runs it in its own copy of the project
+    job = client.submit(a.name or "pytest " + os.path.basename(cwd), pieces, bundle, a.setup if bundle else None)
     print("%s: %d test files in %d pieces, %d with a known time (expected work %.0f s)" % (
         job, len(files), len(pieces), sum(1 for f in files if f in seconds), sum(p["est_s"] for p in pieces)), flush=True)
     if a.wait:
@@ -156,15 +320,17 @@ def run_pytest(a):
 
 
 def status(a):
-    client = Client(a.scheduler, _token())
+    client = _client(a.scheduler)
     if a.job:
         return _print_job(client.job(a.job))
     s = client.status()
     print("pieces: " + (", ".join("%d %s" % (n, st) for st, n in sorted(s["pieces"].items())) or "none"))
     for ag in s["agents"]:
         offer, m = ag["offer"] or {}, ag["machine"] or {}
-        print("  %-20s %s, %s GB   offering %s GB, %s cores, owner %s   seen %d s ago" % (
-            ag["name"], m.get("model", "?"), m.get("memory_gb", "?"), offer.get("gb"), offer.get("cores"),
+        doing = offer.get("held") or "offering %s GB, %s cores" % (offer.get("gb"), offer.get("cores"))
+        print("  %-20s %s %s, %s GB%s   %s, owner %s   seen %d s ago" % (
+            ag["name"], m.get("os", "?"), m.get("model", "?"), m.get("memory_gb", "?"),
+            ", laptop" if m.get("battery") else "", doing,
             "away" if offer.get("away") else "working", s["now"] - ag["seen"]))
     for j in s["jobs"]:
         print("  job %s %s" % (j["id"], j["name"]))
@@ -210,20 +376,47 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="sparepool", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="command", required=True)
 
-    p = sub.add_parser("serve", help="run the scheduler on this Mac")
-    p.add_argument("--host", default="127.0.0.1", help="0.0.0.0 lets your other Macs reach it")
+    p = sub.add_parser("serve", help="run the scheduler on this machine")
+    p.add_argument("--host", default="127.0.0.1", help="0.0.0.0 lets other machines on the network reach it")
     p.add_argument("--port", type=int, default=7878)
     p.set_defaults(run=serve)
 
-    p = sub.add_parser("agent", help="lend this Mac's spare room")
-    p.add_argument("--scheduler", default=URL)
-    p.add_argument("--name", help="what the pool calls this Mac (default: its host name)")
+    p = sub.add_parser("agent", help="run the agent in this window")
+    p.add_argument("--scheduler", help="the scheduler's address (default: the one joined, else this machine)")
+    p.add_argument("--name", help="what the pool calls this machine (default: the name joined, else its host name)")
     p.add_argument("--max-pieces", type=int, default=4)
+    p.add_argument("--watch", action="store_true", help="take no work, only report, whatever the mode is")
+    p.add_argument("--log", help="write what it does to this file instead of the window")
     p.set_defaults(run=agent)
+
+    p = sub.add_parser("key", help="keys for the machines in the pool (on the scheduler's machine)")
+    p.add_argument("action", choices=["add", "list", "remove"])
+    p.add_argument("name", nargs="?", help="the machine, e.g. kitchen-air")
+    p.add_argument("--kind", choices=["lend", "send"], default="lend",
+                   help="lend: may only take work (default); send: may give the pool work")
+    p.add_argument("--url", help="the scheduler's address as that machine will reach it "
+                                 "(default: https://<this machine>.local:7878)")
+    p.set_defaults(run=key)
+
+    p = sub.add_parser("join", help="join a pool with the code its owner gave you")
+    p.add_argument("code")
+    p.add_argument("--no-login", action="store_true", help="do not start at login; run `sparepool agent` by hand")
+    p.set_defaults(run=join)
+
+    for mode, text in (("lend", "lend this machine's spare room"), ("watch", "take no work, only report"),
+                       ("pause", "hand back any work and take none")):
+        p = sub.add_parser(mode, help=text)
+        p.set_defaults(run=set_mode, mode=mode)
+
+    p = sub.add_parser("leave", help="stop the agent and no longer start it at login")
+    p.set_defaults(run=leave)
+
+    p = sub.add_parser("selftest", help="prove this machine's layer works")
+    p.set_defaults(run=run_selftest)
 
     p = sub.add_parser("submit", help="give the pool a job")
     p.add_argument("file", nargs="?", help='a job file: {"name": ..., "pieces": [{"cmd": ...}, ...]}')
-    p.add_argument("--scheduler", default=URL)
+    p.add_argument("--scheduler")
     p.add_argument("--name", default="job")
     p.add_argument("--cmd", action="append", default=[], help="one piece of work; repeat for more")
     p.add_argument("--cwd", help="folder to run in (must exist on the Mac that runs it)")
@@ -231,6 +424,11 @@ def main(argv=None):
     p.add_argument("--cores", type=int, default=1)
     p.add_argument("--est-s", type=float, default=60, help="roughly how long one piece takes")
     p.add_argument("--limit-s", type=float, default=0, help="stop a piece as failed after this long (0: no limit)")
+    p.add_argument("--ship", action="store_true",
+                   help="send the project at --cwd (its git-tracked files, as they are now) so any Mac can run it")
+    p.add_argument("--setup", help="with --ship: a command each Mac runs once in its copy before any piece")
+    p.add_argument("--os", default="any", help="the system it must run on: any (default), here, darwin, win32, linux")
+    p.add_argument("--full-speed", action="store_true", help="only where the owner is away, never behind them")
     p.add_argument("--wait", action="store_true", help="wait for the job and print how it went")
     p.set_defaults(run=submit)
 
@@ -244,16 +442,22 @@ def main(argv=None):
                    help="group short test files into pieces about this long (0: one file per piece)")
     p.add_argument("--limit-s", type=float, default=0,
                    help="stop a piece as hung after this long (0: five times its expected length, at least 600)")
+    p.add_argument("--ship", action="store_true",
+                   help="send the project (its git-tracked files, as they are now) so any Mac can run it; "
+                        "then --python is a path inside the project or a command every Mac has")
+    p.add_argument("--setup", help="with --ship: a command each Mac runs once in its copy before any piece")
     p.add_argument("--need-gb", type=float, default=1.0)
     p.add_argument("--cores", type=int, default=1)
-    p.add_argument("--scheduler", default=URL)
+    p.add_argument("--os", default="here", help="the system it must run on: here (default), any, darwin, win32, linux")
+    p.add_argument("--full-speed", action="store_true", help="only where the owner is away, never behind them")
+    p.add_argument("--scheduler")
     p.add_argument("--name")
     p.add_argument("--wait", action="store_true", help="wait for the job and print how it went")
     p.set_defaults(run=run_pytest)
 
     p = sub.add_parser("status", help="what the pool, or one job, is doing")
     p.add_argument("job", nargs="?")
-    p.add_argument("--scheduler", default=URL)
+    p.add_argument("--scheduler")
     p.set_defaults(run=status)
 
     p = sub.add_parser("capacity", help="what this Mac could lend right now")
@@ -272,7 +476,7 @@ def main(argv=None):
     try:
         return a.run(a) or 0
     except urllib.error.HTTPError as e:
-        sys.exit("The scheduler at %s refused: %s" % (getattr(a, "scheduler", URL), e))
+        sys.exit("The scheduler refused: %s" % e)
     except OSError as e:
         sys.exit("Cannot reach the scheduler at %s (%s). Is `sparepool serve` running?"
-                 % (getattr(a, "scheduler", URL), getattr(e, "reason", e)))
+                 % (getattr(a, "scheduler", None) or _joined().get("scheduler") or LOCAL, getattr(e, "reason", e)))

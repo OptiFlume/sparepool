@@ -1,22 +1,26 @@
 # sparepool
 
-Run small pieces of work on the spare capacity of Macs you own, and give that
-capacity back the moment you need it.
+Run small pieces of work on the spare capacity of machines you and your
+household own, and give that capacity back the moment its owner needs it.
 
-A Mac in daily use is idle most of the minute. sparepool measures what is
+A computer in daily use is idle most of the minute. sparepool measures what is
 spare, sends it work that fits, and gets out of the way when its owner comes
-back. One Mac runs a **scheduler**; every Mac that lends room runs an
-**agent**; a job is a list of shell commands, each one a **piece**.
+back. One Mac runs a **scheduler**; every machine that lends room runs an
+**agent**; a job is a list of shell commands, each one a **piece**. Machines
+that lend can be Macs or Windows PCs.
 
 ## Status
 
-Early, and for **Macs you own only**.
+Early, and for **machines in one household only**.
 
-- A piece is an ordinary shell command run as you. It can read anything you
-  can. Whoever holds the pool's token can run commands on every Mac in the
-  pool. Do not give the token, or a place in the pool, to anyone else.
-- The scheduler listens on this Mac only unless you start it with
-  `--host 0.0.0.0`.
+- A piece is an ordinary shell command, run as the machine's user. It can read
+  anything that user can. Only lend a machine whose owner has agreed, and only
+  run work you wrote.
+- Every machine has **its own key**, and there are two kinds (see below). A
+  lending machine's key cannot give the pool work or see who else is in it.
+- The scheduler's door is encrypted, and a joining machine trusts exactly that
+  scheduler's certificate. It listens on its own machine only unless started
+  with `--host 0.0.0.0`.
 - Not published. No licence has been chosen yet.
 
 ## Try it on one Mac
@@ -24,6 +28,7 @@ Early, and for **Macs you own only**.
 Needs nothing beyond the Python that ships with macOS (3.9 or later).
 
 ```sh
+python3 -m sparepool selftest            # prove this machine's layer works
 python3 -m sparepool capacity            # what this Mac could lend right now
 python3 -m sparepool serve               # terminal 1: the scheduler
 python3 -m sparepool agent               # terminal 2: lend this Mac's spare room
@@ -32,9 +37,62 @@ python3 -m sparepool submit --wait \
 python3 -m sparepool status
 ```
 
-To add a second Mac: start the scheduler with `--host 0.0.0.0`, copy
-`~/.sparepool/token` to the same path on the other Mac, and run
-`python3 -m sparepool agent --scheduler http://<first-mac>:7878` there.
+## Add another machine
+
+On the Mac that runs the scheduler, start it open to the home network and make
+a key for the new machine:
+
+```sh
+python3 -m sparepool serve --host 0.0.0.0
+python3 -m sparepool key add kitchen-air          # prints a join code
+```
+
+On the new machine (a Mac, or a Windows PC with Python 3.9 or later from
+python.org), copy this folder there, then:
+
+```sh
+python3 -m sparepool selftest                     # Windows: py -m sparepool selftest
+python3 -m sparepool join spj1....                # the code from above
+```
+
+Joining checks it reached the right scheduler (by its certificate), stores the
+key where only that user can read it, and starts the agent at every login.
+**A new machine only watches**: it reports what it could lend and takes no
+work, until its owner runs `sparepool lend`.
+
+Its owner stays in charge of it:
+
+| Command | What happens |
+| --- | --- |
+| `sparepool lend` | work runs when there is room, behind the owner while they work |
+| `sparepool watch` | no work runs; it only reports what it could lend |
+| `sparepool pause` | any running work is handed back at once, and none is taken |
+| `sparepool leave` | the agent stops and no longer starts at login |
+| `sparepool config` | this machine's rules (see Changing the rules) |
+
+Once a minute each agent writes a line to `~/.sparepool/watch.jsonl`: what it
+could have lent, what it was lending, whether the owner was there, power and
+heat. That is the record of what a machine really has to spare.
+
+The join code holds the machine's key: send it like a password, and only to
+that machine. `sparepool key list` shows every key and when its machine was
+last seen; `sparepool key remove NAME` takes one away, and that machine is
+refused from then on.
+
+## Two kinds of key
+
+| Kind | May | May not |
+| --- | --- | --- |
+| `lend` (default) | ask for work, say a piece is still running, hand in results, and fetch a project's files only while it runs a piece of that project | see the pool or anyone's jobs, give the pool work, store project files |
+| `send` | everything | |
+
+A piece is a command that runs on other machines, so a key that may give the
+pool work is trusted with every machine in it. Only the scheduler's owner
+holds one by default (`~/.sparepool/token`); `sparepool key add NAME --kind
+send` makes another, for your own laptop. A lend key also speaks only for the
+machine it was made for: it cannot keep, end or report another machine's
+pieces. A stolen lend key gets one machine's share of work and nothing more.
+The rule is `key_may` in `policy.py`.
 
 ## Run a test suite through it
 
@@ -49,6 +107,48 @@ itself. Give `--junit report.xml` from an earlier run so it knows how long
 each file takes. The summary shows what failed, the slowest pieces and how
 much memory each piece held.
 
+## Run work on a Mac that does not have the project
+
+Add `--ship` and the job carries the project with it:
+
+```sh
+python3 -m sparepool pytest --cwd ~/code/myproject --ship \
+    --setup "python3 -m venv .venv && .venv/bin/pip install -q -r requirements.txt" \
+    --python .venv/bin/python --wait
+```
+
+- **What is sent:** the project's git-tracked files as they are right now.
+  Changes you have not committed are included; files git does not track are
+  not. Your repository is not changed.
+- **Where it lands:** each Mac unpacks its own copy under
+  `~/.sparepool/work/`. Pieces never run in your checkout, so you can keep
+  editing while they run.
+- **Setup:** the `--setup` command runs once per Mac per version of the
+  project, under the same rules as any piece. If the Mac needs its room back
+  the setup is stopped and starts again later, so it must be safe to run
+  twice. Anything heavy that should outlive one version (a virtual
+  environment, downloaded models) can go in the folder named by
+  `$SPAREPOOL_CACHE`.
+- **If setup fails on a Mac**, the pieces that Mac took are marked failed,
+  with the end of the setup's output as the reason.
+
+The last five copies are kept on each Mac; older ones are removed.
+
+## What a piece can ask for
+
+```sh
+python3 -m sparepool submit --os win32 --cmd "..."     # only on Windows
+python3 -m sparepool pytest --cwd . --full-speed       # only where the owner is away
+```
+
+- `--os`: the system a piece must run on (`darwin`, `win32`, `linux`), `here`
+  for this machine's, or `any`. A test suite defaults to `here`; other jobs to
+  `any`.
+- `--full-speed`: for work whose result depends on speed, such as tests with
+  tight timings. It goes only to a machine whose owner is away, runs in front
+  rather than behind, and is handed back to run elsewhere if the owner
+  returns.
+
 ## How it is laid out
 
 Each file is one part, and each part can be replaced without touching the rest.
@@ -56,10 +156,15 @@ Each file is one part, and each part can be replaced without touching the rest.
 | File | What it is | What could replace it |
 | --- | --- | --- |
 | `sparepool/policy.py` | **The rules**: what counts as spare, what to offer, which piece goes where, when to give room back. Numbers and the give-back rule are settings | More rules; later, a forecast per Mac |
-| `sparepool/capacity.py` | Reads this Mac: memory by kind, memory pressure, how busy each core is, seconds since the owner touched it | Readers for Linux or Windows |
-| `sparepool/runner.py` | The box one piece runs in. Today a process group at background priority | A virtual machine, for work you did not write |
-| `sparepool/scheduler.py` | Jobs, pieces and leases in one SQLite file, behind a small HTTP door | A hosted scheduler; other stores |
-| `sparepool/agent.py` | The loop on each Mac: read, give back if needed, ask for one more piece | |
+| `sparepool/hosts/` | **One file per system**: `mac.py` and `windows.py` read memory, processors, the owner's last key press, power and heat, and hold a piece (a process group on macOS, a Job Object on Windows) | `linux.py` |
+| `sparepool/capacity.py`, `sparepool/runner.py` | The same on every system: a reading, and one piece held, watched, frozen and ended | A stronger box (another user, a virtual machine), for work you did not write |
+| `sparepool/scheduler.py` | Jobs, pieces, leases and keys in one SQLite file, behind a small HTTPS door that checks each key | A hosted scheduler; other stores |
+| `sparepool/door.py` | The scheduler's own certificate, and join codes that pin it | |
+| `sparepool/login.py` | Starting the agent at login: a LaunchAgent on macOS, a Startup file on Windows | |
+| `sparepool/selftest.py` | Proof, on the machine itself, that its layer works | |
+| `sparepool/agent.py` | The loop on each Mac: read, give back if needed, ask for more pieces | |
+| `sparepool/ship.py`, `sparepool/workspace.py` | Packing a project to send with a job, and each Mac's own copies of it | Fetching from a git remote; a shared build cache |
+| `sparepool/adapters/` | Cutting one kind of work into pieces. Today: a pytest suite | Xcode builds, other test runners |
 | `sparepool/cli.py` | The commands | |
 
 How a piece moves: `waiting` → `running` → `ok` or `failed`. Two things send
@@ -78,9 +183,18 @@ Every few seconds the agent asks `should_yield` in `policy.py`, which answers:
 - `stop`: end the newest piece. Its memory comes back; its work is lost and
   runs again elsewhere.
 
-While the owner is at the Mac, pieces run at background priority, which macOS
-keeps on the efficiency cores and behind everything the owner does. When the
-owner has been away for five minutes they are moved to full speed.
+While the owner is at the machine, pieces run at background priority: macOS
+keeps them on the efficiency cores and behind everything the owner does, and
+Windows runs them only when nothing else wants the processor. When the owner
+has been away for five minutes they are moved to full speed.
+
+**Laptops** follow two more rules, on top of whichever give-back rule they use.
+Unplugged, work freezes and nothing new is offered; if it stays unplugged past
+`pause_limit_s`, the work is stopped (`lend_on_battery=1` lends on battery
+too). When macOS says the laptop is getting hot (heat above `max_heat`, "fair"
+by default), work freezes until it cools; at "critical" it is stopped. A
+fanless MacBook Air reaches "serious" under long full load. Windows gives no
+heat verdict without administrator rights, so on Windows only power counts.
 
 After giving room back, the agent waits a minute before asking for more work,
 so a Mac on the edge does not start and stop the same piece over and over.
@@ -100,7 +214,8 @@ python3 -m sparepool config pause_limit_s=300 reserve_share=0.2
 python3 -m sparepool config --reset              # back to the defaults
 ```
 
-Two give-back rules ship today:
+Two give-back rules ship today (on Windows, "macOS says" means Windows's memory
+load: a warning from 90% in use, critical from 96%):
 
 | Rule | Stops work when | Freezes work when |
 | --- | --- | --- |
@@ -118,13 +233,26 @@ name it in `GIVE_BACK`.
 python3 -m unittest discover -s tests -t .
 ```
 
-They start a real scheduler, a real agent and real processes; only the Mac's
-readings are scripted.
+They start a real scheduler, real agents and real processes, and one test
+joins a second machine through the real commands over the encrypted door; only
+the readings that drive the rules are scripted. The Windows layer's arithmetic
+is tested anywhere; its calls into Windows are proven by `sparepool selftest`
+on a Windows machine.
 
 ## Not built yet
 
-- Getting your code onto the other Mac (today the folder a piece runs in must
-  already exist there).
+- **Proof on Windows.** The Windows layer is written to the documented calls
+  but has run only through its arithmetic tests; `sparepool selftest` on a PC
+  is its first real run.
+- **A stronger box.** A piece runs as the machine's user and can read their
+  files. A separate user account per machine, then a virtual machine, before
+  anyone's machine but your household's.
+- A machine that cannot set a project up still takes its pieces and fails them,
+  where it should leave them for another machine.
 - Results larger than the last few thousand characters a piece printed.
-- Cutting a real job into pieces for you (a test suite, a build).
-- A stronger box, and with it anyone's Macs but your own.
+- Pieces ask for more memory than they use (1 GB asked, 0.14 GB typical in
+  OptiFlume's suite); the scheduler could learn it.
+- The one-minute cool-down after giving room back is too short when the owner's
+  work keeps pressing for longer.
+- Linux machines, and work for Windows machines to do.
+
