@@ -158,7 +158,7 @@ Each file is one part, and each part can be replaced without touching the rest.
 | `sparepool/policy.py` | **The rules**: what counts as spare, what to offer, which piece goes where, when to give room back. Numbers and the give-back rule are settings | More rules; later, a forecast per Mac |
 | `sparepool/hosts/` | **One file per system**: `mac.py` and `windows.py` read memory, processors, the owner's last key press, power and heat, and hold a piece (a process group on macOS, a Job Object on Windows) | `linux.py` |
 | `sparepool/capacity.py`, `sparepool/runner.py` | The same on every system: a reading, and one piece held, watched, frozen and ended | A stronger box (another user, a virtual machine), for work you did not write |
-| `sparepool/scheduler.py` | Jobs, pieces, leases and keys in one SQLite file, behind a small HTTPS door that checks each key | A hosted scheduler; other stores |
+| `sparepool/scheduler.py` | Jobs, pieces, leases and keys in one SQLite file written ahead to a log (WAL), the waiting pieces also in memory by shape, behind a small HTTPS door that checks each key | Several schedulers, each owning a slice; other stores |
 | `sparepool/door.py` | The scheduler's own certificate, and join codes that pin it | |
 | `sparepool/login.py` | Starting the agent at login: a LaunchAgent on macOS, a Startup file on Windows | |
 | `sparepool/selftest.py` | Proof, on the machine itself, that its layer works | |
@@ -226,6 +226,27 @@ Settings are kept in `~/.sparepool/config.json`. A running agent re-reads the
 file within a few seconds; a file it cannot use is reported and ignored. To
 add a rule of your own, write a function beside `cautious` in `policy.py` and
 name it in `GIVE_BACK`.
+
+## How fast
+
+`python3 bench/load.py` measures the scheduler on this machine. On a Mac Studio
+(Mac16,9, 14 cores), 2026-12-04:
+
+| Waiting pieces | Hand-outs a second | Heartbeats a second | Rebuilt after a restart |
+| --- | --- | --- | --- |
+| 100,000 | 13,500 | 38,000 | 0.1 s |
+| 1,000,000 | 13,250 | 25,000 | 1.2 s |
+
+Choosing a piece costs the same at any queue length, because the waiting
+pieces are held in memory by shape (see `scheduler.py`). Before that change it
+read every waiting piece: 3 hand-outs a second at 100,000 waiting.
+
+The door is now the limit: about 1,400 requests a second over HTTPS, because
+each request opens a new encrypted connection in one Python process. At a
+request every 5 seconds per machine, that is about 7,000 machines. Beyond
+that: connections kept open, one heartbeat per machine instead of per piece,
+machines that find nothing asking less often, and then several schedulers,
+each with its own slice of machines and work.
 
 ## Tests
 

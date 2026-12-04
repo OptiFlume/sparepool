@@ -1,10 +1,23 @@
-"""The scheduler: holds jobs cut into pieces, and hands a piece to any Mac that offers room.
+"""The scheduler: holds jobs cut into pieces, and hands a piece to any machine that offers room.
 
-Agents ask for work; the scheduler never reaches out to them. So a Mac can
+Agents ask for work; the scheduler never reaches out to them. So a machine can
 join from behind a home router, and one that sleeps or vanishes simply stops
 asking: its pieces come back when their lease runs out.
+
+Two things keep it fast however long the queue grows:
+
+- The waiting pieces are also held in memory, grouped by shape (the system and
+  room they need), each group sorted longest first. Choosing a piece looks at
+  one piece per shape, not at every piece: a job's pieces share one shape, so
+  a queue of a million pieces from ten jobs is ten looks.
+- SQLite writes ahead to a log (WAL) and each change is one transaction, so a
+  hand-out costs one small append, not a rewrite of the file.
+
+The file stays the truth: the memory is rebuilt from it when the scheduler starts.
 """
+import contextlib
 import hashlib
+import heapq
 import hmac
 import json
 import os
@@ -39,6 +52,9 @@ create table if not exists pieces (
   lost integer default 0,        -- times a Mac went silent mid-run
   exit_code integer, seconds real, peak_gb real, output text, note text);
 create table if not exists agents (name text primary key, seen real, offer text, machine text);
+create index if not exists pieces_by_state on pieces (state, lease_until);
+create index if not exists pieces_by_job on pieces (job, idx);
+create index if not exists pieces_by_agent on pieces (agent, state);
 create table if not exists keys (
   name text primary key,         -- the machine the key was made for
   kind text,                     -- lend: may only take work; send: may give the pool work
@@ -53,15 +69,61 @@ def _hash(key):
     return hashlib.sha256(key.encode("utf-8", "replace")).hexdigest()
 
 
+class ReadyQueue:
+    """The waiting pieces, in memory: {shape: heap of (-est_s, rowid, id)}.
+
+    A shape is what decides whether a piece suits a machine: (os, full_speed,
+    need_gb, need_cores). Every piece of one shape suits the same machines, so
+    only the longest of each shape (the top of its heap) needs to be shown to
+    the placement rule.
+    """
+    COLUMNS = "rowid, id, os, full_speed, need_gb, need_cores, est_s"
+
+    def __init__(self, rows=()):
+        self.shapes, self.size = {}, 0
+        for row in rows:
+            self.add(row)
+
+    @staticmethod
+    def shape(row):
+        return (row["os"], int(row["full_speed"] or 0), row["need_gb"], row["need_cores"])
+
+    def add(self, row):
+        heapq.heappush(self.shapes.setdefault(self.shape(row), []), (-row["est_s"], row["rowid"], row["id"]))
+        self.size += 1
+
+    def tops(self):
+        """The longest waiting piece of each shape, oldest first, as the placement rule reads pieces."""
+        out = []
+        for (os_name, full_speed, need_gb, need_cores), heap in self.shapes.items():
+            neg_est, rowid, piece_id = heap[0]
+            out.append({"id": piece_id, "est_s": -neg_est, "os": os_name, "full_speed": full_speed,
+                        "need_gb": need_gb, "need_cores": need_cores, "rowid": rowid})
+        return sorted(out, key=lambda p: p["rowid"])      # ties between equal lengths go to the older piece
+
+    def take(self, piece):
+        heap = self.shapes[self.shape(piece)]
+        assert heap[0][2] == piece["id"]
+        heapq.heappop(heap)
+        if not heap:
+            del self.shapes[self.shape(piece)]
+        self.size -= 1
+
+
 class Store:
     """Everything the scheduler knows, in one SQLite file."""
 
     def __init__(self, path=":memory:", lease_s=60, max_cut_offs=20, bundles=None):
         self.lease_s, self.max_cut_offs = lease_s, max_cut_offs
         self.bundles = bundles                     # folder where project packs are kept; None = no shipping
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self._db.row_factory = sqlite3.Row
+        if path != ":memory:":
+            self._db.execute("pragma journal_mode=wal")    # write ahead: a change is an append to a log
+            self._db.execute("pragma synchronous=normal")  # safe in WAL: a power cut loses the last moments, never the file
+        self._db.execute("pragma busy_timeout=5000")       # `sparepool key ...` may write while the scheduler runs
+        self._ready = None                                 # the waiting pieces in memory, built on first use
         self._db.executescript(SCHEMA)
         have = {row[1] for row in self._db.execute("pragma table_info(pieces)")}
         for column, kind in (("limit_s", "real"), ("os", "text"), ("full_speed", "integer default 0")):
@@ -71,6 +133,28 @@ class Store:
         for column in ("bundle", "setup"):
             if column not in have:
                 self._db.execute("alter table jobs add column %s text" % column)   # from before shipping
+
+    @contextlib.contextmanager
+    def _change(self):
+        """One transaction: every statement inside lands together or not at all."""
+        with self._lock:
+            self._db.execute("begin immediate")
+            try:
+                yield
+                self._db.execute("commit")
+            except BaseException:
+                if self._db.in_transaction:
+                    self._db.execute("rollback")
+                self._ready = None                         # memory may disagree with the file now: rebuild it
+                raise
+
+    def ready(self):
+        """The waiting pieces in memory, read from the file the first time."""
+        with self._lock:
+            if self._ready is None:
+                self._ready = ReadyQueue(self._rows(
+                    "select %s from pieces where state='waiting' order by rowid" % ReadyQueue.COLUMNS))
+            return self._ready
 
     def _rows(self, sql, args=()):
         return [dict(r) for r in self._db.execute(sql, args)]
@@ -128,23 +212,30 @@ class Store:
         """`pieces` is a list of {"cmd", and optionally "cwd", "need_gb", "need_cores", "est_s", "limit_s",
         "os" (the system it must run on), "full_speed" (true: only where the owner is away)}."""
         job = uuid.uuid4().hex[:8]
-        with self._lock:
+        rows = [("%s-%d" % (job, i), job, i, p["cmd"], p.get("cwd"),
+                 float(p.get("need_gb", 1)), int(p.get("need_cores", 1)), float(p.get("est_s", 60)),
+                 float(p["limit_s"]) if p.get("limit_s") else None,
+                 p.get("os") or None, 1 if p.get("full_speed") else 0) for i, p in enumerate(pieces)]
+        with self._change():
+            ready = self.ready()
             self._db.execute("insert into jobs (id, name, created, bundle, setup) values (?,?,?,?,?)",
                              (job, name, time.time(), bundle, setup))
-            for i, p in enumerate(pieces):
-                self._db.execute(
-                    "insert into pieces (id, job, idx, cmd, cwd, need_gb, need_cores, est_s, limit_s, os,"
-                    " full_speed, state) values (?,?,?,?,?,?,?,?,?,?,?, 'waiting')",
-                    ("%s-%d" % (job, i), job, i, p["cmd"], p.get("cwd"),
-                     float(p.get("need_gb", 1)), int(p.get("need_cores", 1)), float(p.get("est_s", 60)),
-                     float(p["limit_s"]) if p.get("limit_s") else None,
-                     p.get("os") or None, 1 if p.get("full_speed") else 0))
+            self._db.executemany(
+                "insert into pieces (id, job, idx, cmd, cwd, need_gb, need_cores, est_s, limit_s, os,"
+                " full_speed, state) values (?,?,?,?,?,?,?,?,?,?,?, 'waiting')", rows)
+            added = self._rows("select %s from pieces where job=? order by rowid" % ReadyQueue.COLUMNS, (job,))
+        for row in added:
+            ready.add(row)
         return job
 
     def _reclaim(self, now):
-        """Pieces whose Mac went silent go back in the queue."""
-        self._db.execute("update pieces set state='waiting', agent=null, lost=lost+1"
-                         " where state='running' and lease_until < ?", (now,))
+        """Pieces whose machine went silent go back in the queue. Call inside a change."""
+        late = self._rows("select %s from pieces where state='running' and lease_until < ?"
+                          % ReadyQueue.COLUMNS, (now,))
+        if late:
+            self._db.execute("update pieces set state='waiting', agent=null, lost=lost+1"
+                             " where state='running' and lease_until < ?", (now,))
+        return late
 
     def pull(self, agent, offer, machine=None, take=True):
         """An agent says what room it has; it gets the piece the placement rule picks, or None.
@@ -152,24 +243,30 @@ class Store:
         With take=False the machine is only watching: it is recorded, and given nothing.
         """
         now = time.time()
-        with self._lock:
-            self._reclaim(now)
+        piece = None
+        with self._change():
+            ready = self.ready()
+            late = self._reclaim(now)
             self._db.execute(
                 "insert into agents values (?,?,?,?) on conflict(name) do update set"
                 " seen=excluded.seen, offer=excluded.offer, machine=coalesce(excluded.machine, agents.machine)",
                 (agent, now, json.dumps(offer), json.dumps(machine) if machine else None))
-            if not take:
-                return None
-            if machine is None:            # an agent that has said what it is before, but not this time
-                known = self._rows("select machine from agents where name=?", (agent,))
-                machine = json.loads(known[0]["machine"] or "null") if known else None
-            waiting = self._rows("select * from pieces where state='waiting' order by job, idx")
-            piece = policy.choose(waiting, offer, machine or {})
-            if piece:
-                self._db.execute("update pieces set state='running', agent=?, lease_until=? where id=?",
-                                 (agent, now + self.lease_s, piece["id"]))
-                piece.update(self._rows("select bundle, setup from jobs where id=?", (piece["job"],))[0])
-            return piece
+            for row in late:
+                ready.add(row)
+            if take:
+                if machine is None:            # an agent that has said what it is before, but not this time
+                    known = self._rows("select machine from agents where name=?", (agent,))
+                    machine = json.loads(known[0]["machine"] or "null") if known else None
+                piece = policy.choose(ready.tops(), offer, machine or {})
+                if piece:
+                    self._db.execute("update pieces set state='running', agent=?, lease_until=? where id=?",
+                                     (agent, now + self.lease_s, piece["id"]))
+                    ready.take(piece)
+        if not piece:
+            return None
+        with self._lock:
+            return self._rows("select p.*, j.bundle, j.setup from pieces p join jobs j on j.id = p.job"
+                              " where p.id=?", (piece["id"],))[0]
 
     def beat(self, agent, piece_id):
         """An agent says a piece is still running. False means it is no longer that agent's."""
@@ -181,13 +278,16 @@ class Store:
 
     def finish(self, agent, piece_id, outcome, exit_code=None, seconds=None, output="", note="", peak_gb=None):
         """outcome: "ok", "failed", or "cut_off" (the Mac took its room back; run it again)."""
-        with self._lock:
-            rows = self._rows("select * from pieces where id=? and agent=? and state='running'", (piece_id, agent))
+        with self._change():
+            rows = self._rows("select rowid, * from pieces where id=? and agent=? and state='running'",
+                              (piece_id, agent))
             if not rows:
                 return False
             if outcome == "cut_off" and rows[0]["cut_offs"] < self.max_cut_offs:
+                ready = self.ready()
                 self._db.execute("update pieces set state='waiting', agent=null, cut_offs=cut_offs+1 where id=?",
                                  (piece_id,))
+                ready.add(rows[0])
                 return True
             if outcome == "cut_off":
                 outcome, note = "failed", "cut off %d times; no Mac kept room for it" % (rows[0]["cut_offs"] + 1)
@@ -208,8 +308,11 @@ class Store:
         return dict(jobs[0], pieces=pieces, counts=counts, done=all(p["state"] in DONE for p in pieces))
 
     def status(self):
+        with self._change():
+            ready = self.ready()
+            for row in self._reclaim(time.time()):
+                ready.add(row)
         with self._lock:
-            self._reclaim(time.time())
             agents = self._rows("select * from agents order by name")
             counts = self._rows("select state, count(*) n from pieces group by state")
             jobs = self._rows("select id, name, created from jobs order by created desc limit 20")
