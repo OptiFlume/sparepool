@@ -241,12 +241,29 @@ Choosing a piece costs the same at any queue length, because the waiting
 pieces are held in memory by shape (see `scheduler.py`). Before that change it
 read every waiting piece: 3 hand-outs a second at 100,000 waiting.
 
-The door is now the limit: about 1,400 requests a second over HTTPS, because
-each request opens a new encrypted connection in one Python process. At a
-request every 5 seconds per machine, that is about 7,000 machines. Beyond
-that: connections kept open, one heartbeat per machine instead of per piece,
-machines that find nothing asking less often, and then several schedulers,
-each with its own slice of machines and work.
+`python3 bench/door.py` measures the door: the scheduler in its own process,
+64 machines asking at once from eight other processes.
+
+| How machines connect | Requests a second |
+| --- | --- |
+| A new encrypted connection per request (the door before) | 1,925 |
+| One connection kept open per machine | 9,894 |
+| Kept, with 5,000 more machines connected and quiet | 9,093 |
+
+The door is one thread (asyncio), so a quiet machine costs one open
+connection, not a thread. Machines also say less:
+
+- **One heartbeat per machine** for all its pieces, every 15 seconds (a lease
+  lasts a minute).
+- **Asking less when there is nothing:** a machine that is given nothing asks
+  again later, then later still, up to once a minute, and goes back to asking
+  every tick as soon as it gets work. A watching or paused machine says it is
+  there once a minute. The owner's `lend`, `watch` and `pause` act at once.
+
+So a typical machine sends a request every 15 to 60 seconds, and one scheduler
+can serve tens of thousands of machines. Its limit is then open connections:
+the scheduler lifts its own open-file limit to 65,536. Beyond that comes
+several schedulers, each with its own slice of machines and work (not built).
 
 ## Tests
 

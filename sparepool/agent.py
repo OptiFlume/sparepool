@@ -30,7 +30,7 @@ SETUP_LIMIT_S = 1800
 class Agent:
     def __init__(self, client, name=None, tick_s=5.0, max_pieces=4,
                  meter=None, machine=None, yield_rule=None, log=None, workspaces=None,
-                 watch=False, mode_file=None, watch_log=None):
+                 watch=False, mode_file=None, watch_log=None, beat_every_s=15.0, ask_max_s=60.0):
         self.client = client
         self.name = name or socket.gethostname().split(".")[0]
         self.tick_s, self.max_pieces = tick_s, max_pieces
@@ -49,6 +49,13 @@ class Agent:
         self.watch_log = watch_log
         self._logged_at = 0.0
         self._refused = False       # the scheduler turned this machine's key away; said once
+        # Talking to the scheduler less: one heartbeat for all pieces every beat_every_s (leases last
+        # a minute), and when the pool has nothing for this machine, asking again ever more slowly,
+        # up to ask_max_s, until it is given work.
+        self.beat_every_s, self.ask_max_s = beat_every_s, ask_max_s
+        self._next_beat = 0.0
+        self._ask_wait, self._next_ask = 0.0, 0.0
+        self._last_mode = None
 
     # --- telling the scheduler ----------------------------------------
 
@@ -90,10 +97,16 @@ class Agent:
         self._write_watch_log(reading, usage)
 
         mode = self.mode()
+        if mode != self._last_mode:               # the owner's switch acts at once, whatever the pace was
+            self._last_mode, self._ask_wait, self._next_ask = mode, 0.0, 0.0
         held = "watching" if mode == "watch" else "paused" if mode == "pause" else ""
         if held:
             if self.pieces or self.parked:
                 self._hand_back("the owner %s" % ("paused lending" if mode == "pause" else "switched to watching"))
+                self._next_ask = 0.0
+            if time.time() < self._next_ask:
+                return reading, held
+            self._next_ask = time.time() + self.ask_max_s       # only saying it is here: once in a while
             offer = dict(policy.offer(reading, self.machine, []), held=held)
             try:
                 self.client.pull(self.name, offer, self.machine, take=False)
@@ -105,6 +118,7 @@ class Agent:
         for p in list(self.pieces):
             self._check(p, usage)
         self._check_parked()
+        self._beat()
 
         views = [p.view(usage) for p in self.pieces]
         action = self._ask_rule(reading, views) if views else "keep"
@@ -213,26 +227,32 @@ class Agent:
         if trouble:
             p.stop()
             return self._report(p, "failed", note=trouble)
-        try:
-            if not self.client.beat(self.name, p.info["id"]):
-                p.stop()                          # the scheduler gave it to someone else (we were silent too long)
-                self._drop(p)
-        except OSError:
-            pass                                  # scheduler unreachable: keep working, try again next tick
 
     def _check_parked(self):
         """Pieces waiting for their project: keep them ours, and give up on a project this Mac cannot prepare."""
         for info in list(self.parked):
-            try:
-                if not self.client.beat(self.name, info["id"]):
-                    self.parked.remove(info)
-                    continue
-            except OSError:
-                pass
             state = self.workspaces.state(info["bundle"])
             if isinstance(state, tuple):
                 self.parked.remove(info)
                 self._tell(info["id"], "failed", "this Mac could not prepare the project: " + state[1])
+
+    def _beat(self):
+        """One heartbeat for every piece this machine holds. A piece the scheduler no longer
+        counts as ours (we were silent too long, and it went elsewhere) is ended here."""
+        ids = [p.info["id"] for p in self.pieces if not p.info.get("setup_for")] + [i["id"] for i in self.parked]
+        if not ids or time.time() < self._next_beat:
+            return
+        try:
+            mine = self.client.beats(self.name, ids)
+        except OSError as e:
+            return self._note_refusal(e)          # unreachable: keep working, try again next tick
+        self._next_beat = time.time() + self.beat_every_s
+        for p in list(self.pieces):
+            if not p.info.get("setup_for") and p.info["id"] not in mine:
+                p.stop()
+                self._drop(p)
+                self.log(p.info["id"], "no longer ours: the scheduler gave it to another machine")
+        self.parked = [i for i in self.parked if i["id"] in mine]
 
     def _ask_rule(self, reading, views):
         """The give-back rule's answer. A rule that breaks or answers nonsense freezes the work:
@@ -278,7 +298,10 @@ class Agent:
                                  "cwd": self.workspaces.path(project)}, away)
 
     def _ask_for_work(self, reading, views, away):
+        if time.time() < self._next_ask:
+            return
         offer = policy.offer(reading, self.machine, views)
+        got = False
         while len(self.pieces) < self.max_pieces:
             try:
                 info = self.client.pull(self.name, offer, self.machine)   # also tells the scheduler we are here
@@ -286,7 +309,11 @@ class Agent:
             except OSError as e:
                 return self._note_refusal(e)
             if not info:
+                if not got:                       # nothing for us: ask again later, and later still
+                    self._ask_wait = min(self.ask_max_s, max(self.tick_s, 2 * self._ask_wait))
+                    self._next_ask = time.time() + self._ask_wait
                 return
+            got, self._ask_wait, self._next_ask = True, 0.0, 0.0
             if info.get("bundle"):
                 if not self.workspaces:
                     self._tell(info["id"], "failed", "the agent on this Mac keeps no project copies")
@@ -297,6 +324,7 @@ class Agent:
                     self.log(info["id"], "waiting for its project to be fetched and set up")
                     return
             self._start(info, away)
+            self._next_beat = min(self._next_beat, time.time() + self.beat_every_s)
             # What this piece was promised is no longer on offer.
             offer = dict(offer, gb=round(offer["gb"] - info["need_gb"], 2), cores=offer["cores"] - info["need_cores"])
             if offer["gb"] <= 0 or offer["cores"] <= 0:

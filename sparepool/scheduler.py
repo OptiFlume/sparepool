@@ -15,6 +15,7 @@ Two things keep it fast however long the queue grows:
 
 The file stays the truth: the memory is rebuilt from it when the scheduler starts.
 """
+import asyncio
 import contextlib
 import hashlib
 import heapq
@@ -32,7 +33,7 @@ import tempfile
 import threading
 import time
 import uuid
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http import HTTPStatus
 
 from . import policy
 
@@ -276,6 +277,20 @@ class Store:
                 (time.time() + self.lease_s, piece_id, agent))
             return done.rowcount == 1
 
+    def beat_many(self, agent, piece_ids):
+        """One heartbeat for all of a machine's pieces. Returns the ids that are still that machine's."""
+        if not isinstance(piece_ids, list) or not all(isinstance(i, str) for i in piece_ids):
+            raise TypeError("pieces must be a list of piece ids")
+        if not piece_ids:
+            return []
+        marks = ",".join("?" * len(piece_ids))
+        with self._change():
+            self._db.execute("update pieces set lease_until=? where agent=? and state='running' and id in (%s)"
+                             % marks, [time.time() + self.lease_s, agent] + piece_ids)
+            mine = self._rows("select id from pieces where agent=? and state='running' and id in (%s)" % marks,
+                              [agent] + piece_ids)
+        return [r["id"] for r in mine]
+
     def finish(self, agent, piece_id, outcome, exit_code=None, seconds=None, output="", note="", peak_gb=None):
         """outcome: "ok", "failed", or "cut_off" (the Mac took its room back; run it again)."""
         with self._change():
@@ -322,135 +337,264 @@ class Store:
         return {"agents": agents, "pieces": {c["state"]: c["n"] for c in counts}, "jobs": jobs, "now": time.time()}
 
 
-def make_server(store, host="127.0.0.1", port=7878, token="", may=None):
+def make_server(store, host="127.0.0.1", port=7878, token="", may=None, ssl_context=None):
     """The scheduler's door. Every request must carry a key, and may do only what its kind of key may.
 
     `token` is the owner's own key, a send key. Every other machine gets its
     own key from `store.add_key`. `may(kind, action, holds_pack)` is the rule
-    for what each kind may do; by default `policy.key_may`.
+    for what each kind may do; by default `policy.key_may`. `ssl_context`
+    makes it an HTTPS door (see door.py).
     """
-    may = may or policy.key_may
-    actions = {("GET", "/status"): "status", ("POST", "/jobs"): "submit", ("POST", "/pull"): "pull",
-               ("POST", "/beat"): "beat", ("POST", "/done"): "done"}
+    return Door(store, host, port, token, may or policy.key_may, ssl_context)
 
-    class Handler(BaseHTTPRequestHandler):
-        timeout = 60                       # a machine that connects and goes quiet does not hold a thread
 
-        def log_message(self, *args):
+ACTIONS = {("GET", "/status"): "status", ("POST", "/jobs"): "submit", ("POST", "/pull"): "pull",
+           ("POST", "/beat"): "beat", ("POST", "/beats"): "beat", ("POST", "/done"): "done"}
+MAX_HEADERS = 16 * 1024          # a request's first line and headers together
+MAX_JSON = 64 * 2**20            # a request's JSON body (a job of many pieces)
+IDLE_S = 120                     # a kept connection with nothing said for this long is closed
+
+
+class Door:
+    """HTTP/1.1 with connections kept open, served by one thread.
+
+    A machine opens one encrypted connection and keeps it: no handshake per
+    request. One thread holds every connection (asyncio), so thousands of
+    machines cost thousands of sockets, not thousands of threads. Store calls
+    take well under a millisecond and run on that thread, in order, so the
+    store sees one request at a time.
+    """
+
+    def __init__(self, store, host, port, token, may, ssl_context=None):
+        self.store, self.token, self.may, self.ssl = store, token, may, ssl_context
+        _raise_open_file_limit()
+        self.socket = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.socket.bind((host, port))
+        self.socket.listen(1024)
+        self.socket.setblocking(False)
+        self.server_address = self.socket.getsockname()[:2]
+        self.loop = asyncio.new_event_loop()
+        self._running, self._stopped = threading.Event(), threading.Event()
+        self.connections = 0          # connections opened since it started: few, when they are kept
+
+    # --- running ----------------------------------------------------------
+
+    def serve_forever(self):
+        asyncio.set_event_loop(self.loop)
+        server = self.loop.run_until_complete(asyncio.start_server(
+            self._connection, sock=self.socket, ssl=self.ssl, limit=MAX_HEADERS,
+            ssl_handshake_timeout=15 if self.ssl else None))
+        self._running.set()
+        try:
+            self.loop.run_forever()
+        finally:
+            server.close()
+            tasks = [t for t in asyncio.all_tasks(self.loop) if not t.done()]
+            for t in tasks:
+                t.cancel()
+            self.loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))
+            self.loop.run_until_complete(server.wait_closed())
+            self.loop.close()
+            self._stopped.set()
+
+    def shutdown(self):
+        if self._running.wait(5) and not self.loop.is_closed():
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            self._stopped.wait(10)
+
+    def server_close(self):
+        try:
+            self.socket.close()
+        except OSError:
             pass
 
-        def _reply(self, code, body):
-            data = json.dumps(body).encode()
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+    # --- one connection, many requests -------------------------------------
 
-        def _who(self, method):
-            """The key behind this request, if it may make it; else None, after saying why not.
-
-            No key, or an unknown one: 401. A path that does not exist: 404,
-            and only for a known key. A key of the wrong kind: 403.
-            """
-            sent = self.headers.get("Authorization", "")
-            if token and hmac.compare_digest(sent.encode("utf-8", "replace"), ("Bearer " + token).encode()):
-                key = {"name": None, "kind": "send"}
-            else:
-                key = store.key_for(sent[len("Bearer "):]) if sent.startswith("Bearer ") else None
-            if not key:
-                return self._reply(401, {"error": "wrong or missing key"})
-            sha = None
-            if self.path.startswith("/bundles/"):
-                action, sha = ("put_pack" if method == "PUT" else "get_pack"), self.path[len("/bundles/"):]
-            elif method == "GET" and self.path.startswith("/jobs/"):
-                action = "job"
-            else:
-                action = actions.get((method, self.path))
-            if not action or (sha and not store.bundle_path(sha)):
-                return self._reply(404, {"error": "no such path"})
-            holds = bool(sha) and key["name"] is not None and store.holds_pack(key["name"], sha)
-            if not may(key["kind"], action, holds):
-                return self._reply(403, {"error": "a %s key may not do this" % key["kind"]})
-            return key
-
-        def do_HEAD(self):
-            if self._who("HEAD"):
-                path = store.bundle_path(self.path[len("/bundles/"):])
-                self.send_response(200 if os.path.exists(path) else 404)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-
-        def do_PUT(self):
-            """Take a project pack. It is kept only if its contents match the sha256 in its name."""
-            if not self._who("PUT"):
-                return
-            path = store.bundle_path(self.path[len("/bundles/"):])
-            os.makedirs(store.bundles, mode=0o700, exist_ok=True)
-            left, digest = int(self.headers.get("Content-Length", 0)), hashlib.sha256()
-            with tempfile.NamedTemporaryFile(dir=store.bundles, delete=False) as tmp:
-                while left > 0:
-                    block = self.rfile.read(min(left, 1 << 20))
-                    if not block:
+    async def _connection(self, reader, writer):
+        self.connections += 1
+        try:
+            while True:
+                try:
+                    line = await asyncio.wait_for(reader.readline(), IDLE_S)
+                except asyncio.TimeoutError:
+                    break
+                if not line:
+                    break
+                parts = line.decode("latin-1").split()
+                if len(parts) != 3 or not parts[2].startswith("HTTP/1."):
+                    await self._reply(writer, 400, {"error": "not an HTTP request"}, keep=False)
+                    break
+                method, path, version = parts
+                headers, size = {}, len(line)
+                while True:
+                    h = await asyncio.wait_for(reader.readline(), 30)
+                    size += len(h)
+                    if size > MAX_HEADERS:
+                        raise ValueError("headers too long")
+                    if h in (b"\r\n", b"\n", b""):
                         break
-                    tmp.write(block)
-                    digest.update(block)
-                    left -= len(block)
-            if digest.hexdigest() != os.path.basename(path)[:64]:
-                os.unlink(tmp.name)
-                return self._reply(400, {"error": "the pack does not match its sha256"})
-            os.replace(tmp.name, path)
-            self._reply(200, {"kept": True})
+                    name, _, value = h.decode("latin-1").partition(":")
+                    headers[name.strip().lower()] = value.strip()
+                keep = version == "HTTP/1.1" and headers.get("connection", "").lower() != "close"
+                if not await self._request(method, path, headers, reader, writer, keep) or not keep:
+                    break
+        except (ConnectionError, ssl.SSLError, asyncio.IncompleteReadError, asyncio.TimeoutError,
+                asyncio.CancelledError, ValueError, OSError):
+            pass                     # a machine that hangs up or talks nonsense is its own problem
+        finally:
+            writer.close()
 
-        def do_GET(self):
-            if not self._who("GET"):
-                return
-            if self.path.startswith("/bundles/"):
-                path = store.bundle_path(self.path[len("/bundles/"):])
-                if not os.path.exists(path):
-                    return self._reply(404, {"error": "no such pack"})
-                self.send_response(200)
-                self.send_header("Content-Type", "application/gzip")
-                self.send_header("Content-Length", str(os.path.getsize(path)))
-                self.end_headers()
-                with open(path, "rb") as f:
-                    shutil.copyfileobj(f, self.wfile)
-                return
-            if self.path == "/status":
-                return self._reply(200, store.status())
-            job = store.job(self.path[len("/jobs/"):])
-            return self._reply(200, job) if job else self._reply(404, {"error": "no such job"})
+    async def _reply(self, writer, code, body, keep=True, content_type="application/json", extra=None):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        head = ["HTTP/1.1 %d %s" % (code, HTTPStatus(code).phrase), "Content-Type: " + content_type,
+                "Content-Length: %d" % len(data)] + (extra or [])
+        if not keep:
+            head.append("Connection: close")
+        writer.write(("\r\n".join(head) + "\r\n\r\n").encode("latin-1") + data)
+        await writer.drain()
 
-        def do_POST(self):
-            key = self._who("POST")
-            if not key:
+    def _who(self, method, path, headers):
+        """(key, None) when this request may be made, else (None, (code, why)).
+
+        No key, or an unknown one: 401. A path that does not exist: 404, and
+        only for a known key. A key of the wrong kind: 403.
+        """
+        sent = headers.get("authorization", "")
+        if self.token and hmac.compare_digest(sent.encode("utf-8", "replace"), ("Bearer " + self.token).encode()):
+            key = {"name": None, "kind": "send"}
+        else:
+            key = self.store.key_for(sent[len("Bearer "):]) if sent.startswith("Bearer ") else None
+        if not key:
+            return None, (401, "wrong or missing key")
+        sha = None
+        if path.startswith("/bundles/") and method in ("HEAD", "GET", "PUT"):
+            action, sha = ("put_pack" if method == "PUT" else "get_pack"), path[len("/bundles/"):]
+        elif method == "GET" and path.startswith("/jobs/"):
+            action = "job"
+        else:
+            action = ACTIONS.get((method, path))
+        if not action or (sha and not self.store.bundle_path(sha)):
+            return None, (404, "no such path")
+        holds = bool(sha) and key["name"] is not None and self.store.holds_pack(key["name"], sha)
+        if not self.may(key["kind"], action, holds):
+            return None, (403, "a %s key may not do this" % key["kind"])
+        return key, None
+
+    async def _request(self, method, path, headers, reader, writer, keep):
+        """Answer one request. Returns False when the connection cannot carry another one."""
+        if "chunked" in headers.get("transfer-encoding", "").lower():
+            await self._reply(writer, 411, {"error": "send a Content-Length"}, keep=False)
+            return False
+        try:
+            length = int(headers.get("content-length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0:
+            await self._reply(writer, 400, {"error": "bad Content-Length"}, keep=False)
+            return False
+        key, refused = self._who(method, path, headers)
+        if refused:
+            # The body, if any, was not read: this connection cannot be trusted for another request.
+            await self._reply(writer, refused[0], {"error": refused[1]}, keep=False)
+            return False
+        if method == "PUT":
+            return await self._put(path, length, reader, writer, keep)
+        if length > MAX_JSON:
+            await self._reply(writer, 413, {"error": "request too large"}, keep=False)
+            return False
+        body = await reader.readexactly(length) if length else b""
+        store = self.store
+        if method == "HEAD":
+            exists = os.path.exists(store.bundle_path(path[len("/bundles/"):]))
+            writer.write(("HTTP/1.1 %d %s\r\nContent-Length: 0\r\n\r\n"
+                          % ((200, "OK") if exists else (404, "Not Found"))).encode())
+            await writer.drain()
+            return True
+        if method == "GET":
+            if path.startswith("/bundles/"):
+                return await self._send_pack(store.bundle_path(path[len("/bundles/"):]), writer, keep)
+            if path == "/status":
+                return await self._reply(writer, 200, store.status(), keep) or True
+            job = store.job(path[len("/jobs/"):])
+            await self._reply(writer, 200 if job else 404, job or {"error": "no such job"}, keep)
+            return True
+        try:
+            data = json.loads(body or b"{}")
+            if path == "/jobs":
+                answer = {"job": store.add_job(data.get("name", ""), data["pieces"], data.get("bundle"),
+                                               data.get("setup"))}
+            else:
+                # A lend key speaks only for the machine it was made for, whatever name the request gives.
+                agent = key["name"] if key["kind"] == "lend" else data["agent"]
+                if path == "/pull":
+                    answer = {"piece": store.pull(agent, data["offer"], data.get("machine"), data.get("take", True))}
+                elif path == "/beat":
+                    answer = {"yours": store.beat(agent, data["piece"])}
+                elif path == "/beats":
+                    answer = {"yours": store.beat_many(agent, data["pieces"])}
+                else:
+                    answer = {"taken": store.finish(
+                        agent, data["piece"], data["outcome"], data.get("exit_code"), data.get("seconds"),
+                        data.get("output", ""), data.get("note", ""), data.get("peak_gb"))}
+        except (KeyError, ValueError, TypeError) as e:
+            await self._reply(writer, 400, {"error": "bad request: %r" % (e,)}, keep)
+            return True
+        await self._reply(writer, 200, answer, keep)
+        return True
+
+    async def _send_pack(self, path, writer, keep):
+        if not os.path.exists(path):
+            await self._reply(writer, 404, {"error": "no such pack"}, keep)
+            return True
+        size = os.path.getsize(path)
+        head = "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: %d\r\n%s\r\n" % (
+            size, "" if keep else "Connection: close\r\n")
+        writer.write(head.encode())
+        with open(path, "rb") as f:
+            while True:
+                block = f.read(1 << 20)
+                if not block:
+                    break
+                writer.write(block)
+                await writer.drain()
+        return True
+
+    async def _put(self, path, length, reader, writer, keep):
+        """Take a project pack. It is kept only if its contents match the sha256 in its name."""
+        target = self.store.bundle_path(path[len("/bundles/"):])
+        os.makedirs(self.store.bundles, mode=0o700, exist_ok=True)
+        digest, left = hashlib.sha256(), length
+        with tempfile.NamedTemporaryFile(dir=self.store.bundles, delete=False) as tmp:
+            while left > 0:
+                block = await reader.read(min(left, 1 << 20))
+                if not block:
+                    break
+                tmp.write(block)
+                digest.update(block)
+                left -= len(block)
+        if left or digest.hexdigest() != os.path.basename(target)[:64]:
+            os.unlink(tmp.name)
+            await self._reply(writer, 400, {"error": "the pack does not match its sha256"}, keep=not left and keep)
+            return not left
+        os.replace(tmp.name, target)
+        await self._reply(writer, 200, {"kept": True}, keep)
+        return True
+
+
+def _raise_open_file_limit(want=65536):
+    """Each kept connection is an open file: lift this process's limit as far as the system allows."""
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        for n in (want, 32768, 10240):
+            target = n if hard == resource.RLIM_INFINITY else min(n, hard)
+            if target <= soft:
                 return
             try:
-                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
-                if self.path == "/jobs":
-                    return self._reply(200, {"job": store.add_job(
-                        body.get("name", ""), body["pieces"], body.get("bundle"), body.get("setup"))})
-                # A lend key speaks only for the machine it was made for, whatever name the request gives.
-                agent = key["name"] if key["kind"] == "lend" else body["agent"]
-                if self.path == "/pull":
-                    return self._reply(200, {"piece": store.pull(agent, body["offer"], body.get("machine"),
-                                                                 body.get("take", True))})
-                if self.path == "/beat":
-                    return self._reply(200, {"yours": store.beat(agent, body["piece"])})
-                return self._reply(200, {"taken": store.finish(
-                    agent, body["piece"], body["outcome"], body.get("exit_code"),
-                    body.get("seconds"), body.get("output", ""), body.get("note", ""), body.get("peak_gb"))})
-            except (KeyError, ValueError, TypeError) as e:
-                return self._reply(400, {"error": "bad request: %r" % (e,)})
-
-    return _Server((host, port), Handler)
-
-
-class _Server(ThreadingHTTPServer):
-    daemon_threads = True
-
-    def handle_error(self, request, client_address):
-        """A machine that fails the handshake or hangs up is its own problem, not one to print."""
-        if isinstance(sys.exc_info()[1], (ssl.SSLError, ConnectionError, socket.timeout)):
-            return
-        super().handle_error(request, client_address)
+                resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+                return
+            except (ValueError, OSError):
+                continue
+    except ImportError:
+        pass                         # Windows: no such limit to lift

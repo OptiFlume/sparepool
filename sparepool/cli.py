@@ -88,9 +88,7 @@ def serve(a):
     token = _token(create=True)
     os.makedirs(HOME, mode=0o700, exist_ok=True)
     store = Store(_path("pool.db"), bundles=_path("bundles"))
-    server = make_server(store, a.host, a.port, token)
-    server.socket = door.server_context(HOME).wrap_socket(server.socket, server_side=True,
-                                                          do_handshake_on_connect=False)
+    server = make_server(store, a.host, a.port, token, ssl_context=door.server_context(HOME))
     print("scheduler on https://%s:%d  (owner's key in %s)" % (a.host, a.port, _path("token")), flush=True)
     if a.host not in ("127.0.0.1", "localhost"):
         print("open to other machines: each needs its own key (`sparepool key add NAME`)", flush=True)

@@ -2,6 +2,7 @@
 import os
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -21,9 +22,7 @@ class Door(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.home, True)
-        self.server = make_server(Store(), "127.0.0.1", 0, "owner")
-        self.server.socket = door.server_context(self.home).wrap_socket(
-            self.server.socket, server_side=True, do_handshake_on_connect=False)
+        self.server = make_server(Store(), "127.0.0.1", 0, "owner", ssl_context=door.server_context(self.home))
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
@@ -34,7 +33,7 @@ class Door(unittest.TestCase):
         self.assertIn("agents", Client(self.url, "owner", self.cert).status())
         stranger = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, stranger, True)
-        with self.assertRaises(urllib.error.URLError):
+        with self.assertRaises(ssl.SSLError):
             Client(self.url, "owner", door.ensure_cert(stranger)[0]).status()
 
     def test_a_join_code_pins_the_right_scheduler_only(self):

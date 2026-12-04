@@ -1,9 +1,18 @@
-"""Talk to a scheduler. Used by agents and by the commands."""
+"""Talk to a scheduler. Used by agents and by the commands.
+
+One connection is kept open and reused, so a machine pays for the encrypted
+handshake once, not on every request. Project packs travel on a connection of
+their own, so a long download never holds up a heartbeat.
+"""
+import http.client
+import io
 import json
 import os
 import shutil
+import ssl
+import threading
 import urllib.error
-import urllib.request
+import urllib.parse
 
 from . import door
 
@@ -12,49 +21,115 @@ class Client:
     def __init__(self, url, token, cafile=None):
         """`cafile`: the scheduler's own certificate, the only one trusted (see door.py)."""
         self.url, self.token = url.rstrip("/"), token
-        self._ctx = door.client_context(cafile) if self.url.startswith("https:") and cafile else None
+        parts = urllib.parse.urlsplit(self.url)
+        self._https = parts.scheme == "https"
+        self._host, self._port = parts.hostname, parts.port or (443 if self._https else 80)
+        self._ctx = None
+        if self._https:
+            self._ctx = door.client_context(cafile) if cafile else ssl.create_default_context()
+        self._conn = None
+        self._lock = threading.Lock()
 
-    def _open(self, req, timeout):
-        return urllib.request.urlopen(req, timeout=timeout, context=self._ctx)
+    def _connect(self, timeout):
+        if self._https:
+            return http.client.HTTPSConnection(self._host, self._port, timeout=timeout, context=self._ctx)
+        return http.client.HTTPConnection(self._host, self._port, timeout=timeout)
+
+    def _refused(self, path, response, payload):
+        return urllib.error.HTTPError(self.url + path, response.status, response.reason, response.headers,
+                                      io.BytesIO(payload))
 
     def call(self, path, body=None):
-        req = urllib.request.Request(
-            self.url + path, data=None if body is None else json.dumps(body).encode(),
-            headers={"Authorization": "Bearer " + self.token, "Content-Type": "application/json"})
-        with self._open(req, 15) as r:
-            return json.loads(r.read())
+        data = None if body is None else json.dumps(body).encode()
+        headers = {"Authorization": "Bearer " + self.token}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        with self._lock:
+            for attempt in (1, 2):
+                conn = self._conn or self._connect(15)
+                reused = conn is self._conn
+                try:
+                    conn.request("GET" if data is None else "POST", path, body=data, headers=headers)
+                    response = conn.getresponse()
+                    payload = response.read()
+                except (http.client.HTTPException, OSError) as e:
+                    conn.close()
+                    self._conn = None
+                    if reused and attempt == 1:
+                        continue         # the scheduler had closed a quiet connection: open a new one
+                    if isinstance(e, OSError):
+                        raise
+                    raise ConnectionError("the scheduler's answer was cut off: %r" % (e,))
+                self._conn = None if response.will_close else conn
+                if response.will_close:
+                    conn.close()
+                if response.status >= 400:
+                    raise self._refused(path, response, payload)
+                return json.loads(payload)
+
+    def close(self):
+        with self._lock:
+            if self._conn:
+                self._conn.close()
+                self._conn = None
 
     def submit(self, name, pieces, bundle=None, setup=None):
         return self.call("/jobs", {"name": name, "pieces": pieces, "bundle": bundle, "setup": setup})["job"]
 
-    def _bundle(self, sha, method, **more):
-        return urllib.request.Request(self.url + "/bundles/" + sha, method=method,
-                                      headers=dict({"Authorization": "Bearer " + self.token}, **more.pop("headers", {})), **more)
+    # --- project packs: each on a connection of its own ----------------------
+
+    def _pack(self, method, sha, timeout, body=None, size=None):
+        conn = self._connect(timeout)
+        headers = {"Authorization": "Bearer " + self.token}
+        if size is not None:
+            headers["Content-Length"] = str(size)
+        conn.request(method, "/bundles/" + sha, body=body, headers=headers)
+        return conn, conn.getresponse()
 
     def has_bundle(self, sha):
+        conn, response = self._pack("HEAD", sha, 15)
         try:
-            with self._open(self._bundle(sha, "HEAD"), 15):
-                return True
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
+            response.read()
+            if response.status == 404:
                 return False
-            raise
+            if response.status >= 400:
+                raise self._refused("/bundles/" + sha, response, b"")
+            return True
+        finally:
+            conn.close()
 
     def put_bundle(self, sha, path):
         with open(path, "rb") as f:
-            req = self._bundle(sha, "PUT", data=f, headers={"Content-Length": str(os.path.getsize(path))})
-            with self._open(req, 600) as r:
-                return json.loads(r.read())
+            conn, response = self._pack("PUT", sha, 600, body=f, size=os.path.getsize(path))
+        try:
+            payload = response.read()
+            if response.status >= 400:
+                raise self._refused("/bundles/" + sha, response, payload)
+            return json.loads(payload)
+        finally:
+            conn.close()
 
     def get_bundle(self, sha, dest):
-        with self._open(self._bundle(sha, "GET"), 600) as r, open(dest, "wb") as f:
-            shutil.copyfileobj(r, f)
+        conn, response = self._pack("GET", sha, 600)
+        try:
+            if response.status >= 400:
+                raise self._refused("/bundles/" + sha, response, response.read())
+            with open(dest, "wb") as f:
+                shutil.copyfileobj(response, f)
+        finally:
+            conn.close()
+
+    # --- a machine's own work -------------------------------------------------
 
     def pull(self, agent, offer, machine=None, take=True):
         return self.call("/pull", {"agent": agent, "offer": offer, "machine": machine, "take": take})["piece"]
 
     def beat(self, agent, piece_id):
         return self.call("/beat", {"agent": agent, "piece": piece_id})["yours"]
+
+    def beats(self, agent, piece_ids):
+        """One heartbeat for all of this machine's pieces: the ids still its own."""
+        return set(self.call("/beats", {"agent": agent, "pieces": list(piece_ids)})["yours"])
 
     def done(self, agent, piece_id, outcome, **details):
         return self.call("/done", dict(details, agent=agent, piece=piece_id, outcome=outcome))["taken"]
