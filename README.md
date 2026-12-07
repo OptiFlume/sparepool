@@ -281,9 +281,9 @@ on a Windows machine.
 
 ## Not built yet
 
-- **Proof on Windows.** The Windows layer is written to the documented calls
-  but has run only through its arithmetic tests; `sparepool selftest` on a PC
-  is its first real run.
+- **Proof on a Windows PC in use.** `sparepool selftest` passes on GitHub's
+  Windows machines on every pull request, but no Windows PC has yet lent while
+  its owner worked on it.
 - **A stronger box.** A piece runs as the machine's user and can read their
   files. A separate user account per machine, then a virtual machine, before
   anyone's machine but your household's.
