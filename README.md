@@ -290,7 +290,7 @@ on a Windows machine.
   where it should leave them for another machine.
 - Results larger than the last few thousand characters a piece printed.
 - Pieces ask for more memory than they use (1 GB asked, 0.14 GB typical in
-  OptiFlume's suite); the scheduler could learn it.
+  a real Python test suite); the scheduler could learn it.
 - The one-minute cool-down after giving room back is too short when the owner's
   work keeps pressing for longer.
 - Linux machines, and work for Windows machines to do.
