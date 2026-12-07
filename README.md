@@ -21,7 +21,8 @@ Early, and for **machines in one household only**.
 - The scheduler's door is encrypted, and a joining machine trusts exactly that
   scheduler's certificate. It listens on its own machine only unless started
   with `--host 0.0.0.0`.
-- Not published. No licence has been chosen yet.
+- Licensed under Apache 2.0 (see the end of this file); contributions are
+  welcome, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Try it on one Mac
 
