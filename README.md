@@ -296,8 +296,8 @@ on a Windows machine.
   work keeps pressing for longer.
 - Linux machines, and work for Windows machines to do.
 - The test suite on Windows. `selftest` passes there (checked on every pull
-  request), but 21 of the 87 tests give pieces Unix shell commands (`cat`,
-  `;`, `\n` line endings) and fail.
+  request), but 21 of the 87 tests fail there, most because their pieces are
+  Unix shell commands (`cat`, `;`, `\n` line endings).
 
 ## Licence
 
