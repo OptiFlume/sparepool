@@ -80,14 +80,14 @@ class JoinThroughTheCommands(unittest.TestCase):
         self.addCleanup(proc.terminate)
         return proc
 
-    def until(self, test, seconds=30):
+    def until(self, test, seconds=30, why=lambda: ""):
         deadline = time.time() + seconds
         while time.time() < deadline:
             got = test()
             if got:
                 return got
             time.sleep(0.5)
-        self.fail("waited %d s" % seconds)
+        self.fail("waited %d s\n%s" % (seconds, why()))
 
     def test_join_watch_then_lend(self):
         owner, air = tempfile.mkdtemp(), tempfile.mkdtemp()
@@ -109,10 +109,11 @@ class JoinThroughTheCommands(unittest.TestCase):
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("403", refused.stderr)
 
-        # The readings are real, so a busy test machine would lend nothing and the
-        # test would wait forever: keep no memory back for this machine's owner.
+        # The readings are real, so a small or busy test machine (a CI runner has
+        # 3 cores) would lend nothing and the test would wait forever: keep no
+        # memory and no core back for this machine's owner.
         with open(os.path.join(air, "config.json"), "w") as f:
-            json.dump({"reserve_share": 0, "reserve_min_gb": 0}, f)
+            json.dump({"reserve_share": 0, "reserve_min_gb": 0, "spare_cores": 0}, f)
         job = self.run_cmd(owner, "submit", "--scheduler", url, "--cmd", "echo from-the-air",
                            "--need-gb", "0.05").stdout.strip()
         self.start(air, "agent")
@@ -120,7 +121,9 @@ class JoinThroughTheCommands(unittest.TestCase):
         self.assertIn("1 waiting", self.run_cmd(owner, "status", "--scheduler", url, job).stdout)
 
         self.run_cmd(air, "lend")
-        self.until(lambda: "ok" in self.run_cmd(owner, "status", "--scheduler", url, job).stdout, 45)
+        self.until(lambda: "ok" in self.run_cmd(owner, "status", "--scheduler", url, job).stdout, 45,
+                   why=lambda: self.run_cmd(owner, "status", "--scheduler", url).stdout
+                   + "the joined machine's log:\n" + open(os.path.join(air, "out.log")).read())
         self.assertIn("air  ", self.run_cmd(owner, "key", "list").stdout)
 
         self.run_cmd(owner, "key", "remove", "air")

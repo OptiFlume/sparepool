@@ -29,6 +29,7 @@ Early, and for **machines in one household only**.
 Needs nothing beyond the Python that ships with macOS (3.9 or later).
 
 ```sh
+git clone https://github.com/OptiFlume/sparepool.git && cd sparepool
 python3 -m sparepool selftest            # prove this machine's layer works
 python3 -m sparepool capacity            # what this Mac could lend right now
 python3 -m sparepool serve               # terminal 1: the scheduler
@@ -294,6 +295,9 @@ on a Windows machine.
 - The one-minute cool-down after giving room back is too short when the owner's
   work keeps pressing for longer.
 - Linux machines, and work for Windows machines to do.
+- The test suite on Windows. `selftest` passes there (checked on every pull
+  request), but 21 of the 87 tests fail there, most because their pieces are
+  Unix shell commands (`cat`, `;`, `\n` line endings).
 
 ## Licence
 
