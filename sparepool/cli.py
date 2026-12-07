@@ -155,12 +155,15 @@ def key(a):
 def join(a):
     try:
         code = door.read_code(a.code)
+    except ValueError as e:
+        sys.exit("Cannot join: %s" % e)
+    os.makedirs(HOME, mode=0o700, exist_ok=True)          # a machine joining for the first time has no folder yet
+    try:
         door.fetch_and_pin(code["u"], code["f"], _path("scheduler.pem") + ".new")
     except ValueError as e:
         sys.exit("Cannot join: %s" % e)
     except OSError as e:
         sys.exit("Cannot reach the scheduler at %s (%s). Is it running, and on this network?" % (code["u"], e))
-    os.makedirs(HOME, mode=0o700, exist_ok=True)
     os.replace(_path("scheduler.pem") + ".new", _path("scheduler.pem"))
     _write_secret(_path("key"), code["k"])
     with open(_path("join.json"), "w") as f:

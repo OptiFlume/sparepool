@@ -90,9 +90,10 @@ class JoinThroughTheCommands(unittest.TestCase):
         self.fail("waited %d s\n%s" % (seconds, why()))
 
     def test_join_watch_then_lend(self):
-        owner, air = tempfile.mkdtemp(), tempfile.mkdtemp()
+        owner, outer = tempfile.mkdtemp(), tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, owner, True)
-        self.addCleanup(shutil.rmtree, air, True)
+        self.addCleanup(shutil.rmtree, outer, True)
+        air = os.path.join(outer, ".sparepool")          # a machine that never ran sparepool has no folder yet
         port = free_port()
         url = "https://127.0.0.1:%d" % port
         self.start(owner, "serve", "--port", str(port))
