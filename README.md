@@ -79,7 +79,9 @@ heat. That is the record of what a machine really has to spare.
 The join code holds the machine's key: send it like a password, and only to
 that machine. `sparepool key list` shows every key and when its machine was
 last seen; `sparepool key remove NAME` takes one away, and that machine is
-refused from then on.
+refused from then on. `sparepool forget NAME` also takes the machine off the
+pool's list; what it finished keeps its name in the jobs' history, and pieces
+it was running go back to waiting when their leases run out.
 
 ## Two kinds of key
 

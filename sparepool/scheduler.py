@@ -188,6 +188,20 @@ class Store:
         with self._lock:
             return self._db.execute("delete from keys where name=?", (name,)).rowcount == 1
 
+    def forget(self, name):
+        """Take a machine out of the pool: its key and its line in the list of machines.
+
+        Returns {"key": bool, "machine": bool, "holding": number of pieces it is running}.
+        Those pieces come back when their leases run out, as with a removed key; what
+        it finished keeps its name, so a job's report still says where each piece ran.
+        """
+        with self._change():
+            key = self._db.execute("delete from keys where name=?", (name,)).rowcount == 1
+            machine = self._db.execute("delete from agents where name=?", (name,)).rowcount == 1
+            holding = self._db.execute("select count(*) from pieces where agent=? and state='running'",
+                                       (name,)).fetchone()[0]
+        return {"key": key, "machine": machine, "holding": holding}
+
     def keys(self):
         """Every key's name, kind, when it was made, and when its machine last asked for work."""
         with self._lock:

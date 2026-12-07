@@ -62,6 +62,20 @@ class Keys(unittest.TestCase):
         self.refused(lambda: self.air.pull("air", OFFER, MACHINE), 401)
         self.assertFalse(self.pool.store.remove_key("air"))
 
+    def test_forgetting_a_machine_takes_its_key_and_its_line(self):
+        job = self.owner.submit("two", [{"cmd": "echo one"}, {"cmd": "echo two"}])
+        first = self.air.pull("air", OFFER, MACHINE)
+        self.assertTrue(self.air.done("air", first["id"], "ok", exit_code=0))
+        self.assertIsNotNone(self.air.pull("air", OFFER, MACHINE))           # and it is still running the other
+        self.assertIn("air", [a["name"] for a in self.owner.status()["agents"]])
+
+        self.assertEqual(self.pool.store.forget("air"), {"key": True, "machine": True, "holding": 1})
+        self.assertNotIn("air", [a["name"] for a in self.owner.status()["agents"]])
+        self.refused(lambda: self.air.pull("air", OFFER, MACHINE), 401)
+        done = [p for p in self.owner.job(job)["pieces"] if p["state"] == "ok"]
+        self.assertEqual([p["agent"] for p in done], ["air"])                # the history keeps its name
+        self.assertFalse(any(self.pool.store.forget("air")[w] for w in ("key", "machine")))
+
     def test_keys_are_named_once_and_never_kept(self):
         with self.assertRaises(ValueError):
             self.pool.store.add_key("air")

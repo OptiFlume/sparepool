@@ -132,3 +132,10 @@ class JoinThroughTheCommands(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as caught:
             own_key.pull("air", {"gb": 1, "cores": 1, "away": True})
         self.assertEqual(caught.exception.code, 401)
+
+        forgot = self.run_cmd(owner, "forget", "air").stdout                   # its key is gone; now its line too
+        self.assertIn("Forgot air: its place in the list.", forgot)
+        self.assertNotIn("air ", self.run_cmd(owner, "status", "--scheduler", url).stdout)
+        again = self.run_cmd(owner, "forget", "air", check=False)
+        self.assertNotEqual(again.returncode, 0)
+        self.assertIn("No machine named 'air'", again.stderr)

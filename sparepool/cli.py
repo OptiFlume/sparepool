@@ -152,6 +152,19 @@ def key(a):
         print("removed" if store.remove_key(a.name) else "no key named %r" % a.name)
 
 
+def forget(a):
+    store = Store(_path("pool.db"), bundles=_path("bundles"))
+    gone = store.forget(a.name)
+    if not (gone["key"] or gone["machine"]):
+        sys.exit("No machine named %r in this pool." % a.name)
+    what = [w for w, done in (("its key", gone["key"]), ("its place in the list", gone["machine"])) if done]
+    print("Forgot %s: %s." % (a.name, " and ".join(what)))
+    if gone["holding"]:
+        print("It was running %d piece(s); they go back to waiting when their leases run out." % gone["holding"])
+    if not gone["key"]:
+        print("It had no key of its own, so it appears again if its agent runs with the owner's key.")
+
+
 def join(a):
     try:
         code = door.read_code(a.code)
@@ -398,6 +411,10 @@ def main(argv=None):
     p.add_argument("--url", help="the scheduler's address as that machine will reach it "
                                  "(default: https://<this machine>.local:7878)")
     p.set_defaults(run=key)
+
+    p = sub.add_parser("forget", help="take a machine out of the pool: its key and its place in the list")
+    p.add_argument("name")
+    p.set_defaults(run=forget)
 
     p = sub.add_parser("join", help="join a pool with the code its owner gave you")
     p.add_argument("code")
