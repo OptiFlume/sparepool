@@ -294,3 +294,7 @@ on a Windows machine.
   work keeps pressing for longer.
 - Linux machines, and work for Windows machines to do.
 
+## Licence
+
+Copyright 2026 OptiFlume LLC. Licensed under the Apache License, Version 2.0;
+see [LICENSE](LICENSE) and [NOTICE](NOTICE).

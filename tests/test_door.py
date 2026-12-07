@@ -1,4 +1,5 @@
 """The encrypted door, and joining through the real commands."""
+import json
 import os
 import shutil
 import socket
@@ -108,7 +109,10 @@ class JoinThroughTheCommands(unittest.TestCase):
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("403", refused.stderr)
 
-        # Small enough to fit whatever this machine really has spare: its readings are real.
+        # The readings are real, so a busy test machine would lend nothing and the
+        # test would wait forever: keep no memory back for this machine's owner.
+        with open(os.path.join(air, "config.json"), "w") as f:
+            json.dump({"reserve_share": 0, "reserve_min_gb": 0}, f)
         job = self.run_cmd(owner, "submit", "--scheduler", url, "--cmd", "echo from-the-air",
                            "--need-gb", "0.05").stdout.strip()
         self.start(air, "agent")
