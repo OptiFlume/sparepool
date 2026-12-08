@@ -549,6 +549,26 @@ def make_server(store, host="127.0.0.1", port=7878, token="", may=None, ssl_cont
     return Door(store, host, port, token, may or policy.key_may, ssl_context, hosted)
 
 
+# What a person sees who opens a hosted coordinator's address in a browser. Machines never ask for it.
+PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sparepool coordinator</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;max-width:40em;margin:3em auto;padding:0 1em;color:#222}
+code{background:#f3f3f3;padding:.1em .3em;border-radius:3px}@media(prefers-color-scheme:dark){
+body{background:#111;color:#ddd}code{background:#222}}a{color:inherit}</style></head><body>
+<h1>sparepool</h1>
+<p>This is a sparepool coordinator. It hands work to the machines in each group: your own Macs and
+Windows PCs, run in their spare capacity and handed back the moment their owner needs them. Groups never
+see each other.</p>
+<p>Start a group of your own machines:</p>
+<p><code>curl -fsSL https://raw.githubusercontent.com/OptiFlume/sparepool/main/install.py | python3 -</code><br>
+then <code>sparepool create our-macs --at &lt;this address&gt;</code></p>
+<p><a href="https://github.com/OptiFlume/sparepool">sparepool on GitHub</a> (open source, Apache 2.0).
+Made by <a href="https://optiflume.ai/?utm_source=sparepool&amp;utm_medium=coordinator">OptiFlume</a>.</p>
+</body></html>
+"""
+
+
 class Hosted:
     """A coordinator open to anyone: the limits that keep one group, or one address, from taking it over."""
 
@@ -732,6 +752,9 @@ class Door:
             return False
         if method == "POST" and path == "/groups":
             return await self._new_group(headers, length, reader, writer, keep)
+        if self.hosted and method == "GET" and path == "/" and not length:
+            await self._reply(writer, 200, PAGE.encode(), keep, content_type="text/html; charset=utf-8")
+            return True
         key, refused = self._who(method, path, headers)
         if refused:
             # The body, if any, was not read: this connection cannot be trusted for another request.
