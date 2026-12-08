@@ -28,8 +28,9 @@ x = bytearray(os.urandom(%d * 2**20))
 n = 0
 while True:                                # the count stops while the piece is frozen
     n += 1
-    with open(sys.argv[1], "w") as f:
+    with open(sys.argv[1] + ".new", "w") as f:   # whole or not at all: a reader never sees it half-written
         f.write(str(n))
+    os.replace(sys.argv[1] + ".new", sys.argv[1])
     if n %% 4 == 0:
         touch(x)
     time.sleep(0.05)
@@ -88,10 +89,12 @@ def run(say=print, hold_mb=120):
         time.sleep(0.3)
         a = _count(counter)
         time.sleep(1)
-        check("freezes a piece", _count(counter) == a and a > 0, "count stayed at %d" % a)
+        b = _count(counter)
+        check("freezes a piece", b == a and a > 0, "count stayed at %d" % b)
         piece.resume()
         time.sleep(1)
-        check("wakes a piece", _count(counter) > a, "count went on to %d" % _count(counter))
+        c = _count(counter)
+        check("wakes a piece", c > a, "count went on to %d" % c)
         piece.set_background(False, use)
         piece.set_background(True, runner.usage([piece]))
         check("moves a piece in front of and behind the owner", True)
