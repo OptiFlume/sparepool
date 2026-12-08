@@ -26,6 +26,26 @@ Steps:
 `--plain` makes sparepool speak unencrypted HTTP, so it refuses any address
 but `127.0.0.1`: only Caddy, on the same machine, can reach it.
 
+## Without a server: Cloudflare Tunnel
+
+`sparepool.dev` runs this way, on one Mac at no cost. The Mac connects out to
+Cloudflare, so no port is opened and its address stays hidden.
+
+1. Put your domain on Cloudflare, create a tunnel, and send your name to
+   `http://127.0.0.1:7879` (Zero Trust, Networks, Tunnels).
+2. Run the coordinator with its own folder, apart from any pool of your own:
+
+       SPAREPOOL_HOME=~/.sparepool-coordinator sparepool serve --hosted --plain --port 7879 --pack-mb 95
+
+3. Run `cloudflared tunnel run --token-file FILE`, with the tunnel's token in
+   a file only you can read.
+
+Cloudflare's free plan refuses uploads over 100 MB, so `--pack-mb 95` turns a
+larger pack away with a clear message first. Cloudflare passes each caller's
+own address on, so the limits per address keep working. Start both at login
+(a LaunchAgent on a Mac), and keep the Mac awake: `caffeinate -s` in front of
+the coordinator's command does that while it is plugged in.
+
 ## Limits
 
 Each group has its own limits, so one group cannot take over the coordinator:
@@ -40,7 +60,7 @@ There are also limits that apply to every group, set in `Hosted` in
 `sparepool/scheduler.py`:
 
 - Each key may send 20 requests a second, with bursts of up to 200.
-- A project pack may be at most 500 MB.
+- A project pack may be at most 500 MB (`serve --pack-mb N` changes it).
 - One address may make at most 3 groups an hour.
 
 To change one group's limits, run this on the coordinator:

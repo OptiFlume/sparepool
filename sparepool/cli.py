@@ -44,6 +44,7 @@ from .scheduler import Hosted, Store, make_server
 from .workspace import Workspaces
 
 HOME = os.path.expanduser(os.environ.get("SPAREPOOL_HOME", "~/.sparepool"))
+COORDINATOR = "https://sparepool.dev"           # the coordinator OptiFlume runs; --at names another
 LOCAL = "https://127.0.0.1:7878"
 
 
@@ -100,7 +101,7 @@ def serve(a):
     if a.plain and a.host not in ("127.0.0.1", "localhost", "::1"):
         sys.exit("--plain sends keys unencrypted: only on 127.0.0.1, behind a proxy that holds the certificate.")
     store = Store(_path("pool.db"), bundles=_path("bundles"))
-    hosted = Hosted(behind_proxy=a.plain) if a.hosted else None
+    hosted = Hosted(behind_proxy=a.plain, pack_mb=a.pack_mb) if a.hosted else None
     server = make_server(store, a.host, a.port, token, ssl_context=None if a.plain else door.server_context(HOME),
                          hosted=hosted)
     print("scheduler on %s://%s:%d  (owner's key in %s)" % ("http" if a.plain else "https", a.host, a.port,
@@ -225,9 +226,7 @@ def _already_in_a_pool(replace):
 
 
 def create(a):
-    url = (a.at or os.environ.get("SPAREPOOL_COORDINATOR", "")).rstrip("/")
-    if not url:
-        sys.exit("Name the coordinator: sparepool create %s --at https://..." % a.name)
+    url = (a.at or os.environ.get("SPAREPOOL_COORDINATOR") or COORDINATOR).rstrip("/")
     _already_in_a_pool(a.replace)
     made = Client(url, "").create_group(a.name)
     os.makedirs(HOME, mode=0o700, exist_ok=True)
@@ -550,6 +549,8 @@ def main(argv=None):
     p.add_argument("--hosted", action="store_true", help="a coordinator anyone may start a group on, within limits")
     p.add_argument("--plain", action="store_true",
                    help="no encryption here: a proxy in front (e.g. Caddy) holds the public certificate")
+    p.add_argument("--pack-mb", type=float, default=500,
+                   help="with --hosted: the largest project pack a group may send (Cloudflare's free plan: 95)")
     p.set_defaults(run=serve)
 
     p = sub.add_parser("limits", help="on a coordinator: show or change one group's limits")
@@ -559,7 +560,7 @@ def main(argv=None):
 
     p = sub.add_parser("create", help="make a group on a hosted coordinator; this machine joins it")
     p.add_argument("name", help="the group's name, e.g. our-macs")
-    p.add_argument("--at", help="the coordinator's address (default: $SPAREPOOL_COORDINATOR)")
+    p.add_argument("--at", help="the coordinator's address (default: $SPAREPOOL_COORDINATOR, else %s)" % COORDINATOR)
     p.add_argument("--name-here", help="this machine's name in the group (default: its host name)")
     p.add_argument("--replace", action="store_true", help="leave the pool this machine is in for the new group")
     p.add_argument("--no-login", action="store_true", help="do not start at login; run `sparepool agent` by hand")

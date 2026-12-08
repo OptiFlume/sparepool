@@ -35,8 +35,13 @@ irm https://raw.githubusercontent.com/OptiFlume/sparepool/main/install.py | py -
 **2. Make your group** on the machine you give work from:
 
 ```sh
-sparepool create our-macs --at https://COORDINATOR
+sparepool create our-macs
 ```
+
+This makes the group on `sparepool.dev`, the coordinator OptiFlume runs at no
+cost. It runs on one Mac, so it can be down for a while; your machines wait
+and carry on when it is back. A project sent with `--ship` can be at most
+95 MB there. To use another coordinator, add `--at https://...`.
 
 That machine is now in the group, and it holds the group's owner key in
 `~/.sparepool/key`. Whoever holds that key owns the group: keep it like a
