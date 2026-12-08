@@ -1,0 +1,13 @@
+# A hosted coordinator: Caddy holds the public certificate (it gets one from
+# Let's Encrypt on its own) and passes requests to sparepool on this machine.
+# Replace pool.example.com with the coordinator's name.
+pool.example.com {
+	request_body {
+		max_size 600MB          # a little over sparepool's own pack limit (500 MB)
+	}
+	reverse_proxy 127.0.0.1:7878 {
+		transport http {
+			keepalive 120s        # machines keep one connection open
+		}
+	}
+}

@@ -1,7 +1,13 @@
 """The commands.
 
+A group on a hosted coordinator (no scheduler of your own, no account):
+    sparepool create NAME --at URL   make a group; this machine joins it
+    sparepool invite NAME [--send]   a join code for another machine of yours
+    sparepool forget NAME            take a machine out of the group
+
 On the machine that runs the scheduler:
     sparepool serve                  run the scheduler (an encrypted door)
+    sparepool serve --hosted --plain a coordinator behind a proxy, open to new groups
     sparepool key add NAME           a key and join code for one machine
     sparepool key list | remove NAME the keys, and taking one away
     sparepool submit --cmd "..."     give the pool a job (one --cmd per piece)
@@ -20,6 +26,7 @@ On a machine that lends (its owner's commands):
 import argparse
 import json
 import os
+import re
 import secrets
 import shlex
 import signal
@@ -28,11 +35,11 @@ import sys
 import time
 import urllib.error
 
-from . import capacity, door, login, policy, readings, selftest, ship
+from . import __version__, capacity, door, login, policy, readings, selftest, ship
 from .adapters import pytest as pytest_adapter
 from .agent import Agent
 from .client import Client
-from .scheduler import Store, make_server
+from .scheduler import Hosted, Store, make_server
 from .workspace import Workspaces
 
 HOME = os.path.expanduser(os.environ.get("SPAREPOOL_HOME", "~/.sparepool"))
@@ -79,6 +86,8 @@ def _client(url=None):
         key = open(_path("key")).read().strip()            # a joined machine's own key
     else:
         key = _token()                                    # the scheduler's machine: the owner's key
+    if joined.get("verify") == "ca" and url == joined.get("scheduler"):
+        return Client(url, key)                           # a hosted coordinator: a public certificate
     pinned = _path("scheduler.pem")
     cafile = pinned if os.path.exists(pinned) else door.cert_paths(HOME)[0]
     return Client(url, key, cafile if os.path.exists(cafile) else None)
@@ -87,10 +96,17 @@ def _client(url=None):
 def serve(a):
     token = _token(create=True)
     os.makedirs(HOME, mode=0o700, exist_ok=True)
+    if a.plain and a.host not in ("127.0.0.1", "localhost", "::1"):
+        sys.exit("--plain sends keys unencrypted: only on 127.0.0.1, behind a proxy that holds the certificate.")
     store = Store(_path("pool.db"), bundles=_path("bundles"))
-    server = make_server(store, a.host, a.port, token, ssl_context=door.server_context(HOME))
-    print("scheduler on https://%s:%d  (owner's key in %s)" % (a.host, a.port, _path("token")), flush=True)
-    if a.host not in ("127.0.0.1", "localhost"):
+    hosted = Hosted(behind_proxy=a.plain) if a.hosted else None
+    server = make_server(store, a.host, a.port, token, ssl_context=None if a.plain else door.server_context(HOME),
+                         hosted=hosted)
+    print("scheduler on %s://%s:%d  (owner's key in %s)" % ("http" if a.plain else "https", a.host, a.port,
+                                                           _path("token")), flush=True)
+    if hosted:
+        print("hosting groups: anyone may start one (`sparepool create NAME --at URL`), within its limits", flush=True)
+    elif a.host not in ("127.0.0.1", "localhost"):
         print("open to other machines: each needs its own key (`sparepool key add NAME`)", flush=True)
     try:
         server.serve_forever()
@@ -152,9 +168,112 @@ def key(a):
         print("removed" if store.remove_key(a.name) else "no key named %r" % a.name)
 
 
-def forget(a):
+def limits(a):
+    """On a coordinator's own machine: show or change one group's limits."""
     store = Store(_path("pool.db"), bundles=_path("bundles"))
-    gone = store.forget(a.name)
+    if a.change:
+        changes = {}
+        for item in a.change:
+            name, equals, value = item.partition("=")
+            if not equals or not value.isdigit():
+                sys.exit("Write a change as name=number, for example machines=50.")
+            changes[name] = int(value)
+        try:
+            store.set_limits(a.group, **dict({k: v for k, v in (store.group(a.group) or {}).get("limits", {}).items()
+                                              if k not in changes}, **changes))
+        except ValueError as e:
+            sys.exit(str(e))
+    found = store.group(a.group)
+    if not found:
+        sys.exit("No group %r on this coordinator." % a.group)
+    print("group %s (%s), made %s" % (found["name"], a.group, time.strftime("%Y-%m-%d", time.localtime(found["created"]))))
+    for name, value in sorted(found["limits"].items()):
+        print("  %-15s %d" % (name, value))
+
+
+def _this_machine():
+    """This machine's name in a pool: its host name, in the letters a name may have."""
+    name = re.sub(r"[^A-Za-z0-9._-]", "-", socket.gethostname().split(".")[0]).strip("-._") or "this-machine"
+    return name[:63]
+
+
+def _start(url, name, key, verify, no_login, group=None):
+    """Write down the pool this machine is in, say hello, and start the agent at login, watching only."""
+    _write_secret(_path("key"), key)
+    joined = {"scheduler": url, "name": name, "verify": verify}
+    if group:
+        joined["group"] = group
+    with open(_path("join.json"), "w") as f:
+        json.dump(joined, f, indent=2)
+    with open(_path("mode"), "w") as f:
+        f.write("watch\n")                               # a new machine only reports until its owner says lend
+    _client().pull(name, {"gb": 0, "cores": 0, "away": False, "held": "watching"}, capacity.machine(), take=False)
+    print("Once a minute it tells the pool's owner what it could lend, whether someone is using it, and "
+          "whether it is on battery; the scheduler keeps %d days of that." % (readings.KEEP_S // 86400))
+    if no_login:
+        print("Start it with: sparepool agent")
+    else:
+        print("Starts at login, watching only: %s" % login.install(HOME))
+    print("It takes no work yet. `sparepool lend` lets it; `sparepool pause` stops it; `sparepool leave` removes it.")
+
+
+def _already_in_a_pool(replace):
+    joined = _joined()
+    if joined and not replace:
+        sys.exit("This machine is already in the pool at %s. Add --replace to leave it for this one."
+                 % joined.get("scheduler"))
+
+
+def create(a):
+    url = (a.at or os.environ.get("SPAREPOOL_COORDINATOR", "")).rstrip("/")
+    if not url:
+        sys.exit("Name the coordinator: sparepool create %s --at https://..." % a.name)
+    _already_in_a_pool(a.replace)
+    made = Client(url, "").create_group(a.name)
+    os.makedirs(HOME, mode=0o700, exist_ok=True)
+    if os.path.exists(_path("scheduler.pem")):
+        os.unlink(_path("scheduler.pem"))                 # a hosted coordinator has a public certificate
+    print("Made the group %s at %s. Its owner's key is in %s: whoever holds it owns the group."
+          % (a.name, url, _path("key")))
+    _start(url, a.name_here or _this_machine(), made["key"], "ca", a.no_login, made["group"])
+    print("Bring in another machine: sparepool invite NAME")
+
+
+def invite(a):
+    joined = _joined()
+    client = _client()
+    try:
+        secret = client.invite(a.name, "send" if a.send else "lend")
+    except urllib.error.HTTPError as e:
+        sys.exit("Cannot invite %s: %s" % (a.name, _why(e)))
+    if joined.get("verify") == "ca":
+        url, pin = joined["scheduler"], ""                 # they check its public certificate, as this one does
+    elif joined:
+        url, pin = joined["scheduler"], door.fingerprint(open(_path("scheduler.pem")).read())
+    else:
+        url, pin = a.url or _default_url(), door.fingerprint(open(door.ensure_cert(HOME)[0]).read())
+    code = door.make_code(url, a.name, secret, pin)
+    print("A %s key for %s. On that machine, run:\n\n  sparepool join %s\n"
+          % ("send" if a.send else "lend", a.name, code))
+    print("The code holds the key: send it like a password, and only to that machine.")
+    print("`sparepool forget %s` takes it away." % a.name)
+
+
+def _why(e):
+    try:
+        return json.loads(e.read())["error"]
+    except (ValueError, KeyError, OSError):
+        return str(e)
+
+
+def forget(a):
+    if _joined():
+        try:
+            gone = _client().forget(a.name)                # a machine of a group: ask the coordinator
+        except urllib.error.HTTPError as e:
+            sys.exit("Cannot forget %s: %s" % (a.name, _why(e)))
+    else:
+        gone = Store(_path("pool.db"), bundles=_path("bundles")).forget(a.name)
     if not (gone["key"] or gone["machine"]):
         sys.exit("No machine named %r in this pool." % a.name)
     what = [w for w, done in (("its key", gone["key"]), ("its place in the list", gone["machine"])) if done]
@@ -170,29 +289,23 @@ def join(a):
         code = door.read_code(a.code)
     except ValueError as e:
         sys.exit("Cannot join: %s" % e)
+    _already_in_a_pool(a.replace)
     os.makedirs(HOME, mode=0o700, exist_ok=True)          # a machine joining for the first time has no folder yet
+    if code["f"]:                                         # a scheduler with its own certificate: pin it
+        try:
+            door.fetch_and_pin(code["u"], code["f"], _path("scheduler.pem") + ".new")
+        except ValueError as e:
+            sys.exit("Cannot join: %s" % e)
+        except OSError as e:
+            sys.exit("Cannot reach the scheduler at %s (%s). Is it running, and on this network?" % (code["u"], e))
+        os.replace(_path("scheduler.pem") + ".new", _path("scheduler.pem"))
+    elif os.path.exists(_path("scheduler.pem")):
+        os.unlink(_path("scheduler.pem"))                 # a hosted coordinator: its public certificate is checked
     try:
-        door.fetch_and_pin(code["u"], code["f"], _path("scheduler.pem") + ".new")
-    except ValueError as e:
-        sys.exit("Cannot join: %s" % e)
-    except OSError as e:
-        sys.exit("Cannot reach the scheduler at %s (%s). Is it running, and on this network?" % (code["u"], e))
-    os.replace(_path("scheduler.pem") + ".new", _path("scheduler.pem"))
-    _write_secret(_path("key"), code["k"])
-    with open(_path("join.json"), "w") as f:
-        json.dump({"scheduler": code["u"], "name": code["n"]}, f, indent=2)
-    with open(_path("mode"), "w") as f:
-        f.write("watch\n")                                # a new machine only reports until its owner says lend
-    machine = capacity.machine()
-    _client().pull(code["n"], {"gb": 0, "cores": 0, "away": False, "held": "watching"}, machine, take=False)
+        _start(code["u"], code["n"], code["k"], "pin" if code["f"] else "ca", a.no_login)
+    except urllib.error.HTTPError as e:
+        sys.exit("Cannot join: the coordinator refused (%s)." % _why(e))
     print("Joined %s as %s: the door and the key work." % (code["u"], code["n"]))
-    print("Once a minute it tells the pool's owner what it could lend, whether someone is using it, and "
-          "whether it is on battery; the scheduler keeps %d days of that." % (readings.KEEP_S // 86400))
-    if a.no_login:
-        print("Start it with: sparepool agent")
-    else:
-        print("Starts at login, watching only: %s" % login.install(HOME))
-    print("It takes no work yet. `sparepool lend` lets it; `sparepool pause` stops it; `sparepool leave` removes it.")
 
 
 def set_mode(a):
@@ -340,6 +453,8 @@ def status(a):
     if a.job:
         return _print_job(client.job(a.job))
     s = client.status()
+    if s.get("group"):
+        print("group %s (%s)" % (s["group"]["name"], s["group"]["id"]))
     print("pieces: " + (", ".join("%d %s" % (n, st) for st, n in sorted(s["pieces"].items())) or "none"))
     for ag in s["agents"]:
         offer, m = ag["offer"] or {}, ag["machine"] or {}
@@ -404,12 +519,35 @@ def config(a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="sparepool", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version="sparepool " + __version__)
     sub = ap.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("serve", help="run the scheduler on this machine")
     p.add_argument("--host", default="127.0.0.1", help="0.0.0.0 lets other machines on the network reach it")
     p.add_argument("--port", type=int, default=7878)
+    p.add_argument("--hosted", action="store_true", help="a coordinator anyone may start a group on, within limits")
+    p.add_argument("--plain", action="store_true",
+                   help="no encryption here: a proxy in front (e.g. Caddy) holds the public certificate")
     p.set_defaults(run=serve)
+
+    p = sub.add_parser("limits", help="on a coordinator: show or change one group's limits")
+    p.add_argument("group", help="the group's id, e.g. g1a2b3c4d5")
+    p.add_argument("change", nargs="*", help="name=number, e.g. machines=50")
+    p.set_defaults(run=limits)
+
+    p = sub.add_parser("create", help="make a group on a hosted coordinator; this machine joins it")
+    p.add_argument("name", help="the group's name, e.g. our-macs")
+    p.add_argument("--at", help="the coordinator's address (default: $SPAREPOOL_COORDINATOR)")
+    p.add_argument("--name-here", help="this machine's name in the group (default: its host name)")
+    p.add_argument("--replace", action="store_true", help="leave the pool this machine is in for the new group")
+    p.add_argument("--no-login", action="store_true", help="do not start at login; run `sparepool agent` by hand")
+    p.set_defaults(run=create)
+
+    p = sub.add_parser("invite", help="a join code for another machine of the group")
+    p.add_argument("name", help="what the group will call it, e.g. kitchen-air")
+    p.add_argument("--send", action="store_true", help="it may also give the group work (default: lend only)")
+    p.add_argument("--url", help="on a scheduler's own machine: its address as that machine will reach it")
+    p.set_defaults(run=invite)
 
     p = sub.add_parser("agent", help="run the agent in this window")
     p.add_argument("--scheduler", help="the scheduler's address (default: the one joined, else this machine)")
@@ -434,6 +572,7 @@ def main(argv=None):
 
     p = sub.add_parser("join", help="join a pool with the code its owner gave you")
     p.add_argument("code")
+    p.add_argument("--replace", action="store_true", help="leave the pool this machine is in for this one")
     p.add_argument("--no-login", action="store_true", help="do not start at login; run `sparepool agent` by hand")
     p.set_defaults(run=join)
 

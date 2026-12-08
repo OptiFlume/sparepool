@@ -146,6 +146,22 @@ class Client:
     def status(self):
         return self.call("/status")
 
+    # --- a group's own keys (a send key) -----------------------------------------
+
+    def create_group(self, name):
+        """A new group on a hosted coordinator: {"group", "name", "key"}. Needs no key of its own."""
+        return self.call("/groups", {"name": name})
+
+    def invite(self, name, kind="lend"):
+        """A new key for one machine of this group; the coordinator keeps only its hash."""
+        return self.call("/keys", {"name": name, "kind": kind})["key"]
+
+    def keys(self):
+        return self.call("/keys")["keys"]
+
+    def forget(self, name):
+        return self.call("/forget", {"name": name})
+
     def readings(self, name, since=0.0):
         """A machine's minute lines from `since` on (a send key only)."""
         return self.call("/readings/%s?since=%d" % (urllib.parse.quote(name, safe=""), since))["readings"]

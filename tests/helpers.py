@@ -1,4 +1,5 @@
 """Stand-ins the tests share: a Mac whose readings are scripted, and a simple give-back rule."""
+import sys
 import tempfile
 import threading
 
@@ -6,6 +7,24 @@ from sparepool.client import Client
 from sparepool.scheduler import Store, make_server
 
 MACHINE = {"model": "TestMac", "memory_gb": 16, "cores": 8, "efficiency_cores": 4}
+
+
+def py(code):
+    """A piece's command running Python code, the same in sh on a Mac and in cmd.exe on Windows.
+
+    Write the code with single quotes, and without $ or %: each shell would read those as its own.
+    """
+    assert not set(code) & set('"$%'), code
+    return '"%s" -c "%s"' % (sys.executable, code)
+
+
+def text(output):
+    """What a piece printed, with Windows line ends made plain."""
+    return (output or "").replace("\r\n", "\n")
+
+
+SLEEP_30 = py("import time; time.sleep(30)")
+TRUE = py("pass")
 
 
 def reading(pressure=1, idle_s=1000, free=10.0):
@@ -37,10 +56,10 @@ def simple_rule(r, running):
 class Pool:
     """A real scheduler on a free local port, for the length of one test."""
 
-    def __init__(self, **store_args):
+    def __init__(self, hosted=None, **store_args):
         store_args.setdefault("bundles", tempfile.mkdtemp())
         self.store = Store(**store_args)
-        self.server = make_server(self.store, "127.0.0.1", 0, "test-token")
+        self.server = make_server(self.store, "127.0.0.1", 0, "test-token", hosted=hosted)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.client = Client("http://127.0.0.1:%d" % self.server.server_address[1], "test-token")

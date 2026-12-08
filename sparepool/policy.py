@@ -266,7 +266,8 @@ def choose(waiting, offer, machine=None):
 
 # --- keys -----------------------------------------------------------------
 
-KEY_ACTIONS = ("status", "job", "readings", "submit", "put_pack", "get_pack", "pull", "beat", "done")
+KEY_ACTIONS = ("status", "job", "readings", "submit", "put_pack", "get_pack", "pull", "beat", "done",
+               "keys", "invite", "forget")
 
 
 def key_may(kind, action, holds_pack=False):
@@ -283,6 +284,9 @@ def key_may(kind, action, holds_pack=False):
       pull       offer room and take a piece
       beat       say a piece is still running
       done       hand in a piece's result
+      keys       list the group's keys
+      invite     make a key for another machine
+      forget     take a machine out of the group
 
     A send key belongs to someone who gives the pool work. Work is commands
     that run on every machine, so a send key is already trusted with

@@ -58,8 +58,8 @@ def free_port():
         return s.getsockname()[1]
 
 
-class JoinThroughTheCommands(unittest.TestCase):
-    """A scheduler and a second machine, each with its own home, driven only by `sparepool ...` commands."""
+class Commands(unittest.TestCase):
+    """Machines, each with its own home, driven only by `sparepool ...` commands."""
 
     def run_cmd(self, home, *args, check=True):
         env = dict(os.environ, SPAREPOOL_HOME=home, PYTHONPATH=ROOT)
@@ -88,6 +88,11 @@ class JoinThroughTheCommands(unittest.TestCase):
                 return got
             time.sleep(0.5)
         self.fail("waited %d s\n%s" % (seconds, why()))
+
+
+
+class JoinThroughTheCommands(Commands):
+    """A scheduler and a second machine on a home network."""
 
     def test_join_watch_then_lend(self):
         owner, outer = tempfile.mkdtemp(), tempfile.mkdtemp()
@@ -143,3 +148,49 @@ class JoinThroughTheCommands(unittest.TestCase):
         again = self.run_cmd(owner, "forget", "air", check=False)
         self.assertNotEqual(again.returncode, 0)
         self.assertIn("No machine named 'air'", again.stderr)
+
+
+class JoinAHostedGroup(Commands):
+    """A coordinator someone else runs; a group made on it with no account; a second machine invited in."""
+
+    def test_create_invite_join_and_run(self):
+        coordinator, studio, outer = tempfile.mkdtemp(), tempfile.mkdtemp(), tempfile.mkdtemp()
+        for folder in (coordinator, studio, outer):
+            self.addCleanup(shutil.rmtree, folder, True)
+        air = os.path.join(outer, ".sparepool")
+        port = free_port()
+        url = "http://127.0.0.1:%d" % port                 # in front of it, a proxy would hold the certificate
+        self.start(coordinator, "serve", "--hosted", "--plain", "--port", str(port))
+        self.until(lambda: self.run_cmd(coordinator, "status", "--scheduler", url, check=False).returncode == 0)
+
+        made = self.run_cmd(studio, "create", "our-macs", "--at", url, "--name-here", "studio", "--no-login").stdout
+        self.assertIn("Made the group our-macs", made)
+        self.assertEqual(json.load(open(os.path.join(studio, "join.json")))["verify"], "ca")
+        again = self.run_cmd(studio, "create", "other", "--at", url, check=False)
+        self.assertIn("already in the pool", again.stderr)
+
+        invited = self.run_cmd(studio, "invite", "air").stdout
+        code = [w for w in invited.split() if w.startswith(door.CODE_PREFIX)][0]
+        self.assertEqual(door.read_code(code)["f"], "")    # nothing to pin: its certificate is a public one
+        self.assertIn("Joined", self.run_cmd(air, "join", code, "--no-login").stdout)
+        self.assertFalse(os.path.exists(os.path.join(air, "scheduler.pem")))
+
+        status = self.run_cmd(studio, "status").stdout
+        self.assertIn("group our-macs", status)
+        self.assertIn("air ", status)
+        self.assertIn("studio ", status)
+        self.assertNotIn("our-macs", self.run_cmd(coordinator, "status", "--scheduler", url).stdout)
+
+        with open(os.path.join(air, "config.json"), "w") as f:
+            json.dump({"reserve_share": 0, "reserve_min_gb": 0, "spare_cores": 0}, f)
+        job = self.run_cmd(studio, "submit", "--cmd", "echo from-the-air", "--need-gb", "0.05").stdout.strip()
+        self.run_cmd(air, "lend")
+        self.start(air, "agent")
+        self.until(lambda: "ok" in self.run_cmd(studio, "status", job).stdout, 45,
+                   why=lambda: self.run_cmd(studio, "status").stdout
+                   + "the joined machine's log:\n" + open(os.path.join(air, "out.log")).read())
+        self.assertIn("on air", self.run_cmd(studio, "status", job).stdout)
+
+        self.assertIn("Forgot air", self.run_cmd(studio, "forget", "air").stdout)
+        refused = self.run_cmd(air, "invite", "sneaky", check=False)
+        self.assertIn("Cannot invite sneaky", refused.stderr)

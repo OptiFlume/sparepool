@@ -7,7 +7,7 @@ import unittest
 from sparepool import policy
 from sparepool.agent import Agent
 
-from .helpers import MACHINE, Pool, ScriptedMeter, reading, simple_rule
+from .helpers import MACHINE, SLEEP_30, TRUE, Pool, ScriptedMeter, reading, simple_rule
 
 ROOM = {"gb": 8, "cores": 4}
 
@@ -56,7 +56,7 @@ class Modes(unittest.TestCase):
 
     def test_watching_takes_no_work_but_is_seen(self):
         self.set_mode("watch")
-        job = self.pool.client.submit("one", [{"cmd": "echo hi"}])
+        job = self.pool.client.submit("one", [{"cmd": TRUE}])
         _, said = self.agent().step()
         self.assertEqual(said, "watching")
         self.assertEqual(self.pool.client.job(job)["counts"], {"waiting": 1})
@@ -65,7 +65,7 @@ class Modes(unittest.TestCase):
         self.assertGreater(seen["offer"]["gb"], 0)                    # what it could have lent
 
     def test_pausing_hands_running_work_back(self):
-        job = self.pool.client.submit("one", [{"cmd": "sleep 5"}])
+        job = self.pool.client.submit("one", [{"cmd": SLEEP_30}])
         a = self.agent()
         a.step()
         self.assertEqual(len(a.pieces), 1)
@@ -85,7 +85,7 @@ class Modes(unittest.TestCase):
         self.assertEqual(self.agent().mode(), "lend")
 
     def test_full_speed_work_is_handed_back_when_the_owner_returns(self):
-        job = self.pool.client.submit("timing", [{"cmd": "sleep 5", "full_speed": True}])
+        job = self.pool.client.submit("timing", [{"cmd": SLEEP_30, "full_speed": True}])
         a = self.agent(reading(idle_s=1000), reading(idle_s=2))
         a.step()
         self.assertEqual(len(a.pieces), 1)

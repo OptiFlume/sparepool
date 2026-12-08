@@ -1,0 +1,184 @@
+"""Install sparepool for this user, or update it: one command, no administrator, nothing but Python.
+
+On a Mac (Python 3.9 or later, which macOS has):
+
+    curl -fsSL https://raw.githubusercontent.com/OptiFlume/sparepool/main/install.py | python3 -
+
+On Windows, in PowerShell (Python 3.9 or later from python.org):
+
+    irm https://raw.githubusercontent.com/OptiFlume/sparepool/main/install.py | py -
+
+It puts the code in a folder of this user's (~/.local/share/sparepool on a Mac,
+%LOCALAPPDATA%\\sparepool on Windows), a `sparepool` command beside it, and that
+command's folder on this user's PATH. Run it again to update; a machine that
+already starts sparepool at login is moved onto the new code and restarted.
+
+SPAREPOOL_REF=v0.2.0 picks a release or branch (default: the latest release).
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.request
+
+REPO = "OptiFlume/sparepool"
+MARK = "# added by sparepool's installer"
+
+
+def places():
+    """(folder for the code, folder for the command)."""
+    if sys.platform == "win32":
+        base = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser(r"~\AppData\Local"), "sparepool")
+        return os.path.join(base, "code"), os.path.join(base, "bin")
+    data = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    return os.path.join(data, "sparepool", "code"), os.path.expanduser("~/.local/bin")
+
+
+def latest_release():
+    try:
+        with urllib.request.urlopen("https://api.github.com/repos/%s/releases/latest" % REPO, timeout=30) as r:
+            return json.load(r)["tag_name"]
+    except (OSError, ValueError, KeyError):
+        return "main"
+
+
+def fetch(ref, into):
+    """Download one release or branch and unpack its `sparepool` package into `into`."""
+    url = "https://github.com/%s/archive/%s.tar.gz" % (REPO, ref)
+    pack = os.path.join(into, "pack.tar.gz")
+    with urllib.request.urlopen(url, timeout=120) as r, open(pack, "wb") as f:
+        shutil.copyfileobj(r, f)
+    return unpack(pack, into)
+
+
+def unpack(pack, into):
+    """Only plain files and folders under TOP/sparepool/, and nothing that climbs out. Returns the package's folder."""
+    out = os.path.join(into, "unpacked")
+    with tarfile.open(pack) as tar:
+        for m in tar.getmembers():
+            parts = m.name.split("/")
+            if len(parts) < 3 or parts[1] != "sparepool" or ".." in parts or m.name.startswith("/"):
+                continue
+            if not (m.isfile() or m.isdir()):
+                continue
+            target = os.path.join(out, *parts[1:])
+            if m.isdir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with tar.extractfile(m) as src, open(target, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+    package = os.path.join(out, "sparepool")
+    if not os.path.exists(os.path.join(package, "__main__.py")):
+        raise SystemExit("The download held no sparepool package; try again, or name SPAREPOOL_REF.")
+    return package
+
+
+def put_in_place(package, code):
+    """The new code replaces the old in one step: a running agent never sees half of each."""
+    staged = code + ".new"
+    shutil.rmtree(staged, ignore_errors=True)
+    shutil.copytree(package, os.path.join(staged, "sparepool"),
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    if os.path.exists(code):
+        os.replace(code, code + ".old")
+    os.replace(staged, code)
+    shutil.rmtree(code + ".old", ignore_errors=True)
+
+
+def write_command(code, bin_dir):
+    os.makedirs(bin_dir, exist_ok=True)
+    if sys.platform == "win32":
+        path = os.path.join(bin_dir, "sparepool.cmd")
+        body = '@echo off\r\nsetlocal\r\nset "PYTHONPATH=%s"\r\n"%s" -m sparepool %%*\r\n' % (code, sys.executable)
+    else:
+        path = os.path.join(bin_dir, "sparepool")
+        body = '#!/bin/sh\nPYTHONPATH="%s" exec "%s" -m sparepool "$@"\n' % (code, sys.executable)
+    with open(path, "w", newline="") as f:
+        f.write(body)
+    os.chmod(path, 0o755)
+    return path
+
+
+def on_path(bin_dir):
+    """Put the command's folder on this user's PATH for new terminals. Returns what was changed, or None."""
+    here = [os.path.normcase(os.path.normpath(p)) for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    if os.path.normcase(os.path.normpath(bin_dir)) in here or os.environ.get("SPAREPOOL_NO_PATH"):
+        return None
+    if sys.platform == "win32":
+        return _windows_path(bin_dir)
+    shell = os.path.basename(os.environ.get("SHELL", ""))
+    profile = {"zsh": "~/.zprofile", "bash": "~/.bash_profile" if sys.platform == "darwin" else "~/.bashrc"}.get(shell)
+    if not profile:
+        return None
+    profile = os.path.expanduser(profile)
+    if os.path.exists(profile) and MARK in open(profile).read():
+        return None
+    with open(profile, "a") as f:
+        f.write('\nexport PATH="%s:$PATH"  %s\n' % (bin_dir, MARK))
+    return profile
+
+
+def _windows_path(bin_dir):
+    import ctypes
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ | winreg.KEY_WRITE) as key:
+        try:
+            value, kind = winreg.QueryValueEx(key, "Path")
+        except FileNotFoundError:
+            value, kind = "", winreg.REG_EXPAND_SZ
+        if bin_dir.lower() in [p.lower() for p in value.split(";")]:
+            return None
+        winreg.SetValueEx(key, "Path", 0, kind, (value.rstrip(";") + ";" if value else "") + bin_dir)
+    result = ctypes.c_ulong()                 # tell Explorer, so new terminals see it without signing out
+    ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "Environment", 0x0002, 5000, ctypes.byref(result))
+    return "this user's PATH"
+
+
+def move_login_item(code):
+    """A machine that starts sparepool at login: point it at the new code and start it again."""
+    home = os.path.expanduser(os.environ.get("SPAREPOOL_HOME", "~/.sparepool"))
+    if not os.path.exists(os.path.join(home, "join.json")) or os.environ.get("SPAREPOOL_NO_LOGIN"):
+        return None
+    script = ("import sys; from sparepool import login; path, _ = login.plan(sys.argv[1]); import os\n"
+              "if os.path.exists(path): login.remove(sys.argv[1]); print(login.install(sys.argv[1]))")
+    done = subprocess.run([sys.executable, "-c", script, home], env=dict(os.environ, PYTHONPATH=code),
+                          capture_output=True, text=True)
+    return done.stdout.strip() or None
+
+
+def main():
+    if sys.version_info < (3, 9):
+        raise SystemExit("sparepool needs Python 3.9 or later; this is %s." % sys.version.split()[0])
+    code, bin_dir = places()
+    with tempfile.TemporaryDirectory() as tmp:
+        source = os.environ.get("SPAREPOOL_FROM")            # a checkout or a pack on disk, for tests
+        if source and os.path.isdir(source):
+            package = os.path.join(source, "sparepool")
+        elif source:
+            package = unpack(source, tmp)
+        else:
+            ref = os.environ.get("SPAREPOOL_REF") or latest_release()
+            print("Downloading sparepool %s ..." % ref, flush=True)
+            package = fetch(ref, tmp)
+        put_in_place(package, code)
+    command = write_command(code, bin_dir)
+    version = subprocess.run([sys.executable, "-m", "sparepool", "--version"], env=dict(os.environ, PYTHONPATH=code),
+                             capture_output=True, text=True).stdout.strip()
+    print("Installed %s: %s" % (version or "sparepool", command))
+    changed = on_path(bin_dir)
+    if changed:
+        print("Added %s to PATH in %s: open a new terminal to use `sparepool`." % (bin_dir, changed))
+    moved = move_login_item(code)
+    if moved:
+        print("The agent that starts at login now runs this copy, and was restarted (%s)." % moved)
+    else:
+        print("Next: `sparepool create our-macs` for a group of your own machines, "
+              "or `sparepool join CODE` with a code you were given.")
+
+
+if __name__ == "__main__":
+    main()

@@ -59,13 +59,42 @@ create index if not exists pieces_by_state on pieces (state, lease_until);
 create index if not exists pieces_by_job on pieces (job, idx);
 create index if not exists pieces_by_agent on pieces (agent, state);
 create table if not exists keys (
-  name text primary key,         -- the machine the key was made for
+  name text primary key,         -- the machine the key was made for (GROUP/name in a hosted group)
   kind text,                     -- lend: may only take work; send: may give the pool work
   hash text unique,              -- sha256 of the key; the key itself is never kept
-  created real);
+  created real,
+  grp text default '');          -- the group it opens; '' is the pool of whoever runs this scheduler
+create table if not exists groups (
+  id text primary key,           -- short, random, not secret: the keys are the secret
+  name text, created real,
+  limits text);                  -- JSON: this group's limits over the defaults in GROUP_LIMITS, or null
+create table if not exists packs (sha text, grp text, primary key (sha, grp)) without rowid;
+                                 -- which hosted group sent which pack: a group sees only its own
 """
 DONE = ("ok", "failed")
 KINDS = ("lend", "send")
+HOME = ""                        # the group of whoever runs this scheduler: today's one pool
+# What one hosted group may hold at once, unless the scheduler's owner sets otherwise (set_limits).
+GROUP_LIMITS = {"machines": 25, "waiting": 20000, "jobs_per_hour": 120}
+LIMIT_WORDS = {"machines": "keys", "waiting": "pieces waiting", "jobs_per_hour": "jobs an hour"}
+
+
+class Full(ValueError):
+    """A request would take a group past one of its limits."""
+NAME = r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}"
+
+
+def qualify(group, name):
+    """The name a machine is stored under: its own name in the home pool, GROUP/name in a hosted group.
+
+    "/" is not allowed in a name, so two groups can each have a "laptop".
+    """
+    return name if group == HOME else "%s/%s" % (group, name)
+
+
+def local(name):
+    """A stored machine name as its own group sees it."""
+    return name.split("/", 1)[-1] if name else name
 
 
 def _hash(key):
@@ -80,10 +109,10 @@ class ReadyQueue:
     only the longest of each shape (the top of its heap) needs to be shown to
     the placement rule.
     """
-    COLUMNS = "rowid, id, os, full_speed, need_gb, need_cores, est_s"
+    COLUMNS = "rowid, id, os, full_speed, need_gb, need_cores, est_s, grp"
 
-    def __init__(self, rows=()):
-        self.shapes, self.size = {}, 0
+    def __init__(self, rows=(), group=""):
+        self.shapes, self.size, self.group = {}, 0, group
         for row in rows:
             self.add(row)
 
@@ -101,7 +130,7 @@ class ReadyQueue:
         for (os_name, full_speed, need_gb, need_cores), heap in self.shapes.items():
             neg_est, rowid, piece_id = heap[0]
             out.append({"id": piece_id, "est_s": -neg_est, "os": os_name, "full_speed": full_speed,
-                        "need_gb": need_gb, "need_cores": need_cores, "rowid": rowid})
+                        "need_gb": need_gb, "need_cores": need_cores, "rowid": rowid, "grp": self.group})
         return sorted(out, key=lambda p: p["rowid"])      # ties between equal lengths go to the older piece
 
     def take(self, piece):
@@ -111,6 +140,39 @@ class ReadyQueue:
         if not heap:
             del self.shapes[self.shape(piece)]
         self.size -= 1
+
+
+class Queues:
+    """One ReadyQueue per group: a machine is only ever shown its own group's pieces."""
+
+    def __init__(self, rows=()):
+        self.groups = {}
+        for row in rows:
+            self.add(row)
+
+    @property
+    def size(self):
+        return sum(q.size for q in self.groups.values())
+
+    def add(self, row):
+        group = row["grp"] or ""
+        if group not in self.groups:
+            self.groups[group] = ReadyQueue(group=group)
+        self.groups[group].add(row)
+
+    def tops(self, group):
+        queue = self.groups.get(group)
+        return queue.tops() if queue else []
+
+    def take(self, piece):
+        queue = self.groups[piece["grp"] or ""]
+        queue.take(piece)
+        if not queue.size:
+            del self.groups[queue.group]
+
+    def waiting(self, group):
+        queue = self.groups.get(group)
+        return queue.size if queue else 0
 
 
 class Store:
@@ -137,6 +199,11 @@ class Store:
         for column in ("bundle", "setup"):
             if column not in have:
                 self._db.execute("alter table jobs add column %s text" % column)   # from before shipping
+        for table in ("keys", "jobs", "pieces", "agents"):                         # from before groups
+            if "grp" not in {row[1] for row in self._db.execute("pragma table_info(%s)" % table)}:
+                self._db.execute("alter table %s add column grp text default ''" % table)
+        self._db.execute("create index if not exists pieces_by_group on pieces (grp, state)")
+        self._db.execute("create index if not exists jobs_by_group on jobs (grp, created)")
 
     @contextlib.contextmanager
     def _change(self):
@@ -156,7 +223,7 @@ class Store:
         """The waiting pieces in memory, read from the file the first time."""
         with self._lock:
             if self._ready is None:
-                self._ready = ReadyQueue(self._rows(
+                self._ready = Queues(self._rows(
                     "select %s from pieces where state='waiting' order by rowid" % ReadyQueue.COLUMNS))
             return self._ready
 
@@ -169,29 +236,82 @@ class Store:
             return None
         return os.path.join(self.bundles, sha + ".tar.gz")
 
+    # --- groups: pools that share this scheduler and never see each other ---
+
+    def add_group(self, name):
+        """A new group and its first key, a send key named "owner". Returns (group id, key).
+
+        No account: whoever holds the key is the group's owner, as with the home pool's token.
+        """
+        if not re.fullmatch(NAME, name or ""):
+            raise ValueError("a group's name is letters, digits, dots, dashes and underscores, e.g. our-macs")
+        with self._change():
+            while True:
+                group = "g" + secrets.token_hex(5)
+                if not self._db.execute("select 1 from groups where id=?", (group,)).fetchone():
+                    break
+            self._db.execute("insert into groups (id, name, created) values (?,?,?)", (group, name, time.time()))
+        return group, self.add_key("owner", "send", group)
+
+    def group(self, group):
+        """{"id", "name", "created", "limits"} of a hosted group, or None. The home pool has no row."""
+        with self._lock:
+            rows = self._rows("select * from groups where id=?", (group,))
+        if not rows:
+            return None
+        rows[0]["limits"] = dict(GROUP_LIMITS, **json.loads(rows[0]["limits"] or "{}"))
+        return rows[0]
+
+    def set_limits(self, group, **limits):
+        """Raise or lower one group's limits (the person who runs the scheduler does this)."""
+        unknown = set(limits) - set(GROUP_LIMITS)
+        if unknown or not self.group(group):
+            raise ValueError("no group %r" % group if not unknown else "no limit named %s" % ", ".join(sorted(unknown)))
+        with self._lock:
+            self._db.execute("update groups set limits=? where id=?", (json.dumps(limits), group))
+
+    def _within(self, group, what, adding=1):
+        """Refuse what would take a hosted group past one of its limits. The home pool has none."""
+        if group == HOME:
+            return
+        found = self.group(group)
+        if not found:
+            raise ValueError("no group %r" % group)
+        limit = found["limits"][what]
+        if what == "machines":
+            have = self._db.execute("select count(*) from keys where grp=?", (group,)).fetchone()[0]
+        elif what == "waiting":
+            have = self.ready().waiting(group)
+        else:                                                         # jobs_per_hour
+            have = self._db.execute("select count(*) from jobs where grp=? and created > ?",
+                                    (group, time.time() - 3600)).fetchone()[0]
+        if have + adding > limit:
+            raise Full("this group may have at most %d %s; it has %d" % (limit, LIMIT_WORDS[what], have))
+
     # --- keys: who may come through the door ---------------------------
 
-    def add_key(self, name, kind="lend"):
+    def add_key(self, name, kind="lend", group=HOME):
         """Make a key for one machine and return it. Only its sha256 is kept, so it cannot be shown again."""
         if kind not in KINDS:
             raise ValueError("a key is one of: %s" % ", ".join(KINDS))
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", name or ""):
+        if not re.fullmatch(NAME, name or ""):
             raise ValueError("a key's name is letters, digits, dots, dashes and underscores, e.g. kitchen-laptop")
         key = secrets.token_urlsafe(32)
         with self._lock:
+            self._within(group, "machines")
             try:
-                self._db.execute("insert into keys (name, kind, hash, created) values (?,?,?,?)",
-                                 (name, kind, _hash(key), time.time()))
+                self._db.execute("insert into keys (name, kind, hash, created, grp) values (?,?,?,?,?)",
+                                 (qualify(group, name), kind, _hash(key), time.time(), group))
             except sqlite3.IntegrityError:
                 raise ValueError("there is already a key named %r; remove it first" % name)
         return key
 
-    def remove_key(self, name):
+    def remove_key(self, name, group=HOME):
         """Forget a machine's key; False if it had none. Work it holds comes back when its lease runs out."""
         with self._lock:
-            return self._db.execute("delete from keys where name=?", (name,)).rowcount == 1
+            return self._db.execute("delete from keys where name=?", (qualify(group, name),)).rowcount == 1
 
-    def forget(self, name):
+    def forget(self, name, group=HOME):
         """Take a machine out of the pool: its key and its line in the list of machines.
 
         Its minute-by-minute readings go too. Returns {"key": bool, "machine": bool,
@@ -199,6 +319,7 @@ class Store:
         Those pieces come back when their leases run out, as with a removed key; what
         it finished keeps its name, so a job's report still says where each piece ran.
         """
+        name = qualify(group, name)
         with self._change():
             key = self._db.execute("delete from keys where name=?", (name,)).rowcount == 1
             machine = self._db.execute("delete from agents where name=?", (name,)).rowcount == 1
@@ -228,17 +349,38 @@ class Store:
             rows = self._rows("select line from readings where agent=? and t>=? order by t", (agent, since))
         return [json.loads(r["line"]) for r in rows]
 
-    def keys(self):
-        """Every key's name, kind, when it was made, and when its machine last asked for work."""
+    def keys(self, group=HOME):
+        """Every key of a group: its name, kind, when it was made, and when its machine last asked for work."""
         with self._lock:
-            return self._rows("select k.name, k.kind, k.created, a.seen from keys k"
-                              " left join agents a on a.name = k.name order by k.name")
+            rows = self._rows("select k.name, k.kind, k.created, a.seen from keys k"
+                              " left join agents a on a.name = k.name where k.grp=? order by k.name", (group,))
+        for r in rows:
+            r["name"] = local(r["name"])
+        return rows
 
     def key_for(self, key):
-        """{"name", "kind"} of the machine this key was made for, or None."""
+        """{"name", "kind", "group"} of the machine this key was made for, or None. The name is as stored."""
         with self._lock:
-            rows = self._rows("select name, kind from keys where hash=?", (_hash(key),))
+            rows = self._rows("select name, kind, grp as \"group\" from keys where hash=?", (_hash(key),))
+        if rows:
+            rows[0]["group"] = rows[0]["group"] or HOME
         return rows[0] if rows else None
+
+    def keep_pack(self, sha, group):
+        """Note that this group sent the pack with this sha256 (it proved it has the contents)."""
+        if group != HOME:
+            with self._lock:
+                self._db.execute("insert or ignore into packs values (?,?)", (sha, group))
+
+    def has_pack(self, sha, group):
+        """Is the pack here for this group? The home pool sees every pack; a hosted group, only those it sent."""
+        path = self.bundle_path(sha)
+        if not path or not os.path.exists(path):
+            return False
+        if group == HOME:
+            return True
+        with self._lock:
+            return bool(self._db.execute("select 1 from packs where sha=? and grp=?", (sha, group)).fetchone())
 
     def holds_pack(self, agent, sha):
         """Is this machine running a piece of a job that was shipped with this pack?"""
@@ -249,21 +391,25 @@ class Store:
 
     # --- jobs and pieces -----------------------------------------------
 
-    def add_job(self, name, pieces, bundle=None, setup=None):
+    def add_job(self, name, pieces, bundle=None, setup=None, group=HOME):
         """`pieces` is a list of {"cmd", and optionally "cwd", "need_gb", "need_cores", "est_s", "limit_s",
         "os" (the system it must run on), "full_speed" (true: only where the owner is away)}."""
+        if bundle and group != HOME and not self.has_pack(bundle, group):
+            raise ValueError("this group has not sent the pack %s" % bundle)
         job = uuid.uuid4().hex[:8]
         rows = [("%s-%d" % (job, i), job, i, p["cmd"], p.get("cwd"),
                  float(p.get("need_gb", 1)), int(p.get("need_cores", 1)), float(p.get("est_s", 60)),
                  float(p["limit_s"]) if p.get("limit_s") else None,
-                 p.get("os") or None, 1 if p.get("full_speed") else 0) for i, p in enumerate(pieces)]
+                 p.get("os") or None, 1 if p.get("full_speed") else 0, group) for i, p in enumerate(pieces)]
         with self._change():
             ready = self.ready()
-            self._db.execute("insert into jobs (id, name, created, bundle, setup) values (?,?,?,?,?)",
-                             (job, name, time.time(), bundle, setup))
+            self._within(group, "jobs_per_hour")
+            self._within(group, "waiting", len(rows))
+            self._db.execute("insert into jobs (id, name, created, bundle, setup, grp) values (?,?,?,?,?,?)",
+                             (job, name, time.time(), bundle, setup, group))
             self._db.executemany(
                 "insert into pieces (id, job, idx, cmd, cwd, need_gb, need_cores, est_s, limit_s, os,"
-                " full_speed, state) values (?,?,?,?,?,?,?,?,?,?,?, 'waiting')", rows)
+                " full_speed, grp, state) values (?,?,?,?,?,?,?,?,?,?,?,?, 'waiting')", rows)
             added = self._rows("select %s from pieces where job=? order by rowid" % ReadyQueue.COLUMNS, (job,))
         for row in added:
             ready.add(row)
@@ -278,9 +424,10 @@ class Store:
                              " where state='running' and lease_until < ?", (now,))
         return late
 
-    def pull(self, agent, offer, machine=None, take=True):
+    def pull(self, agent, offer, machine=None, take=True, group=HOME):
         """An agent says what room it has; it gets the piece the placement rule picks, or None.
 
+        `agent` is the name as stored (see qualify); it is shown only `group`'s pieces.
         With take=False the machine is only watching: it is recorded, and given nothing.
         """
         now = time.time()
@@ -289,16 +436,16 @@ class Store:
             ready = self.ready()
             late = self._reclaim(now)
             self._db.execute(
-                "insert into agents values (?,?,?,?) on conflict(name) do update set"
-                " seen=excluded.seen, offer=excluded.offer, machine=coalesce(excluded.machine, agents.machine)",
-                (agent, now, json.dumps(offer), json.dumps(machine) if machine else None))
+                "insert into agents (name, seen, offer, machine, grp) values (?,?,?,?,?) on conflict(name) do update"
+                " set seen=excluded.seen, offer=excluded.offer, machine=coalesce(excluded.machine, agents.machine)",
+                (agent, now, json.dumps(offer), json.dumps(machine) if machine else None, group))
             for row in late:
                 ready.add(row)
             if take:
                 if machine is None:            # an agent that has said what it is before, but not this time
                     known = self._rows("select machine from agents where name=?", (agent,))
                     machine = json.loads(known[0]["machine"] or "null") if known else None
-                piece = policy.choose(ready.tops(), offer, machine or {})
+                piece = policy.choose(ready.tops(group), offer, machine or {})
                 if piece:
                     self._db.execute("update pieces set state='running', agent=?, lease_until=? where id=?",
                                      (agent, now + self.lease_s, piece["id"]))
@@ -351,47 +498,91 @@ class Store:
                 ("ok" if outcome == "ok" else "failed", exit_code, seconds, peak_gb, output, note, piece_id))
             return True
 
-    def job(self, job_id):
+    def job(self, job_id, group=HOME):
+        """One job of this group, with its pieces; None if there is none (or it is another group's)."""
         with self._lock:
-            jobs = self._rows("select * from jobs where id=?", (job_id,))
+            jobs = self._rows("select * from jobs where id=? and grp=?", (job_id, group))
             if not jobs:
                 return None
             pieces = self._rows("select * from pieces where job=? order by idx", (job_id,))
         counts = {}
         for p in pieces:
+            p["agent"] = local(p["agent"])
             counts[p["state"]] = counts.get(p["state"], 0) + 1
         return dict(jobs[0], pieces=pieces, counts=counts, done=all(p["state"] in DONE for p in pieces))
 
-    def status(self):
+    def status(self, group=HOME):
+        """One group's machines, how many of its pieces are in each state, and its latest jobs."""
         with self._change():
             ready = self.ready()
             for row in self._reclaim(time.time()):
                 ready.add(row)
         with self._lock:
-            agents = self._rows("select * from agents order by name")
-            counts = self._rows("select state, count(*) n from pieces group by state")
-            jobs = self._rows("select id, name, created from jobs order by created desc limit 20")
+            agents = self._rows("select * from agents where grp=? order by name", (group,))
+            counts = self._rows("select state, count(*) n from pieces where grp=? group by state", (group,))
+            jobs = self._rows("select id, name, created from jobs where grp=? order by created desc limit 20",
+                              (group,))
         day_ago = time.time() - 86400
         for a in agents:
             a["offer"] = json.loads(a["offer"] or "null")
             a["machine"] = json.loads(a["machine"] or "null")
             a["day"] = readings.summary(self.readings(a["name"], day_ago))
-        return {"agents": agents, "pieces": {c["state"]: c["n"] for c in counts}, "jobs": jobs, "now": time.time()}
+            a["name"] = local(a["name"])
+            del a["grp"]
+        found = self.group(group)
+        return {"agents": agents, "pieces": {c["state"]: c["n"] for c in counts}, "jobs": jobs, "now": time.time(),
+                "group": {"id": group, "name": found["name"], "limits": found["limits"]} if found else None}
 
 
-def make_server(store, host="127.0.0.1", port=7878, token="", may=None, ssl_context=None):
+def make_server(store, host="127.0.0.1", port=7878, token="", may=None, ssl_context=None, hosted=None):
     """The scheduler's door. Every request must carry a key, and may do only what its kind of key may.
 
-    `token` is the owner's own key, a send key. Every other machine gets its
-    own key from `store.add_key`. `may(kind, action, holds_pack)` is the rule
-    for what each kind may do; by default `policy.key_may`. `ssl_context`
-    makes it an HTTPS door (see door.py).
+    `token` is the owner's own key, a send key for the home pool. Every other
+    machine gets its own key from `store.add_key`. `may(kind, action,
+    holds_pack)` is the rule for what each kind may do; by default
+    `policy.key_may`. `ssl_context` makes it an HTTPS door (see door.py).
+
+    `hosted` makes it a coordinator anyone may start a group on: a Hosted()
+    with its limits. Without it, POST /groups is refused and only the home
+    pool and groups made on this machine exist.
     """
-    return Door(store, host, port, token, may or policy.key_may, ssl_context)
+    return Door(store, host, port, token, may or policy.key_may, ssl_context, hosted)
+
+
+class Hosted:
+    """A coordinator open to anyone: the limits that keep one group, or one address, from taking it over."""
+
+    def __init__(self, groups_per_hour=3, requests_per_s=20.0, burst=200, pack_mb=500, behind_proxy=False):
+        self.groups_per_hour = groups_per_hour      # new groups from one address in an hour
+        self.requests_per_s, self.burst = requests_per_s, burst   # per hosted group's key, a token bucket
+        self.pack_bytes = int(pack_mb * 2**20)      # largest project pack a hosted group may send
+        self.behind_proxy = behind_proxy            # trust the proxy's X-Forwarded-For for the address
+        self._made, self._buckets = {}, {}
+
+    def may_make_group(self, address, now):
+        if len(self._made) > 10000:                       # forget addresses that made nothing this hour
+            self._made = {a: ts for a, ts in self._made.items() if ts and now - ts[-1] < 3600}
+        recent = [t for t in self._made.get(address, []) if now - t < 3600]
+        self._made[address] = recent
+        if len(recent) >= self.groups_per_hour:
+            return False
+        recent.append(now)
+        return True
+
+    def may_ask(self, key_name, now):
+        """One more request from this key, or False if it is asking faster than its share."""
+        level, then = self._buckets.get(key_name, (self.burst, now))
+        level = min(self.burst, level + (now - then) * self.requests_per_s)
+        if level < 1:
+            self._buckets[key_name] = (level, now)
+            return False
+        self._buckets[key_name] = (level - 1, now)
+        return True
 
 
 ACTIONS = {("GET", "/status"): "status", ("POST", "/jobs"): "submit", ("POST", "/pull"): "pull",
-           ("POST", "/beat"): "beat", ("POST", "/beats"): "beat", ("POST", "/done"): "done"}
+           ("POST", "/beat"): "beat", ("POST", "/beats"): "beat", ("POST", "/done"): "done",
+           ("GET", "/keys"): "keys", ("POST", "/keys"): "invite", ("POST", "/forget"): "forget"}
 MAX_HEADERS = 16 * 1024          # a request's first line and headers together
 MAX_JSON = 64 * 2**20            # a request's JSON body (a job of many pieces)
 IDLE_S = 120                     # a kept connection with nothing said for this long is closed
@@ -407,8 +598,8 @@ class Door:
     store sees one request at a time.
     """
 
-    def __init__(self, store, host, port, token, may, ssl_context=None):
-        self.store, self.token, self.may, self.ssl = store, token, may, ssl_context
+    def __init__(self, store, host, port, token, may, ssl_context=None, hosted=None):
+        self.store, self.token, self.may, self.ssl, self.hosted = store, token, may, ssl_context, hosted
         _raise_open_file_limit()
         self.socket = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
         self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -504,11 +695,13 @@ class Door:
         """
         sent = headers.get("authorization", "")
         if self.token and hmac.compare_digest(sent.encode("utf-8", "replace"), ("Bearer " + self.token).encode()):
-            key = {"name": None, "kind": "send"}
+            key = {"name": None, "kind": "send", "group": HOME}
         else:
             key = self.store.key_for(sent[len("Bearer "):]) if sent.startswith("Bearer ") else None
         if not key:
             return None, (401, "wrong or missing key")
+        if self.hosted and key["group"] != HOME and not self.hosted.may_ask(key["name"], time.time()):
+            return None, (429, "too many requests from this key; slow down")
         sha = None
         if path.startswith("/bundles/") and method in ("HEAD", "GET", "PUT"):
             action, sha = ("put_pack" if method == "PUT" else "get_pack"), path[len("/bundles/"):]
@@ -537,49 +730,69 @@ class Door:
         if length < 0:
             await self._reply(writer, 400, {"error": "bad Content-Length"}, keep=False)
             return False
+        if method == "POST" and path == "/groups":
+            return await self._new_group(headers, length, reader, writer, keep)
         key, refused = self._who(method, path, headers)
         if refused:
             # The body, if any, was not read: this connection cannot be trusted for another request.
             await self._reply(writer, refused[0], {"error": refused[1]}, keep=False)
             return False
+        group = key["group"]
         if method == "PUT":
-            return await self._put(path, length, reader, writer, keep)
+            if self.hosted and group != HOME and length > self.hosted.pack_bytes:
+                await self._reply(writer, 413, {"error": "a project pack may be at most %d MB here"
+                                                % (self.hosted.pack_bytes // 2**20)}, keep=False)
+                return False
+            return await self._put(path, length, reader, writer, keep, group)
         if length > MAX_JSON:
             await self._reply(writer, 413, {"error": "request too large"}, keep=False)
             return False
         body = await reader.readexactly(length) if length else b""
         store = self.store
         if method == "HEAD":
-            exists = os.path.exists(store.bundle_path(path[len("/bundles/"):]))
+            sha = path[len("/bundles/"):]
+            exists = store.has_pack(sha, group) or (key["kind"] == "lend" and os.path.exists(store.bundle_path(sha)))
             writer.write(("HTTP/1.1 %d %s\r\nContent-Length: 0\r\n\r\n"
                           % ((200, "OK") if exists else (404, "Not Found"))).encode())
             await writer.drain()
             return True
         if method == "GET":
             if path.startswith("/bundles/"):
-                return await self._send_pack(store.bundle_path(path[len("/bundles/"):]), writer, keep)
+                sha = path[len("/bundles/"):]
+                if key["kind"] == "send" and not store.has_pack(sha, group):     # a lend key: checked by the door
+                    return await self._reply(writer, 404, {"error": "no such pack"}, keep) or True
+                return await self._send_pack(store.bundle_path(sha), writer, keep)
             if path == "/status":
-                return await self._reply(writer, 200, store.status(), keep) or True
+                return await self._reply(writer, 200, store.status(group), keep) or True
+            if path == "/keys":
+                return await self._reply(writer, 200, {"keys": store.keys(group)}, keep) or True
             if path.startswith("/readings/"):
                 parts = urllib.parse.urlsplit(path)
                 since = float((urllib.parse.parse_qs(parts.query).get("since") or ["0"])[0])
                 name = urllib.parse.unquote(parts.path[len("/readings/"):])
-                return await self._reply(writer, 200, {"readings": store.readings(name, since)}, keep) or True
-            job = store.job(path[len("/jobs/"):])
+                lines = store.readings(qualify(group, name), since) if re.fullmatch(NAME, name) else []
+                return await self._reply(writer, 200, {"readings": lines}, keep) or True
+            job = store.job(path[len("/jobs/"):], group)
             await self._reply(writer, 200 if job else 404, job or {"error": "no such job"}, keep)
             return True
         try:
             data = json.loads(body or b"{}")
             if path == "/jobs":
                 answer = {"job": store.add_job(data.get("name", ""), data["pieces"], data.get("bundle"),
-                                               data.get("setup"))}
+                                               data.get("setup"), group)}
+            elif path == "/keys":
+                answer = {"key": store.add_key(data["name"], data.get("kind", "lend"), group)}
+            elif path == "/forget":
+                answer = store.forget(data["name"], group)
             else:
-                # A lend key speaks only for the machine it was made for, whatever name the request gives.
-                agent = key["name"] if key["kind"] == "lend" else data["agent"]
+                # A lend key speaks only for the machine it was made for, whatever name the request gives;
+                # a send key names the machine, inside its own group.
+                agent = key["name"] if key["kind"] == "lend" else qualify(group, _name(data["agent"]))
                 if data.get("readings") and path in ("/pull", "/beats"):   # its minute lines ride on its reports
                     store.add_readings(agent, data["readings"])
                 if path == "/pull":
-                    answer = {"piece": store.pull(agent, data["offer"], data.get("machine"), data.get("take", True))}
+                    answer = {"piece": store.pull(agent, data["offer"], data.get("machine"),
+                                                  data.get("take", True), group)}
                 elif path == "/beat":
                     answer = {"yours": store.beat(agent, data["piece"])}
                 elif path == "/beats":
@@ -588,11 +801,45 @@ class Door:
                     answer = {"taken": store.finish(
                         agent, data["piece"], data["outcome"], data.get("exit_code"), data.get("seconds"),
                         data.get("output", ""), data.get("note", ""), data.get("peak_gb"))}
+        except Full as e:
+            await self._reply(writer, 429, {"error": str(e)}, keep)
+            return True
         except (KeyError, ValueError, TypeError) as e:
             await self._reply(writer, 400, {"error": "bad request: %r" % (e,)}, keep)
             return True
+        if path == "/pull" and answer["piece"]:
+            answer["piece"]["agent"] = local(answer["piece"]["agent"])
         await self._reply(writer, 200, answer, keep)
         return True
+
+    async def _new_group(self, headers, length, reader, writer, keep):
+        """POST /groups {"name"}: a new group and its owner's key. Only on a hosted coordinator."""
+        if not self.hosted:
+            await self._reply(writer, 403, {"error": "this scheduler does not host groups"}, keep=False)
+            return False
+        if length > 4096:
+            await self._reply(writer, 413, {"error": "request too large"}, keep=False)
+            return False
+        body = await reader.readexactly(length) if length else b""
+        address = self._address(writer, headers)
+        if not self.hosted.may_make_group(address, time.time()):
+            await self._reply(writer, 429, {"error": "too many new groups from this address; try in an hour"}, keep)
+            return True
+        try:
+            name = json.loads(body or b"{}")["name"]
+            group, key = self.store.add_group(name)
+        except (KeyError, ValueError, TypeError) as e:
+            await self._reply(writer, 400, {"error": "bad request: %s" % (e,)}, keep)
+            return True
+        await self._reply(writer, 200, {"group": group, "name": name, "key": key}, keep)
+        return True
+
+    def _address(self, writer, headers):
+        """Who is asking: the caller's address, or the one the proxy in front says it is."""
+        if self.hosted.behind_proxy and headers.get("x-forwarded-for"):
+            return headers["x-forwarded-for"].split(",")[-1].strip()
+        peer = writer.get_extra_info("peername")
+        return peer[0] if peer else "?"
 
     async def _send_pack(self, path, writer, keep):
         if not os.path.exists(path):
@@ -611,7 +858,7 @@ class Door:
                 await writer.drain()
         return True
 
-    async def _put(self, path, length, reader, writer, keep):
+    async def _put(self, path, length, reader, writer, keep, group=HOME):
         """Take a project pack. It is kept only if its contents match the sha256 in its name."""
         target = self.store.bundle_path(path[len("/bundles/"):])
         os.makedirs(self.store.bundles, mode=0o700, exist_ok=True)
@@ -629,8 +876,16 @@ class Door:
             await self._reply(writer, 400, {"error": "the pack does not match its sha256"}, keep=not left and keep)
             return not left
         os.replace(tmp.name, target)
+        self.store.keep_pack(os.path.basename(target)[:64], group)
         await self._reply(writer, 200, {"kept": True}, keep)
         return True
+
+
+def _name(name):
+    """A machine's own name, as a send key gives it: never one that reaches into another group."""
+    if not isinstance(name, str) or not re.fullmatch(NAME, name):
+        raise ValueError("a machine's name is letters, digits, dots, dashes and underscores")
+    return name
 
 
 def _raise_open_file_limit(want=65536):
