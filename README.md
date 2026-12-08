@@ -38,7 +38,7 @@ irm https://raw.githubusercontent.com/OptiFlume/sparepool/main/install.py | py -
 sparepool create our-macs
 ```
 
-This makes the group on `sparepool.dev`, the coordinator OptiFlume runs at no
+This makes the group on `pool.sparepool.dev`, the coordinator OptiFlume runs at no
 cost. It runs on one Mac, so it can be down for a while; your machines wait
 and carry on when it is back. A project sent with `--ship` can be at most
 95 MB there. To use another coordinator, add `--at https://...`.
@@ -73,6 +73,13 @@ sparepool status                    # your machines, and what each is doing
 `--ship` sends the project's git-tracked files with the job, so a machine needs
 nothing but sparepool. On Windows, `python3` in a piece runs the agent's own
 Python, so the same command works there.
+
+**5. Or use the page.** `sparepool ui` opens a page in your browser for this
+machine and its pool: Lend, Watch and Pause buttons, what this machine could
+lend over the last hour, every machine in the group, the jobs and their output,
+and inviting or forgetting a machine. The page is served by this machine on
+`127.0.0.1` and only while the command runs; it uses this machine's key, which
+never reaches the browser. A machine that only lends sees itself, not the pool.
 
 Run the installer again to update. A machine that already starts sparepool at
 login moves onto the new code and restarts.
@@ -274,6 +281,7 @@ Each file is one part, and each part can be replaced without touching the rest.
 | `sparepool/ship.py`, `sparepool/workspace.py` | Packing a project to send with a job, and each Mac's own copies of it | Fetching from a git remote; a shared build cache |
 | `sparepool/adapters/` | Cutting one kind of work into pieces. Today: a pytest suite | Xcode builds, other test runners |
 | `sparepool/cli.py` | The commands | |
+| `sparepool/ui.py`, `sparepool/ui/` | `sparepool ui`: a page on `127.0.0.1` that does what the commands do, in plain HTML and JavaScript | A menu bar or tray icon that opens it |
 
 How a piece moves: `waiting` → `running` → `ok` or `failed`. Two things send
 it back to `waiting`: the Mac took its room back (**cut off**), or the Mac

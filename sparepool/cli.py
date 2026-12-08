@@ -1,7 +1,7 @@
 """The commands.
 
 A group on a hosted coordinator (no scheduler of your own, no account):
-    sparepool create NAME --at URL   make a group; this machine joins it
+    sparepool create NAME [--at URL] make a group (on pool.sparepool.dev by default); this machine joins it
     sparepool invite NAME [--send]   a join code for another machine of yours
     sparepool forget NAME            take a machine out of the group
 
@@ -22,6 +22,9 @@ On a machine that lends (its owner's commands):
     sparepool capacity               what this machine could lend right now
     sparepool config [name=value]    show or change this machine's rules
     sparepool agent                  run the agent in this window instead
+
+On any machine:
+    sparepool ui                     a page in your browser: this machine, its pool, the jobs
 """
 import argparse
 import json
@@ -40,11 +43,11 @@ from . import __version__, capacity, door, login, policy, readings, selftest, sh
 from .adapters import pytest as pytest_adapter
 from .agent import Agent
 from .client import Client
-from .scheduler import Hosted, Store, make_server
+from .scheduler import NAME, Hosted, Store, make_server
 from .workspace import Workspaces
 
 HOME = os.path.expanduser(os.environ.get("SPAREPOOL_HOME", "~/.sparepool"))
-COORDINATOR = "https://sparepool.dev"           # the coordinator OptiFlume runs; --at names another
+COORDINATOR = "https://pool.sparepool.dev"           # the coordinator OptiFlume runs; --at names another
 LOCAL = "https://127.0.0.1:7878"
 
 
@@ -238,21 +241,39 @@ def create(a):
     print("Bring in another machine: sparepool invite NAME")
 
 
-def invite(a):
+def new_invite(name, send=False, url=None):
+    """A key for another machine of this pool, as a join code. Raises HTTPError if the scheduler refuses."""
     joined = _joined()
-    client = _client()
-    try:
-        secret = client.invite(a.name, "send" if a.send else "lend")
-    except urllib.error.HTTPError as e:
-        sys.exit("Cannot invite %s: %s" % (a.name, _why(e)))
+    secret = _client().invite(name, "send" if send else "lend")
     if joined.get("verify") == "ca":
         url, pin = joined["scheduler"], ""                 # they check its public certificate, as this one does
     elif joined:
         url, pin = joined["scheduler"], door.fingerprint(open(_path("scheduler.pem")).read())
     else:
-        url, pin = a.url or _default_url(), door.fingerprint(open(door.ensure_cert(HOME)[0]).read())
-    _hand_over(a.name, "send" if a.send else "lend", door.make_code(url, a.name, secret, pin), a.no_clipboard)
+        url, pin = url or _default_url(), door.fingerprint(open(door.ensure_cert(HOME)[0]).read())
+    return door.make_code(url, name, secret, pin)
+
+
+def invite(a):
+    try:
+        code = new_invite(a.name, a.send, a.url)
+    except urllib.error.HTTPError as e:
+        sys.exit("Cannot invite %s: %s" % (a.name, _why(e)))
+    _hand_over(a.name, "send" if a.send else "lend", code, a.no_clipboard)
     print("`sparepool forget %s` takes it away." % a.name)
+
+
+def save_invite(name, code, no_clipboard=False):
+    """Put a join code in a file only this user can read, and on the clipboard. Returns (path, copied)."""
+    if not re.fullmatch(NAME, name):
+        raise ValueError("not a machine's name: %r" % name)
+    os.makedirs(_path("invites"), mode=0o700, exist_ok=True)
+    folder = os.path.realpath(_path("invites"))
+    path = os.path.realpath(os.path.join(folder, name + ".txt"))
+    if not path.startswith(folder + os.sep):              # the name stays a file in the folder, whatever it holds
+        raise ValueError("not a machine's name: %r" % name)
+    _write_secret(path, code + "\n")
+    return path, bool(not no_clipboard and _to_clipboard(code))
 
 
 def _hand_over(name, kind, code, no_clipboard=False):
@@ -260,10 +281,7 @@ def _hand_over(name, kind, code, no_clipboard=False):
 
     It goes in a file only this user can read, and on the clipboard (macOS and Windows).
     """
-    os.makedirs(_path("invites"), mode=0o700, exist_ok=True)
-    path = _path(os.path.join("invites", name + ".txt"))
-    _write_secret(path, code + "\n")
-    copied = not no_clipboard and _to_clipboard(code)
+    path, copied = save_invite(name, code, no_clipboard)
     print("A %s key for %s. Its join code is %sin %s (only you can read it)."
           % (kind, name, "on your clipboard and " if copied else "", path))
     print("On that machine, run:  sparepool join <the code>")
@@ -287,14 +305,18 @@ def _why(e):
         return str(e)
 
 
-def forget(a):
+def forget_machine(name):
+    """Take a machine out of the pool. Raises HTTPError if a coordinator refuses."""
     if _joined():
-        try:
-            gone = _client().forget(a.name)                # a machine of a group: ask the coordinator
-        except urllib.error.HTTPError as e:
-            sys.exit("Cannot forget %s: %s" % (a.name, _why(e)))
-    else:
-        gone = Store(_path("pool.db"), bundles=_path("bundles")).forget(a.name)
+        return _client().forget(name)                      # a machine of a group: ask the coordinator
+    return Store(_path("pool.db"), bundles=_path("bundles")).forget(name)
+
+
+def forget(a):
+    try:
+        gone = forget_machine(a.name)
+    except urllib.error.HTTPError as e:
+        sys.exit("Cannot forget %s: %s" % (a.name, _why(e)))
     if not (gone["key"] or gone["machine"]):
         sys.exit("No machine named %r in this pool." % a.name)
     what = [w for w, done in (("its key", gone["key"]), ("its place in the list", gone["machine"])) if done]
@@ -329,10 +351,24 @@ def join(a):
     print("Joined %s as %s: the door and the key work." % (code["u"], code["n"]))
 
 
-def set_mode(a):
+MODES = ("lend", "watch", "pause")
+
+
+def write_mode(mode):
+    if mode not in MODES:
+        raise ValueError("a mode is one of %s" % ", ".join(MODES))
     os.makedirs(HOME, mode=0o700, exist_ok=True)
     with open(_path("mode"), "w") as f:
-        f.write(a.mode + "\n")
+        f.write(mode + "\n")
+
+
+def ui(a):
+    from . import ui as page
+    page.run(a.port, open_browser=not a.no_browser)
+
+
+def set_mode(a):
+    write_mode(a.mode)
     print({"lend": "Lending: work runs when this machine has room, behind you while you work.",
            "watch": "Watching: no work runs; this machine only reports what it could lend.",
            "pause": "Paused: any work running here is handed back, and none is taken."}[a.mode])
@@ -608,6 +644,11 @@ def main(argv=None):
 
     p = sub.add_parser("leave", help="stop the agent and no longer start it at login")
     p.set_defaults(run=leave)
+
+    p = sub.add_parser("ui", help="a page in your browser for this machine and its pool")
+    p.add_argument("--port", type=int, default=0, help="the port on 127.0.0.1 (default: any free one)")
+    p.add_argument("--no-browser", action="store_true", help="only print the page's address")
+    p.set_defaults(run=ui)
 
     p = sub.add_parser("selftest", help="prove this machine's layer works")
     p.set_defaults(run=run_selftest)
