@@ -360,18 +360,10 @@ def status(a):
 
 def watch_report(a):
     lines = _client(a.scheduler).readings(a.name, time.time() - a.hours * 3600)
-    s = readings.summary(lines)
-    if not s:
+    said = readings.report(a.name, lines, time.time())
+    if not said:
         sys.exit("No minutes from %s in the last %g hours. Has it joined, and is its agent running?" % (a.name, a.hours))
-    when = lambda t: time.strftime("%a %H:%M", time.localtime(t))
-    print("%s, %s to %s: %d minutes" % (a.name, when(s["first"]), when(s["last"]), s["minutes"]))
-    print("  could lend something   %.0f%% of minutes" % (100 * s["could_lend"]))
-    print("  memory it could lend   typical %.2f GB, most %.2f GB" % (s["typical_gb"], s["most_gb"]))
-    print("  cores it could lend    typical %s, most %s" % (s["typical_cores"], s["most_cores"]))
-    if s["lending_gb"]:
-        print("  while lending          typical %.2f GB in use" % s["lending_gb"])
-    print("  owner away %.0f%%, on battery %.0f%%, memory short %.0f%%" % (
-        100 * s["away"], 100 * s["on_battery"], 100 * s["memory_short"]))
+    print("\n".join(said))
 
 
 def show_capacity(a):
