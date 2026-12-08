@@ -84,6 +84,10 @@ sparepool watch-report air              # the last 24 hours; --hours 168 for a w
 sparepool status                        # adds each machine's last day
 ```
 
+A machine sends nothing while it is asleep or off, so the report also says how
+long it was silent, the longest stretch, and since when it has been silent;
+its other numbers are shares of the minutes it was awake.
+
 **These lines say when someone is at their computer.** `join` tells the
 lending machine's owner so. The scheduler keeps 30 days of them, only a send
 key can read them, and `sparepool forget NAME` deletes a machine's lines with

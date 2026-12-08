@@ -118,6 +118,23 @@ class Readings(unittest.TestCase):
         self.assertEqual((day["typical_cores"], day["most_cores"], day["away"], day["on_battery"]), (1.5, 4, 0.5, 0.25))
         self.assertIsNone(readings.summary([]))
 
+    def test_the_report_says_when_the_machine_was_asleep_or_off(self):
+        def line(minute):
+            return {"t": NOW + 60 * minute, "could_lend": {"gb": 1.0, "cores": 2}, "pressure": 1}
+        lines = [line(m) for m in (0, 1, 2, 5, 14)]                  # nothing from 2 to 5, nor from 5 to 14
+        s = readings.summary(lines)
+        self.assertEqual((s["silences"], s["silent_s"], s["longest_silence"]), (2, 600, (NOW + 300, NOW + 840)))
+        when = lambda m: time.strftime("%a %H:%M", time.localtime(NOW + 60 * m))
+
+        said = readings.report("air", lines, now=NOW + 60 * 24)
+        self.assertEqual(said[0], "air, %s to %s: 5 minutes awake" % (when(0), when(14)))
+        self.assertEqual(said[1], "  asleep or off          10 min in 2 stretches, longest %s to %s" % (when(5), when(14)))
+        self.assertEqual(said[2], "  silent since           %s (10 min)" % when(14))
+
+        awake = readings.report("air", lines[:3], now=NOW + 150)           # a minute apart, and just heard from
+        self.assertFalse(any("asleep" in l or "silent" in l for l in awake))
+        self.assertEqual(readings.report("air", [], now=NOW), [])
+
 
 if __name__ == "__main__":
     unittest.main()
