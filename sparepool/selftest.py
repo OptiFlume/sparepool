@@ -13,17 +13,25 @@ from . import capacity, policy, runner
 
 CHILD = r'''
 import os, subprocess, sys, time
+def touch(x):                              # memory in use stays in memory: a busy machine
+    for i in range(0, len(x), 4096):       # swaps out pages nobody touches, and then they
+        x[i] = (x[i] + 1) & 255            # no longer count as the piece's
 if len(sys.argv) > 2:                      # the grandchild: holds memory and waits
-    x = os.urandom(%d * 2**20)            # random: memory compression cannot shrink it
-    time.sleep(120)
+    x = bytearray(os.urandom(%d * 2**20))  # random: memory compression cannot shrink it
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        touch(x)
+        time.sleep(0.2)
     sys.exit(0)
 grandchild = subprocess.Popen([sys.executable, sys.argv[0], sys.argv[1], "hold"])
-x = os.urandom(%d * 2**20)
+x = bytearray(os.urandom(%d * 2**20))
 n = 0
 while True:                                # the count stops while the piece is frozen
     n += 1
     with open(sys.argv[1], "w") as f:
         f.write(str(n))
+    if n %% 4 == 0:
+        touch(x)
     time.sleep(0.05)
 '''
 
