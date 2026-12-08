@@ -121,15 +121,21 @@ class Client:
 
     # --- a machine's own work -------------------------------------------------
 
-    def pull(self, agent, offer, machine=None, take=True):
-        return self.call("/pull", {"agent": agent, "offer": offer, "machine": machine, "take": take})["piece"]
+    def pull(self, agent, offer, machine=None, take=True, readings=None):
+        body = {"agent": agent, "offer": offer, "machine": machine, "take": take}
+        if readings:
+            body["readings"] = readings       # this machine's minute lines (see readings.py)
+        return self.call("/pull", body)["piece"]
 
     def beat(self, agent, piece_id):
         return self.call("/beat", {"agent": agent, "piece": piece_id})["yours"]
 
-    def beats(self, agent, piece_ids):
+    def beats(self, agent, piece_ids, readings=None):
         """One heartbeat for all of this machine's pieces: the ids still its own."""
-        return set(self.call("/beats", {"agent": agent, "pieces": list(piece_ids)})["yours"])
+        body = {"agent": agent, "pieces": list(piece_ids)}
+        if readings:
+            body["readings"] = readings
+        return set(self.call("/beats", body)["yours"])
 
     def done(self, agent, piece_id, outcome, **details):
         return self.call("/done", dict(details, agent=agent, piece=piece_id, outcome=outcome))["taken"]
@@ -139,3 +145,7 @@ class Client:
 
     def status(self):
         return self.call("/status")
+
+    def readings(self, name, since=0.0):
+        """A machine's minute lines from `since` on (a send key only)."""
+        return self.call("/readings/%s?since=%d" % (urllib.parse.quote(name, safe=""), since))["readings"]

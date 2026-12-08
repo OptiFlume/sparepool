@@ -14,11 +14,11 @@ from . import capacity, policy, runner
 CHILD = r'''
 import os, subprocess, sys, time
 if len(sys.argv) > 2:                      # the grandchild: holds memory and waits
-    x = b"x" * (%d * 2**20)
+    x = os.urandom(%d * 2**20)            # random: memory compression cannot shrink it
     time.sleep(120)
     sys.exit(0)
 grandchild = subprocess.Popen([sys.executable, sys.argv[0], sys.argv[1], "hold"])
-x = b"x" * (%d * 2**20)
+x = os.urandom(%d * 2**20)
 n = 0
 while True:                                # the count stops while the piece is frozen
     n += 1
@@ -64,11 +64,18 @@ def run(say=print, hold_mb=120):
     piece = runner.Piece({"id": "selftest", "cmd": '"%s" "%s" "%s"' % (sys.executable, script, counter),
                           "need_gb": 1, "need_cores": 1})
     try:
-        time.sleep(2.5)
-        use = runner.usage([piece])
-        pids = piece.pids(use)
+        # Both processes take their memory, then the first starts counting; on a busy machine
+        # that can take a while.
+        want_gb, held_gb, deadline = 1.5 * hold_mb / 1024, 0.0, time.time() + 15
+        while True:
+            time.sleep(0.5)
+            use = runner.usage([piece])
+            pids = piece.pids(use)
+            held_gb = max(held_gb, piece.used_gb(use))
+            if (len(pids) >= 2 and held_gb > want_gb and _count(counter) > 0) or time.time() > deadline:
+                break
         check("sees all of a piece's processes", len(pids) >= 2, "%d processes" % len(pids))
-        check("sees a piece's memory", piece.used_gb(use) > 1.5 * hold_mb / 1024, "%.2f GB" % piece.used_gb(use))
+        check("sees a piece's memory", held_gb > want_gb, "%.2f GB" % held_gb)
         piece.pause()
         time.sleep(0.3)
         a = _count(counter)

@@ -266,7 +266,7 @@ def choose(waiting, offer, machine=None):
 
 # --- keys -----------------------------------------------------------------
 
-KEY_ACTIONS = ("status", "job", "submit", "put_pack", "get_pack", "pull", "beat", "done")
+KEY_ACTIONS = ("status", "job", "readings", "submit", "put_pack", "get_pack", "pull", "beat", "done")
 
 
 def key_may(kind, action, holds_pack=False):
@@ -275,6 +275,7 @@ def key_may(kind, action, holds_pack=False):
     `action` is one of KEY_ACTIONS:
       status     see the whole pool: every machine, what it offers, the jobs
       job        read one job: its commands and their output
+      readings   read any machine's minute-by-minute record of what it could lend
       submit     give the pool a job (commands that run on every machine)
       put_pack   store a project pack
       get_pack   download a project pack; `holds_pack` says whether this

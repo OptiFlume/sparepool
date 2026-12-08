@@ -120,6 +120,10 @@ class JoinThroughTheCommands(unittest.TestCase):
         self.start(air, "agent")
         self.until(lambda: "watching" in self.run_cmd(owner, "status", "--scheduler", url).stdout)
         self.assertIn("1 waiting", self.run_cmd(owner, "status", "--scheduler", url, job).stdout)
+        report = self.until(lambda: (lambda r: r if r.returncode == 0 else None)(
+            self.run_cmd(owner, "watch-report", "air", "--scheduler", url, check=False)))
+        self.assertIn("air, ", report.stdout)                               # its minutes reached the owner
+        self.assertIn("could lend something", report.stdout)
 
         self.run_cmd(air, "lend")
         self.until(lambda: "ok" in self.run_cmd(owner, "status", "--scheduler", url, job).stdout, 45,
