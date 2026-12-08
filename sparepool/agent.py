@@ -13,6 +13,10 @@ Three switches belong to the machine's owner, not to whoever sends work:
   mode file   "lend" (or no file): lend; "watch": take no work, only say what
               this machine could lend; "pause": hand every piece back, take nothing
   watch log   once a minute, write down what this machine could have lent
+
+That minute line also goes to the scheduler with the agent's next report
+(a request for work, a heartbeat, or "still watching"), so the pool's owner
+sees every machine's record in one place (`sparepool watch-report NAME`).
 """
 import json
 import os
@@ -21,7 +25,7 @@ import sys
 import threading
 import time
 
-from . import capacity, policy, runner
+from . import capacity, policy, readings, runner
 
 SETUP_GB = 4.0          # what a setup is assumed to need; it is stopped well past this
 SETUP_LIMIT_S = 1800
@@ -48,6 +52,7 @@ class Agent:
         self.mode_file = mode_file
         self.watch_log = watch_log
         self._logged_at = 0.0
+        self._readings = []         # minute lines the scheduler has not received yet (at most readings.HELD)
         self._refused = False       # the scheduler turned this machine's key away; said once
         # Talking to the scheduler less: one heartbeat for all pieces every beat_every_s (leases last
         # a minute), and when the pool has nothing for this machine, asking again ever more slowly,
@@ -94,7 +99,7 @@ class Agent:
         reading = self.meter.read()
         usage = runner.usage(self.pieces)
         self._flush()
-        self._write_watch_log(reading, usage)
+        self._note_minute(reading, usage)
 
         mode = self.mode()
         if mode != self._last_mode:               # the owner's switch acts at once, whatever the pace was
@@ -109,7 +114,8 @@ class Agent:
             self._next_ask = time.time() + self.ask_max_s       # only saying it is here: once in a while
             offer = dict(policy.offer(reading, self.machine, []), held=held)
             try:
-                self.client.pull(self.name, offer, self.machine, take=False)
+                self._carrying_readings(lambda lines: self.client.pull(self.name, offer, self.machine,
+                                                                       take=False, readings=lines))
                 self._refused = False
             except OSError as e:
                 self._note_refusal(e)
@@ -169,9 +175,10 @@ class Agent:
             return "lend"
         return chosen if chosen in ("lend", "watch", "pause") else "pause"     # unreadable: the safe side
 
-    def _write_watch_log(self, reading, usage):
-        """Once a minute, one line: what this machine could have lent, and why not more."""
-        if not self.watch_log or time.time() - self._logged_at < 60:
+    def _note_minute(self, reading, usage):
+        """Once a minute, one line: what this machine could have lent, and why not more.
+        It goes in the watch log, if there is one, and to the scheduler with the next report."""
+        if time.time() - self._logged_at < 60:
             return
         self._logged_at = time.time()
         views = [p.view(usage) for p in self.pieces]
@@ -181,11 +188,21 @@ class Agent:
                 "headroom_gb": round(policy.headroom_gb(reading), 2), "pressure": reading["pressure"],
                 "on_battery": reading.get("on_battery"), "heat": reading.get("heat"),
                 "busy": round(sum(reading["busy"]) / max(1, len(reading["busy"])), 3)}
+        self._readings = (self._readings + [line])[-readings.HELD:]   # unreachable for a day: keep the newest
+        if not self.watch_log:
+            return
         try:
             with open(self.watch_log, "a") as f:
                 f.write(json.dumps(line) + "\n")
         except OSError:
             pass
+
+    def _carrying_readings(self, report):
+        """Make a report that also carries the undelivered minute lines; forget them once it got through."""
+        lines = list(self._readings)
+        answer = report(lines)
+        del self._readings[:len(lines)]
+        return answer
 
     def _hand_back(self, note):
         """End everything running here and give it back, so another machine can run it."""
@@ -243,7 +260,7 @@ class Agent:
         if not ids or time.time() < self._next_beat:
             return
         try:
-            mine = self.client.beats(self.name, ids)
+            mine = self._carrying_readings(lambda lines: self.client.beats(self.name, ids, readings=lines))
         except OSError as e:
             return self._note_refusal(e)          # unreachable: keep working, try again next tick
         self._next_beat = time.time() + self.beat_every_s
@@ -304,7 +321,8 @@ class Agent:
         got = False
         while len(self.pieces) < self.max_pieces:
             try:
-                info = self.client.pull(self.name, offer, self.machine)   # also tells the scheduler we are here
+                info = self._carrying_readings(        # also tells the scheduler we are here
+                    lambda lines: self.client.pull(self.name, offer, self.machine, readings=lines))
                 self._refused = False
             except OSError as e:
                 return self._note_refusal(e)

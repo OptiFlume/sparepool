@@ -28,7 +28,7 @@ import sys
 import time
 import urllib.error
 
-from . import capacity, door, login, policy, selftest, ship
+from . import capacity, door, login, policy, readings, selftest, ship
 from .adapters import pytest as pytest_adapter
 from .agent import Agent
 from .client import Client
@@ -186,6 +186,8 @@ def join(a):
     machine = capacity.machine()
     _client().pull(code["n"], {"gb": 0, "cores": 0, "away": False, "held": "watching"}, machine, take=False)
     print("Joined %s as %s: the door and the key work." % (code["u"], code["n"]))
+    print("Once a minute it tells the pool's owner what it could lend, whether someone is using it, and "
+          "whether it is on battery; the scheduler keeps %d days of that." % (readings.KEEP_S // 86400))
     if a.no_login:
         print("Start it with: sparepool agent")
     else:
@@ -346,8 +348,30 @@ def status(a):
             ag["name"], m.get("os", "?"), m.get("model", "?"), m.get("memory_gb", "?"),
             ", laptop" if m.get("battery") else "", doing,
             "away" if offer.get("away") else "working", s["now"] - ag["seen"]))
+        day = ag.get("day")
+        if day:
+            print("      last day: could lend %.0f%% of %d minutes, typically %.2f GB and %s cores; "
+                  "owner away %.0f%%, on battery %.0f%%" % (
+                      100 * day["could_lend"], day["minutes"], day["typical_gb"], day["typical_cores"],
+                      100 * day["away"], 100 * day["on_battery"]))
     for j in s["jobs"]:
         print("  job %s %s" % (j["id"], j["name"]))
+
+
+def watch_report(a):
+    lines = _client(a.scheduler).readings(a.name, time.time() - a.hours * 3600)
+    s = readings.summary(lines)
+    if not s:
+        sys.exit("No minutes from %s in the last %g hours. Has it joined, and is its agent running?" % (a.name, a.hours))
+    when = lambda t: time.strftime("%a %H:%M", time.localtime(t))
+    print("%s, %s to %s: %d minutes" % (a.name, when(s["first"]), when(s["last"]), s["minutes"]))
+    print("  could lend something   %.0f%% of minutes" % (100 * s["could_lend"]))
+    print("  memory it could lend   typical %.2f GB, most %.2f GB" % (s["typical_gb"], s["most_gb"]))
+    print("  cores it could lend    typical %s, most %s" % (s["typical_cores"], s["most_cores"]))
+    if s["lending_gb"]:
+        print("  while lending          typical %.2f GB in use" % s["lending_gb"])
+    print("  owner away %.0f%%, on battery %.0f%%, memory short %.0f%%" % (
+        100 * s["away"], 100 * s["on_battery"], 100 * s["memory_short"]))
 
 
 def show_capacity(a):
@@ -477,6 +501,12 @@ def main(argv=None):
     p.add_argument("job", nargs="?")
     p.add_argument("--scheduler")
     p.set_defaults(run=status)
+
+    p = sub.add_parser("watch-report", help="what one machine could lend, from its minute-by-minute record")
+    p.add_argument("name")
+    p.add_argument("--hours", type=float, default=24.0, help="how far back to look (default 24)")
+    p.add_argument("--scheduler")
+    p.set_defaults(run=watch_report)
 
     p = sub.add_parser("capacity", help="what this Mac could lend right now")
     p.add_argument("--seconds", type=float, default=2.0, help="how long to watch the cores")

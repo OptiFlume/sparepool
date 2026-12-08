@@ -32,10 +32,11 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import uuid
 from http import HTTPStatus
 
-from . import policy
+from . import policy, readings
 
 SCHEMA = """
 create table if not exists jobs (id text primary key, name text, created real,
@@ -53,6 +54,7 @@ create table if not exists pieces (
   lost integer default 0,        -- times a Mac went silent mid-run
   exit_code integer, seconds real, peak_gb real, output text, note text);
 create table if not exists agents (name text primary key, seen real, offer text, machine text);
+create table if not exists readings (agent text, t real, line text, primary key (agent, t)) without rowid;
 create index if not exists pieces_by_state on pieces (state, lease_until);
 create index if not exists pieces_by_job on pieces (job, idx);
 create index if not exists pieces_by_agent on pieces (agent, state);
@@ -125,6 +127,7 @@ class Store:
             self._db.execute("pragma synchronous=normal")  # safe in WAL: a power cut loses the last moments, never the file
         self._db.execute("pragma busy_timeout=5000")       # `sparepool key ...` may write while the scheduler runs
         self._ready = None                                 # the waiting pieces in memory, built on first use
+        self._pruned = 0.0                                 # when readings past readings.KEEP_S were last dropped
         self._db.executescript(SCHEMA)
         have = {row[1] for row in self._db.execute("pragma table_info(pieces)")}
         for column, kind in (("limit_s", "real"), ("os", "text"), ("full_speed", "integer default 0")):
@@ -191,16 +194,39 @@ class Store:
     def forget(self, name):
         """Take a machine out of the pool: its key and its line in the list of machines.
 
-        Returns {"key": bool, "machine": bool, "holding": number of pieces it is running}.
+        Its minute-by-minute readings go too. Returns {"key": bool, "machine": bool,
+        "holding": number of pieces it is running}.
         Those pieces come back when their leases run out, as with a removed key; what
         it finished keeps its name, so a job's report still says where each piece ran.
         """
         with self._change():
             key = self._db.execute("delete from keys where name=?", (name,)).rowcount == 1
             machine = self._db.execute("delete from agents where name=?", (name,)).rowcount == 1
+            self._db.execute("delete from readings where agent=?", (name,))   # what it said about its owner goes too
             holding = self._db.execute("select count(*) from pieces where agent=? and state='running'",
                                        (name,)).fetchone()[0]
         return {"key": key, "machine": machine, "holding": holding}
+
+    # --- readings: what each machine could lend, minute by minute ---------
+
+    def add_readings(self, agent, lines):
+        """Keep a machine's minute lines (see readings.py); a line sent twice is kept once. Returns how many came."""
+        rows = [(agent, float(l["t"]), json.dumps(l)) for l in lines[:readings.HELD]
+                if isinstance(l, dict) and isinstance(l.get("t"), (int, float))
+                and isinstance(l.get("could_lend"), dict)]
+        now = time.time()
+        with self._change():
+            self._db.executemany("insert or ignore into readings values (?,?,?)", rows)
+            if now - self._pruned > 3600:
+                self._db.execute("delete from readings where t < ?", (now - readings.KEEP_S,))
+                self._pruned = now
+        return len(rows)
+
+    def readings(self, agent, since=0.0):
+        """A machine's minute lines from `since` on, oldest first."""
+        with self._lock:
+            rows = self._rows("select line from readings where agent=? and t>=? order by t", (agent, since))
+        return [json.loads(r["line"]) for r in rows]
 
     def keys(self):
         """Every key's name, kind, when it was made, and when its machine last asked for work."""
@@ -345,9 +371,11 @@ class Store:
             agents = self._rows("select * from agents order by name")
             counts = self._rows("select state, count(*) n from pieces group by state")
             jobs = self._rows("select id, name, created from jobs order by created desc limit 20")
+        day_ago = time.time() - 86400
         for a in agents:
             a["offer"] = json.loads(a["offer"] or "null")
             a["machine"] = json.loads(a["machine"] or "null")
+            a["day"] = readings.summary(self.readings(a["name"], day_ago))
         return {"agents": agents, "pieces": {c["state"]: c["n"] for c in counts}, "jobs": jobs, "now": time.time()}
 
 
@@ -486,6 +514,8 @@ class Door:
             action, sha = ("put_pack" if method == "PUT" else "get_pack"), path[len("/bundles/"):]
         elif method == "GET" and path.startswith("/jobs/"):
             action = "job"
+        elif method == "GET" and path.startswith("/readings/"):
+            action = "readings"
         else:
             action = ACTIONS.get((method, path))
         if not action or (sha and not self.store.bundle_path(sha)):
@@ -530,6 +560,11 @@ class Door:
                 return await self._send_pack(store.bundle_path(path[len("/bundles/"):]), writer, keep)
             if path == "/status":
                 return await self._reply(writer, 200, store.status(), keep) or True
+            if path.startswith("/readings/"):
+                parts = urllib.parse.urlsplit(path)
+                since = float((urllib.parse.parse_qs(parts.query).get("since") or ["0"])[0])
+                name = urllib.parse.unquote(parts.path[len("/readings/"):])
+                return await self._reply(writer, 200, {"readings": store.readings(name, since)}, keep) or True
             job = store.job(path[len("/jobs/"):])
             await self._reply(writer, 200 if job else 404, job or {"error": "no such job"}, keep)
             return True
@@ -541,6 +576,8 @@ class Door:
             else:
                 # A lend key speaks only for the machine it was made for, whatever name the request gives.
                 agent = key["name"] if key["kind"] == "lend" else data["agent"]
+                if data.get("readings") and path in ("/pull", "/beats"):   # its minute lines ride on its reports
+                    store.add_readings(agent, data["readings"])
                 if path == "/pull":
                     answer = {"piece": store.pull(agent, data["offer"], data.get("machine"), data.get("take", True))}
                 elif path == "/beat":

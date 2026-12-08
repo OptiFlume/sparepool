@@ -76,6 +76,20 @@ Once a minute each agent writes a line to `~/.sparepool/watch.jsonl`: what it
 could have lent, what it was lending, whether the owner was there, power and
 heat. That is the record of what a machine really has to spare.
 
+The same line goes to the scheduler with the agent's next report, so the
+pool's owner reads every machine's record in one place:
+
+```sh
+sparepool watch-report air              # the last 24 hours; --hours 168 for a week
+sparepool status                        # adds each machine's last day
+```
+
+**These lines say when someone is at their computer.** `join` tells the
+lending machine's owner so. The scheduler keeps 30 days of them, only a send
+key can read them, and `sparepool forget NAME` deletes a machine's lines with
+it. A machine that cannot reach the scheduler keeps up to a day of lines and
+sends them when it can.
+
 The join code holds the machine's key: send it like a password, and only to
 that machine. `sparepool key list` shows every key and when its machine was
 last seen; `sparepool key remove NAME` takes one away, and that machine is
@@ -167,6 +181,7 @@ Each file is one part, and each part can be replaced without touching the rest.
 | `sparepool/login.py` | Starting the agent at login: a LaunchAgent on macOS, a Startup file on Windows | |
 | `sparepool/selftest.py` | Proof, on the machine itself, that its layer works | |
 | `sparepool/agent.py` | The loop on each Mac: read, give back if needed, ask for more pieces | |
+| `sparepool/readings.py` | Each machine's minute-by-minute record of what it could lend, and its summary | Per-hour summaries sent instead, for very large pools |
 | `sparepool/ship.py`, `sparepool/workspace.py` | Packing a project to send with a job, and each Mac's own copies of it | Fetching from a git remote; a shared build cache |
 | `sparepool/adapters/` | Cutting one kind of work into pieces. Today: a pytest suite | Xcode builds, other test runners |
 | `sparepool/cli.py` | The commands | |
