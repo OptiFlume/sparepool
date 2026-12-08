@@ -30,7 +30,7 @@ class WindowsArithmetic(unittest.TestCase):
 class LoginItems(unittest.TestCase):
     def test_mac(self):
         path, body = login.plan("/h/.sparepool", "darwin", "/usr/bin/python3", "/Users/x")
-        self.assertEqual(path, "/Users/x/Library/LaunchAgents/com.sparepool.agent.plist")
+        self.assertEqual(path.replace("\\", "/"), "/Users/x/Library/LaunchAgents/com.sparepool.agent.plist")
         self.assertIn("<string>/usr/bin/python3</string>", body)
         self.assertIn("<key>SPAREPOOL_HOME</key>", body)
 

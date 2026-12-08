@@ -5,26 +5,98 @@ household own, and give that capacity back the moment its owner needs it.
 
 A computer in daily use is idle most of the minute. sparepool measures what is
 spare, sends it work that fits, and gets out of the way when its owner comes
-back. One Mac runs a **scheduler**; every machine that lends room runs an
-**agent**; a job is a list of shell commands, each one a **piece**. Machines
-that lend can be Macs or Windows PCs.
+back. A **scheduler** holds the work. Every machine that lends room runs an
+**agent**. A job is a list of shell commands, and each command is a
+**piece**. Machines that lend can be Macs or Windows PCs, at home or anywhere
+else.
+
+## Get started
+
+Your Mac, a second Mac in your home, and a Windows PC somewhere else can all
+run your tests as one group, with no account. The fastest way is a group on a
+hosted **coordinator**, a scheduler that many groups share. You can also run
+your own scheduler; see [Run your own scheduler](#run-your-own-scheduler).
+
+**1. Install** on each machine (you need nothing but Python 3.9 or later; macOS
+has it):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/OptiFlume/sparepool/main/install.py | python3 -
+```
+
+On Windows, in PowerShell, with Python from python.org:
+
+```powershell
+irm https://raw.githubusercontent.com/OptiFlume/sparepool/main/install.py | py -
+```
+
+**2. Make your group** on the machine you give work from:
+
+```sh
+sparepool create our-macs --at https://COORDINATOR
+```
+
+That machine is now in the group, and it holds the group's owner key in
+`~/.sparepool/key`. Whoever holds that key owns the group: keep it like a
+password.
+
+**3. Invite your other machines**, one code each:
+
+```sh
+sparepool invite wifes-air          # its join code goes on your clipboard
+sparepool invite studio-pc
+```
+
+Each join code goes on your clipboard and into a file only you can read
+(`~/.sparepool/invites/NAME.txt`), never onto the screen: it holds that
+machine's key. Send it to that machine, and run `sparepool join <the code>`
+there. A
+new machine only **watches** at first: it reports what it could lend and runs
+nothing. It starts lending only when its own owner runs `sparepool lend`.
+
+**4. Run your checks** on the group:
+
+```sh
+cd ~/code/myproject
+sparepool pytest --ship --wait                                  # machines on the same system as this one
+sparepool submit --ship --os any --wait --cmd "python3 -m unittest"   # any machine, Windows too
+sparepool status                    # your machines, and what each is doing
+```
+
+`--ship` sends the project's git-tracked files with the job, so a machine needs
+nothing but sparepool. On Windows, `python3` in a piece runs the agent's own
+Python, so the same command works there.
+
+Run the installer again to update. A machine that already starts sparepool at
+login moves onto the new code and restarts.
 
 ## Status
 
-Early, and for **machines in one household only**.
+Early. sparepool is for **machines you trust**: your own, and machines of
+people in your household who have agreed.
 
 - A piece is an ordinary shell command, run as the machine's user. It can read
   anything that user can. Only lend a machine whose owner has agreed, and only
   run work you wrote.
 - Every machine has **its own key**, and there are two kinds (see below). A
-  lending machine's key cannot give the pool work or see who else is in it.
-- The scheduler's door is encrypted, and a joining machine trusts exactly that
-  scheduler's certificate. It listens on its own machine only unless started
-  with `--host 0.0.0.0`.
+  lending machine's key cannot give the group work or see who else is in it.
+- Every connection is encrypted:
+  - A hosted coordinator is checked by its public certificate, as a browser
+    checks a website.
+  - A scheduler of your own makes its own certificate, and a joining machine
+    trusts exactly that one.
+- Groups on a coordinator never see each other's machines, jobs, output or
+  readings. The coordinator's operator can see them all, as any service's
+  operator can: [deploy/README.md](deploy/README.md) lists what it holds.
+  For work no operator should see, run your own scheduler.
 - Licensed under Apache 2.0 (see the end of this file); contributions are
   welcome, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Try it on one Mac
+## Run your own scheduler
+
+With the scheduler on one of your own Macs, nothing leaves your network.
+
+### Try it on one Mac
 
 Needs nothing beyond the Python that ships with macOS (3.9 or later).
 
@@ -39,23 +111,26 @@ python3 -m sparepool submit --wait \
 python3 -m sparepool status
 ```
 
-## Add another machine
+### Add another machine
 
 On the Mac that runs the scheduler, start it open to the home network and make
 a key for the new machine:
 
 ```sh
 python3 -m sparepool serve --host 0.0.0.0
-python3 -m sparepool key add kitchen-air          # prints a join code
+python3 -m sparepool key add kitchen-air          # its join code goes on your clipboard
 ```
 
 On the new machine (a Mac, or a Windows PC with Python 3.9 or later from
-python.org), copy this folder there, then:
+python.org), install sparepool (see [Get started](#get-started)), then:
 
 ```sh
-python3 -m sparepool selftest                     # Windows: py -m sparepool selftest
-python3 -m sparepool join spj1....                # the code from above
+sparepool selftest                     # prove this machine's layer works
+sparepool join spj1....                # the code you were sent
 ```
+
+`sparepool invite NAME` works here too, on the scheduler's Mac, once the
+scheduler is running.
 
 Joining checks it reached the right scheduler (by its certificate), stores the
 key where only that user can read it, and starts the agent at every login.
@@ -99,7 +174,8 @@ that machine. `sparepool key list` shows every key and when its machine was
 last seen; `sparepool key remove NAME` takes one away, and that machine is
 refused from then on. `sparepool forget NAME` also takes the machine off the
 pool's list; what it finished keeps its name in the jobs' history, and pieces
-it was running go back to waiting when their leases run out.
+it was running go back to waiting when their leases run out. In a hosted
+group, `sparepool forget NAME` does both, from any machine with a send key.
 
 ## Two kinds of key
 
@@ -110,8 +186,9 @@ it was running go back to waiting when their leases run out.
 
 A piece is a command that runs on other machines, so a key that may give the
 pool work is trusted with every machine in it. Only the scheduler's owner
-holds one by default (`~/.sparepool/token`); `sparepool key add NAME --kind
-send` makes another, for your own laptop. A lend key also speaks only for the
+holds one by default (`~/.sparepool/token`, or `~/.sparepool/key` for the
+machine that made a hosted group); `sparepool invite NAME --send` makes
+another, for your own laptop. A lend key also speaks only for the
 machine it was made for: it cannot keep, end or report another machine's
 pieces. A stolen lend key gets one machine's share of work and nothing more.
 The rule is `key_may` in `policy.py`.
@@ -180,8 +257,9 @@ Each file is one part, and each part can be replaced without touching the rest.
 | `sparepool/policy.py` | **The rules**: what counts as spare, what to offer, which piece goes where, when to give room back. Numbers and the give-back rule are settings | More rules; later, a forecast per Mac |
 | `sparepool/hosts/` | **One file per system**: `mac.py` and `windows.py` read memory, processors, the owner's last key press, power and heat, and hold a piece (a process group on macOS, a Job Object on Windows) | `linux.py` |
 | `sparepool/capacity.py`, `sparepool/runner.py` | The same on every system: a reading, and one piece held, watched, frozen and ended | A stronger box (another user, a virtual machine), for work you did not write |
-| `sparepool/scheduler.py` | Jobs, pieces, leases and keys in one SQLite file written ahead to a log (WAL), the waiting pieces also in memory by shape, behind a small HTTPS door that checks each key | Several schedulers, each owning a slice; other stores |
-| `sparepool/door.py` | The scheduler's own certificate, and join codes that pin it | |
+| `sparepool/scheduler.py` | Groups, jobs, pieces, leases and keys in one SQLite file written ahead to a log (WAL), each group's waiting pieces also in memory by shape, behind a small HTTPS door that checks each key and keeps each group within its limits | Several schedulers, each owning a slice; other stores |
+| `sparepool/door.py` | The scheduler's own certificate, and join codes that pin it (or, for a hosted coordinator, name it) | |
+| `install.py`, `deploy/` | The one-line installer, and how to run a hosted coordinator behind Caddy | |
 | `sparepool/login.py` | Starting the agent at login: a LaunchAgent on macOS, a Startup file on Windows | |
 | `sparepool/selftest.py` | Proof, on the machine itself, that its layer works | |
 | `sparepool/agent.py` | The loop on each Mac: read, give back if needed, ask for more pieces | |
@@ -294,11 +372,11 @@ several schedulers, each with its own slice of machines and work (not built).
 python3 -m unittest discover -s tests -t .
 ```
 
-They start a real scheduler, real agents and real processes, and one test
-joins a second machine through the real commands over the encrypted door; only
-the readings that drive the rules are scripted. The Windows layer's arithmetic
-is tested anywhere; its calls into Windows are proven by `sparepool selftest`
-on a Windows machine.
+They start a real scheduler, real agents and real processes. Two tests drive
+machines only through the real commands: one joins a second machine over the
+encrypted door, and one makes a hosted group, invites a machine and runs work
+on it. Only the readings that drive the rules are scripted. Every pull request
+runs `sparepool selftest` and the whole suite on macOS and on Windows.
 
 ## Not built yet
 
@@ -315,10 +393,13 @@ on a Windows machine.
   a real Python test suite); the scheduler could learn it.
 - The one-minute cool-down after giving room back is too short when the owner's
   work keeps pressing for longer.
-- Linux machines, and work for Windows machines to do.
-- The test suite on Windows. `selftest` passes there (checked on every pull
-  request), but 21 of the 87 tests fail there, most because their pieces are
-  Unix shell commands (`cat`, `;`, `\n` line endings).
+- Linux machines.
+- A piece is one shell command: `sh` on a Mac, `cmd.exe` on Windows. A job
+  meant for both must use commands that work in both, such as
+  `python -m pytest ...`. `--os` keeps a piece to one system.
+- An open pool of machines you do not know. That needs the stronger box above,
+  each piece run on more than one machine with the results compared, and a
+  record of which machines can be trusted.
 
 ## Licence
 

@@ -7,10 +7,36 @@ box (a separate user, a virtual machine) would replace the box and nothing
 around it: the agent only uses the methods of Piece.
 """
 import os
+import sys
 import tempfile
 import time
 
 from .hosts import need
+
+
+def piece_env(env=None, system=None, folder=None):
+    """The environment a piece runs in: this process's, plus `env`.
+
+    On Windows, `python3` in a piece runs the agent's own Python, as it does
+    on a Mac, so one command works on both. (Windows has no python3 of its
+    own; the name opens the Microsoft Store.)
+    """
+    system = system or sys.platform
+    if system != "win32":
+        return dict(os.environ, **env) if env else None
+    folder = folder or os.path.join(tempfile.gettempdir(), "sparepool-python")
+    shim = os.path.join(folder, "python3.cmd")
+    body = '@"%s" %%*\r\n' % sys.executable
+    try:
+        if not os.path.exists(shim) or open(shim).read() != body:
+            os.makedirs(folder, exist_ok=True)
+            with open(shim, "w", newline="") as f:
+                f.write(body)
+    except OSError:
+        return dict(os.environ, **env) if env else None    # without the shortcut, python3 is the user's own
+    out = dict(os.environ, **(env or {}))
+    out["PATH"] = folder + os.pathsep + out.get("PATH", "")
+    return out
 
 
 def usage(pieces):
@@ -29,7 +55,7 @@ class Piece:
         self.peak_gb = 0.0                    # the most memory it was seen holding
         self._paused_at = None
         self._out = tempfile.NamedTemporaryFile(prefix="sparepool-", suffix=".out", delete=False)
-        self.box = need().Box(info["cmd"], cwd=info.get("cwd"), env=dict(os.environ, **env) if env else None,
+        self.box = need().Box(info["cmd"], cwd=info.get("cwd"), env=piece_env(env),
                               background=background, out=self._out)
         self.started = time.time()
 

@@ -1,0 +1,22 @@
+# systemd unit for a hosted coordinator. Copy to /etc/systemd/system/, then:
+#   sudo useradd --system --create-home --home-dir /var/lib/sparepool sparepool
+#   sudo git clone https://github.com/OptiFlume/sparepool.git /opt/sparepool
+#   sudo systemctl enable --now sparepool
+[Unit]
+Description=sparepool coordinator
+After=network-online.target
+
+[Service]
+User=sparepool
+Environment=SPAREPOOL_HOME=/var/lib/sparepool
+Environment=PYTHONPATH=/opt/sparepool
+ExecStart=/usr/bin/python3 -m sparepool serve --hosted --plain --host 127.0.0.1 --port 7878
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/sparepool
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
