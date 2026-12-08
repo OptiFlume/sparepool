@@ -30,7 +30,10 @@ while True:                                # the count stops while the piece is 
     n += 1
     with open(sys.argv[1] + ".new", "w") as f:   # whole or not at all: a reader never sees it half-written
         f.write(str(n))
-    os.replace(sys.argv[1] + ".new", sys.argv[1])
+    try:
+        os.replace(sys.argv[1] + ".new", sys.argv[1])
+    except OSError:                        # Windows: the reader has it open; the next round writes it
+        pass
     if n %% 4 == 0:
         touch(x)
     time.sleep(0.05)
