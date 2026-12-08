@@ -104,8 +104,9 @@ class JoinThroughTheCommands(Commands):
         self.start(owner, "serve", "--port", str(port))
         self.until(lambda: self.run_cmd(owner, "status", "--scheduler", url, check=False).returncode == 0)
 
-        added = self.run_cmd(owner, "key", "add", "air", "--url", url).stdout
-        code = [w for w in added.split() if w.startswith(door.CODE_PREFIX)][0]
+        added = self.run_cmd(owner, "key", "add", "air", "--url", url, "--no-clipboard").stdout
+        self.assertNotIn(door.CODE_PREFIX, added)                              # never on the screen
+        code = open(os.path.join(owner, "invites", "air.txt")).read().strip()
         joined = self.run_cmd(air, "join", code, "--no-login").stdout
         self.assertIn("Joined", joined)
         self.assertEqual(open(os.path.join(air, "mode")).read().strip(), "watch")
@@ -169,8 +170,9 @@ class JoinAHostedGroup(Commands):
         again = self.run_cmd(studio, "create", "other", "--at", url, check=False)
         self.assertIn("already in the pool", again.stderr)
 
-        invited = self.run_cmd(studio, "invite", "air").stdout
-        code = [w for w in invited.split() if w.startswith(door.CODE_PREFIX)][0]
+        invited = self.run_cmd(studio, "invite", "air", "--no-clipboard").stdout
+        self.assertNotIn(door.CODE_PREFIX, invited)
+        code = open(os.path.join(studio, "invites", "air.txt")).read().strip()
         self.assertEqual(door.read_code(code)["f"], "")    # nothing to pin: its certificate is a public one
         self.assertIn("Joined", self.run_cmd(air, "join", code, "--no-login").stdout)
         self.assertFalse(os.path.exists(os.path.join(air, "scheduler.pem")))
@@ -192,5 +194,5 @@ class JoinAHostedGroup(Commands):
         self.assertIn("on air", self.run_cmd(studio, "status", job).stdout)
 
         self.assertIn("Forgot air", self.run_cmd(studio, "forget", "air").stdout)
-        refused = self.run_cmd(air, "invite", "sneaky", check=False)
+        refused = self.run_cmd(air, "invite", "sneaky", "--no-clipboard", check=False)
         self.assertIn("Cannot invite sneaky", refused.stderr)

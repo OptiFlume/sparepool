@@ -19,8 +19,13 @@ def find_files(cwd, paths=("tests",)):
             out.append(p)
         else:
             found = glob.glob(os.path.join(full, "**", "test_*.py"), recursive=True)
-            out += sorted(os.path.relpath(f, cwd) for f in found)
+            out += sorted(_posix(os.path.relpath(f, cwd)) for f in found)
     return out
+
+
+def _posix(path):
+    """A test file as every machine's pytest reads it: with / between folders, Windows included."""
+    return path.replace(os.sep, "/")
 
 
 def seconds_from_junit(path, cwd):
@@ -32,7 +37,7 @@ def seconds_from_junit(path, cwd):
             # A classname is like tests.test_x.TestClass: the file is the longest prefix that exists.
             parts, known[name] = name.split("."), None
             for n in range(len(parts), 0, -1):
-                candidate = os.path.join(*parts[:n]) + ".py"
+                candidate = "/".join(parts[:n]) + ".py"
                 if os.path.exists(os.path.join(cwd, candidate)):
                     known[name] = candidate
                     break

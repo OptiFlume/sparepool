@@ -43,11 +43,14 @@ password.
 **3. Invite your other machines**, one code each:
 
 ```sh
-sparepool invite wifes-air          # prints: sparepool join spj1....
+sparepool invite wifes-air          # its join code goes on your clipboard
 sparepool invite studio-pc
 ```
 
-On each of those machines, run the `sparepool join ...` line it printed. A
+Each join code goes on your clipboard and into a file only you can read
+(`~/.sparepool/invites/NAME.txt`), never onto the screen: it holds that
+machine's key. Send it to that machine, and run `sparepool join <the code>`
+there. A
 new machine only **watches** at first: it reports what it could lend and runs
 nothing. It starts lending only when its own owner runs `sparepool lend`.
 
@@ -115,7 +118,7 @@ a key for the new machine:
 
 ```sh
 python3 -m sparepool serve --host 0.0.0.0
-python3 -m sparepool key add kitchen-air          # prints a join code
+python3 -m sparepool key add kitchen-air          # its join code goes on your clipboard
 ```
 
 On the new machine (a Mac, or a Windows PC with Python 3.9 or later from
@@ -123,7 +126,7 @@ python.org), install sparepool (see [Get started](#get-started)), then:
 
 ```sh
 sparepool selftest                     # prove this machine's layer works
-sparepool join spj1....                # the code from above
+sparepool join spj1....                # the code you were sent
 ```
 
 `sparepool invite NAME` works here too, on the scheduler's Mac, once the

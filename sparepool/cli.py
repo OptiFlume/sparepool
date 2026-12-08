@@ -31,6 +31,7 @@ import secrets
 import shlex
 import signal
 import socket
+import subprocess
 import sys
 import time
 import urllib.error
@@ -153,10 +154,9 @@ def key(a):
             secret = store.add_key(a.name, a.kind)
         except ValueError as e:
             sys.exit(str(e))
-        code = door.make_code(a.url or _default_url(), a.name, secret, door.fingerprint(open(cert).read()))
-        print("A %s key for %s. On that machine, run:\n\n  sparepool join %s\n" % (a.kind, a.name, code))
-        print("The code holds the key: send it like a password, and only to that machine.")
-        print("It cannot be shown again; `sparepool key remove %s` takes it away." % a.name)
+        _hand_over(a.name, a.kind, door.make_code(a.url or _default_url(), a.name, secret,
+                                                  door.fingerprint(open(cert).read())), a.no_clipboard)
+        print("`sparepool key remove %s` takes it away." % a.name)
     elif a.action == "list":
         for k in store.keys():
             seen = "last seen %s" % time.strftime("%Y-%m-%d %H:%M", time.localtime(k["seen"])) if k["seen"] else "never seen"
@@ -252,11 +252,33 @@ def invite(a):
         url, pin = joined["scheduler"], door.fingerprint(open(_path("scheduler.pem")).read())
     else:
         url, pin = a.url or _default_url(), door.fingerprint(open(door.ensure_cert(HOME)[0]).read())
-    code = door.make_code(url, a.name, secret, pin)
-    print("A %s key for %s. On that machine, run:\n\n  sparepool join %s\n"
-          % ("send" if a.send else "lend", a.name, code))
-    print("The code holds the key: send it like a password, and only to that machine.")
+    _hand_over(a.name, "send" if a.send else "lend", door.make_code(url, a.name, secret, pin), a.no_clipboard)
     print("`sparepool forget %s` takes it away." % a.name)
+
+
+def _hand_over(name, kind, code, no_clipboard=False):
+    """Give the owner a join code without putting it on the screen, where scrollback and screen shares keep it.
+
+    It goes in a file only this user can read, and on the clipboard (macOS and Windows).
+    """
+    os.makedirs(_path("invites"), mode=0o700, exist_ok=True)
+    path = _path(os.path.join("invites", name + ".txt"))
+    _write_secret(path, code + "\n")
+    copied = not no_clipboard and _to_clipboard(code)
+    print("A %s key for %s. Its join code is %sin %s (only you can read it)."
+          % (kind, name, "on your clipboard and " if copied else "", path))
+    print("On that machine, run:  sparepool join <the code>")
+    print("The code holds the key: send it like a password, only to that machine, then delete the file.")
+
+
+def _to_clipboard(text):
+    tool = {"darwin": ["pbcopy"], "win32": ["clip"]}.get(sys.platform)
+    if not tool:
+        return False
+    try:
+        return subprocess.run(tool, input=text.encode(), capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def _why(e):
@@ -547,6 +569,7 @@ def main(argv=None):
     p.add_argument("name", help="what the group will call it, e.g. kitchen-air")
     p.add_argument("--send", action="store_true", help="it may also give the group work (default: lend only)")
     p.add_argument("--url", help="on a scheduler's own machine: its address as that machine will reach it")
+    p.add_argument("--no-clipboard", action="store_true", help="only write the code to its file")
     p.set_defaults(run=invite)
 
     p = sub.add_parser("agent", help="run the agent in this window")
@@ -564,6 +587,7 @@ def main(argv=None):
                    help="lend: may only take work (default); send: may give the pool work")
     p.add_argument("--url", help="the scheduler's address as that machine will reach it "
                                  "(default: https://<this machine>.local:7878)")
+    p.add_argument("--no-clipboard", action="store_true", help="only write the code to its file")
     p.set_defaults(run=key)
 
     p = sub.add_parser("forget", help="take a machine out of the pool: its key and its place in the list")
