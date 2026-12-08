@@ -28,7 +28,7 @@ but `127.0.0.1`: only Caddy, on the same machine, can reach it.
 
 ## Without a server: Cloudflare Tunnel
 
-`sparepool.dev` runs this way, on one Mac at no cost. The Mac connects out to
+`pool.sparepool.dev` runs this way, on one Mac at no cost. The Mac connects out to
 Cloudflare, so no port is opened and its address stays hidden.
 
 1. Put your domain on Cloudflare, create a tunnel, and send your name to

@@ -6,13 +6,34 @@ build-backend = "setuptools.build_meta"
 name = "sparepool"
 version = "0.2.0"
 description = "Run small pieces of work on the spare capacity of Macs and Windows PCs you own, and give it back the moment you need it."
+readme = "README.md"
 requires-python = ">=3.9"
+keywords = ["distributed", "testing", "pytest", "spare capacity", "macOS", "Windows"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Testing",
+    "Topic :: System :: Distributed Computing",
+]
 license = {text = "Apache-2.0"}
 authors = [{name = "OptiFlume LLC"}]
 dependencies = []
+
+[project.urls]
+Homepage = "https://sparepool.dev"
+Source = "https://github.com/OptiFlume/sparepool"
+Issues = "https://github.com/OptiFlume/sparepool/issues"
 
 [project.scripts]
 sparepool = "sparepool.cli:main"
 
 [tool.setuptools]
 packages = ["sparepool", "sparepool.adapters", "sparepool.hosts"]
+
+[tool.setuptools.package-data]
+sparepool = ["ui/*"]
