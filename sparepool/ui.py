@@ -187,7 +187,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/api/"):
             given = self.headers.get("X-Sparepool-UI", "")
             if not hmac.compare_digest(given.encode(), self.secret.encode()):
-                self._send(403, {"error": "Open the page from the address `sparepool ui` printed."})
+                self._send(403, {"error": "Open the page that `sparepool ui` opened, or the address in its ui-address.txt."})
                 return False
         return True
 
@@ -243,9 +243,13 @@ def make_server(port=0):
 
 def run(port=0, open_browser=True):
     server, address = make_server(port)
-    print("sparepool's page: %s" % address, flush=True)
-    print("It works while this command runs; Ctrl-C stops it. The address holds this run's secret: "
-          "do not share it.", flush=True)
+    # The address holds this run's secret, so like a join code it goes in a file only this user can
+    # read (and to the browser), never on the screen.
+    where = cli._path("ui-address.txt")
+    cli._write_secret(where, address + "\n")
+    print("sparepool's page is on 127.0.0.1:%d%s. Its address, with this run's secret, is in %s."
+          % (server.server_address[1], ", opening in your browser" if open_browser else "", where), flush=True)
+    print("It works while this command runs; Ctrl-C stops it.", flush=True)
     if open_browser:
         threading.Timer(0.3, webbrowser.open, (address,)).start()
     try:
@@ -254,3 +258,7 @@ def run(port=0, open_browser=True):
         pass
     finally:
         server.server_close()
+        try:
+            os.unlink(where)                  # this run's secret is no use once it stops
+        except OSError:
+            pass

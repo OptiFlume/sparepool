@@ -43,7 +43,7 @@ from . import __version__, capacity, door, login, policy, readings, selftest, sh
 from .adapters import pytest as pytest_adapter
 from .agent import Agent
 from .client import Client
-from .scheduler import Hosted, Store, make_server
+from .scheduler import NAME, Hosted, Store, make_server
 from .workspace import Workspaces
 
 HOME = os.path.expanduser(os.environ.get("SPAREPOOL_HOME", "~/.sparepool"))
@@ -265,8 +265,13 @@ def invite(a):
 
 def save_invite(name, code, no_clipboard=False):
     """Put a join code in a file only this user can read, and on the clipboard. Returns (path, copied)."""
+    if not re.fullmatch(NAME, name):
+        raise ValueError("not a machine's name: %r" % name)
     os.makedirs(_path("invites"), mode=0o700, exist_ok=True)
-    path = _path(os.path.join("invites", name + ".txt"))
+    folder = os.path.realpath(_path("invites"))
+    path = os.path.realpath(os.path.join(folder, name + ".txt"))
+    if not path.startswith(folder + os.sep):              # the name stays a file in the folder, whatever it holds
+        raise ValueError("not a machine's name: %r" % name)
     _write_secret(path, code + "\n")
     return path, bool(not no_clipboard and _to_clipboard(code))
 

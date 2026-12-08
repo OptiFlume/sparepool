@@ -167,6 +167,27 @@ class Page(unittest.TestCase):
         self.assertEqual(self.ask("POST", "/api/forget", {"name": "kitchen-air"})[0], 404)
         self.assertEqual(self.ask("POST", "/api/nothing", {"name": "x"})[0], 404)
 
+    def test_an_invite_file_stays_in_its_folder(self):
+        for bad in ("../../evil", "a/b", "", ".hidden"):
+            with self.assertRaises(ValueError, msg=bad):
+                cli.save_invite(bad, "code")
+        path, _ = cli.save_invite("kitchen-air", "code")
+        self.assertEqual(os.path.dirname(path), os.path.realpath(cli._path("invites")))
+
+    def test_the_address_goes_to_a_private_file_not_the_screen(self):
+        import contextlib, io
+        out = io.StringIO()
+        with mock.patch.object(ui.ThreadingHTTPServer, "serve_forever", side_effect=KeyboardInterrupt), \
+                contextlib.redirect_stdout(out):
+            seen = {}
+            real = cli._write_secret
+            with mock.patch.object(cli, "_write_secret", lambda p, t: (seen.update(path=p, text=t), real(p, t))):
+                ui.run(open_browser=False)
+        self.assertIn("#k=", seen["text"])
+        self.assertNotIn("#k=", out.getvalue())
+        self.assertIn(seen["path"], out.getvalue())
+        self.assertFalse(os.path.exists(seen["path"]))       # gone once the page stops
+
 
 if __name__ == "__main__":
     unittest.main()
