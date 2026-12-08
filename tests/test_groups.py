@@ -82,6 +82,15 @@ class Groups(unittest.TestCase):
         self.assertEqual(len(theirs.readings("laptop")), 1)
         self.assertEqual(ours.readings("laptop"), [])
 
+    def test_a_browser_sees_what_a_coordinator_is(self):
+        import urllib.request
+        page = urllib.request.urlopen(self.url + "/").read().decode()
+        self.assertIn("sparepool create", page)
+        self.assertIn("Made by <a href=\"https://optiflume.ai/", page)
+        home = Pool()
+        self.addCleanup(home.close)
+        self.refused(lambda: urllib.request.urlopen(home.client.url + "/"), 401)   # a home scheduler shows nothing
+
     def test_only_a_hosted_coordinator_lets_anyone_make_a_group(self):
         home = Pool()
         self.addCleanup(home.close)

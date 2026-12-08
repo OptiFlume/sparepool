@@ -3,6 +3,8 @@
 Run small pieces of work on the spare capacity of machines you and your
 household own, and give that capacity back the moment its owner needs it.
 
+Made by [OptiFlume](https://optiflume.ai/?utm_source=sparepool&utm_medium=readme).
+
 A computer in daily use is idle most of the minute. sparepool measures what is
 spare, sends it work that fits, and gets out of the way when its owner comes
 back. A **scheduler** holds the work. Every machine that lends room runs an
