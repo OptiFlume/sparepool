@@ -18,6 +18,13 @@ def code_dir():
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+def agent_folder():
+    """The folder the agent is started in: the one that holds the code folder, not the code folder itself.
+    `-m` looks in its working folder first, so not wherever `join` was typed (perhaps a copy of sparepool's
+    source); and not the code folder, which Windows would then hold open, so no update could replace it."""
+    return os.path.dirname(code_dir())
+
+
 def _windowless(python):
     """pythonw.exe beside python.exe: Windows opens no console window for it."""
     folder, name = os.path.split(python)
@@ -37,7 +44,7 @@ def plan(home, system=None, python=None, user_home=None):
             "Label": LABEL,
             "ProgramArguments": [python, "-m", "sparepool", "agent", "--log", log],
             "EnvironmentVariables": {"PYTHONPATH": code_dir(), "SPAREPOOL_HOME": home},
-            "WorkingDirectory": code_dir(),               # `-m` looks in the working folder first
+            "WorkingDirectory": agent_folder(),
             "RunAtLoad": True,
             "KeepAlive": {"SuccessfulExit": False},       # started again if it crashes, not if it was stopped
             "ThrottleInterval": 30,
@@ -51,7 +58,7 @@ def plan(home, system=None, python=None, user_home=None):
             "@echo off",
             'set "PYTHONPATH=%s"' % code_dir(),
             'set "SPAREPOOL_HOME=%s"' % home,
-            'cd /d "%s"' % code_dir(),                    # `-m` looks in the working folder first
+            'cd /d "%s"' % agent_folder(),
             'start "" "%s" -m sparepool agent --log "%s"' % (_windowless(python), log),
             ""])
         return path, body
@@ -73,7 +80,7 @@ def install(home):
     else:
         env = dict(os.environ, PYTHONPATH=code_dir(), SPAREPOOL_HOME=home)
         subprocess.Popen([_windowless(sys.executable), "-m", "sparepool", "agent", "--log",
-                          os.path.join(home, "agent.log")], env=env, cwd=code_dir(),
+                          os.path.join(home, "agent.log")], env=env, cwd=agent_folder(),
                          creationflags=0x00000008)  # DETACHED_PROCESS
     return path
 

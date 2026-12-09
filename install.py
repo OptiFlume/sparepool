@@ -77,12 +77,19 @@ def latest_release(open_url=urllib.request.urlopen):
     except (OSError, ValueError) as e:
         why = e
     if "CERTIFICATE_VERIFY_FAILED" in str(why):
-        raise SystemExit("This Python (%s) cannot check GitHub's certificate: it has no certificate "
-                         "authorities. Run its \"Install Certificates\" step, or use another Python, "
-                         "e.g. /usr/bin/python3 on a Mac. (%s)" % (sys.executable, why))
+        raise SystemExit(certificate_advice(why))
     raise SystemExit("Could not find sparepool's latest release on GitHub (%s). Try again later, or name one: "
                      "SPAREPOOL_REF=v0.3.0 (see https://github.com/%s/releases)."
                      % (why or "it named no release", REPO))
+
+
+def certificate_advice(why):
+    if sys.platform == "darwin" and not ssl.create_default_context().cert_store_stats()["x509_ca"] \
+            and not os.path.exists(MAC_CERTS):
+        return ("This Python (%s) cannot check GitHub's certificate: it has no certificate authorities. "
+                "Run its \"Install Certificates\" step, or use /usr/bin/python3. (%s)" % (sys.executable, why))
+    return ("This Python (%s) could not check GitHub's certificate. A network that inspects encrypted traffic, "
+            "or a clock that is far off, does this. (%s)" % (sys.executable, why))
 
 
 def is_tag(name):
@@ -95,8 +102,13 @@ def fetch(ref, into):
     """Download one release or branch and unpack its `sparepool` package into `into`."""
     url = "https://github.com/%s/archive/%s.tar.gz" % (REPO, ref)
     pack = os.path.join(into, "pack.tar.gz")
-    with urllib.request.urlopen(url, timeout=120) as r, open(pack, "wb") as f:
-        shutil.copyfileobj(r, f)
+    try:
+        with urllib.request.urlopen(url, timeout=120) as r, open(pack, "wb") as f:
+            shutil.copyfileobj(r, f)
+    except OSError as e:
+        if "CERTIFICATE_VERIFY_FAILED" in str(e):
+            raise SystemExit(certificate_advice(e))
+        raise SystemExit("Could not download sparepool %s from GitHub (%s). Try again later." % (ref, e))
     return unpack(pack, into)
 
 

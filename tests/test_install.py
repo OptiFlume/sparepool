@@ -60,6 +60,20 @@ class Installer(unittest.TestCase):
         run = subprocess.run(self.command() + ["--version"], env=self.env, capture_output=True, text=True, cwd=clone)
         self.assertTrue(run.stdout.startswith("sparepool "), run.stdout + run.stderr)
 
+    def test_an_update_while_the_agent_runs(self):
+        """The agent at login runs in the folder above the code: on Windows a process's working folder
+        cannot be renamed, and an update replaces the code folder by renaming it."""
+        self.install()
+        code = os.path.join(self.home, "local" if sys.platform == "win32" else "data", "sparepool", "code")
+        folder = subprocess.run([sys.executable, "-c", "from sparepool import login; print(login.agent_folder())"],
+                                env=dict(self.env, PYTHONPATH=code), capture_output=True, text=True,
+                                cwd=self.home).stdout.strip()
+        self.assertEqual(os.path.normcase(folder), os.path.normcase(os.path.dirname(code)))
+        agent = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], cwd=folder)
+        self.addCleanup(agent.wait)
+        self.addCleanup(agent.kill)
+        self.assertIn("Installed", self.install())
+
     def test_a_machine_in_no_pool_is_told_to_join(self):
         run = subprocess.run([sys.executable, "-m", "sparepool", "status"], env=self.env, capture_output=True,
                              text=True, cwd=ROOT, timeout=60)
@@ -132,7 +146,7 @@ class LatestRelease(unittest.TestCase):
         with self.assertRaises(SystemExit) as stop:
             self.install.latest_release(open_url)
         said = str(stop.exception)
-        self.assertIn("cannot check GitHub's certificate", said)
+        self.assertIn("check GitHub's certificate", said)
         self.assertIn(sys.executable, said)
 
     def test_another_failure_is_named_too(self):
