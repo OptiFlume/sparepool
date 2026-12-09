@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -129,6 +130,73 @@ class Connect(unittest.TestCase):
         refused = self.refused(lambda: self.poll(second), 409)
         self.assertIn("at most 1", refused.read().decode())
         self.refused(lambda: self.poll(second), 410)                     # and its wait is over
+
+
+class EmailCodes(Connect):
+    """Sign-in codes the website emails: kept and checked here, so every guess counts, even all at once."""
+
+    def code(self, email="you@example.com", address="198.51.100.7"):
+        return self.site.call("/site/email-code", {"email": email, "address": address})["code"]
+
+    def check(self, code, email="you@example.com", address="198.51.100.7"):
+        return self.site.call("/site/email-check", {"email": email, "code": code, "address": address})
+
+    def test_a_code_signs_in_once(self):
+        code = self.code("You@Example.com ")
+        self.assertRegex(code, r"^\d{6}$")
+        self.assertEqual(self.check(code[:3] + " " + code[3:]), {"account": "email:you@example.com"})
+        self.refused(lambda: self.check(code), 410)
+        row = self.pool.store._db.execute("select count(*) from email_codes").fetchone()[0]
+        self.assertEqual(row, 0)
+
+    def test_only_a_salted_hash_is_kept(self):
+        code = self.code()
+        salt, digest = self.pool.store._db.execute("select salt, hash from email_codes").fetchone()
+        self.assertNotIn(code, salt + digest)
+
+    def test_guesses_all_at_once_each_count(self):
+        code = self.code()
+        wrong = "000000" if code != "000000" else "111111"
+        answers = []
+
+        def guess():
+            try:
+                self.check(wrong)
+                answers.append(200)
+            except urllib.error.HTTPError as e:
+                answers.append(e.code)
+        threads = [threading.Thread(target=guess) for _ in range(40)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(answers.count(400), 4)                  # four wrong tries are told so...
+        self.assertEqual(answers.count(410), 36)                 # ...the fifth ends the code, and the rest find none
+        self.refused(lambda: self.check(code), 410)               # so the right code no longer works
+
+    def test_limits_per_address_emailed_and_per_network(self):
+        for _ in range(5):
+            self.code("a@example.com", address="198.51.100.1")
+        self.refused(lambda: self.code("A@example.com", address="198.51.100.2"), 429)
+        for i in range(20):
+            self.code("b%d@example.com" % i, address="198.51.100.3")
+        self.refused(lambda: self.code("c@example.com", address="198.51.100.3"), 429)
+
+    def test_guesses_from_one_network_are_limited(self):
+        for i in range(13):
+            self.code("g%d@example.com" % i, address="198.51.100.%d" % i)
+            for _ in range(5):
+                try:
+                    self.check("999999", "g%d@example.com" % i, address="203.0.113.9")
+                except urllib.error.HTTPError as e:
+                    if e.code == 429:
+                        self.assertEqual(i, 12)                # the 61st guess
+                        return
+        self.fail("60 guesses from one network were never refused")
+
+    def test_not_an_address(self):
+        for bad in ("someone", "a@b", 5, "x" * 70 + "@example.com"):
+            self.refused(lambda: self.site.call("/site/email-code", {"email": bad, "address": "1.2.3.4"}), 400)
 
 
 class NoWebsite(unittest.TestCase):

@@ -1,27 +1,30 @@
 // sparepool.dev accounts: sign in with a code sent by email, or with GitHub, then connect your machines.
 //
 // The coordinator (pool.sparepool.dev) holds every key. This Worker has a key of its own, the site key,
-// and with it may only ask the coordinator four things for the person signed in: look up the code a
-// waiting machine shows, allow that machine into their group, list their machines, and forget one.
-// A machine's key goes from the coordinator to the machine and never passes through here.
+// and with it may only ask the coordinator for a few things: a sign-in code to email and whether a code
+// someone typed is right; and for the person signed in, the machine waiting with a code, allowing it into
+// their group, their machines, and forgetting one. A machine's key goes from the coordinator to the
+// machine and never passes through here.
 //
-// Bindings (wrangler.jsonc): ACCOUNTS (KV: sign-in codes and counters), EMAIL (send_email),
-// COORDINATOR, GITHUB_CLIENT_ID, MAIL_FROM (vars); SITE_TOKEN, SESSION_KEY, GITHUB_CLIENT_SECRET (secrets).
+// The coordinator keeps the codes and counts every guess and every limit under one lock: Workers KV
+// cannot, as a burst of guesses would each read the same count of tries.
+//
+// Bindings (wrangler.jsonc): EMAIL (send_email); COORDINATOR, GITHUB_CLIENT_ID, MAIL_FROM (vars);
+// SITE_TOKEN, SESSION_KEY, GITHUB_CLIENT_SECRET (secrets).
 
 export const LIMITS = {
-  codeSeconds: 600,          // an emailed code lasts 10 minutes
-  codeTries: 5,              // wrong guesses before the code is thrown away
-  codesPerEmail: 5,          // codes sent to one address in an hour
-  codesPerAddress: 20,       // codes asked for from one network address in an hour
-  lookups: 30,               // machine codes one account may look up in an hour
+  codeSeconds: 600,          // an emailed code lasts 10 minutes (the coordinator's EMAIL_CODE_S)
   sessionSeconds: 30 * 86400,
 };
+
+// Cookie names: __Host- means only this exact host, over HTTPS, may set them, so no subdomain can.
+const SESSION = "__Host-sp", MAIL = "__Host-sp_mail", GITHUB = "__Host-sp_gh";
 
 const PATHS = new Set(["/signin", "/signin/email", "/signin/code", "/signout", "/auth/github", "/auth/github/callback",
   "/connect", "/connect/allow", "/machines", "/machines/forget"]);
 const NEXT = new Set(["/connect", "/machines"]);
 const SYSTEMS = { darwin: "a Mac", win32: "a Windows PC", linux: "a Linux machine" };
-const EMAIL = /^[^\s@<>"',;()]{1,64}@[a-z0-9.-]{1,190}\.[a-z]{2,24}$/;
+const EMAIL = /^[^\s@<>"',;()]{1,64}@[a-z0-9.-]{1,100}\.[a-z]{2,24}$/;   // as the coordinator's EMAIL
 
 // --- small helpers -----------------------------------------------------------------------------------
 
@@ -41,10 +44,6 @@ async function sign(key, text) {
   return b64url(new Uint8Array(await crypto.subtle.sign("HMAC", k, enc.encode(text))));
 }
 
-async function sha256(text) {
-  return b64url(new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(text))));
-}
-
 function same(a, b) {                                   // compares without stopping at the first difference
   if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
   let d = 0;
@@ -56,28 +55,24 @@ function random(bytes = 32) {
   return b64url(crypto.getRandomValues(new Uint8Array(bytes)));
 }
 
-function sixDigits() {
-  const n = crypto.getRandomValues(new Uint32Array(1))[0] % 1000000;
-  return String(n).padStart(6, "0");
-}
-
 export function esc(text) {
   return String(text ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 }
 
-// A signed cookie value: base64url(JSON) + "." + HMAC. Tampered or expired values read as null.
-async function seal(env, value, seconds) {
-  const body = b64url(enc.encode(JSON.stringify({ ...value, e: Math.floor(Date.now() / 1000) + seconds })));
+// A signed cookie value: base64url(JSON) + "." + HMAC. It names what it is for, so one kind cannot be
+// passed off as another. Tampered, expired or other-purpose values read as null.
+async function seal(env, purpose, value, seconds) {
+  const body = b64url(enc.encode(JSON.stringify({ ...value, p: purpose, e: Math.floor(Date.now() / 1000) + seconds })));
   return body + "." + (await sign(env.SESSION_KEY, body));
 }
 
-async function unseal(env, text) {
+async function unseal(env, purpose, text) {
   if (!text || !env.SESSION_KEY) return null;
   const [body, mac] = text.split(".");
   if (!body || !mac || !same(mac, await sign(env.SESSION_KEY, body))) return null;
   try {
     const value = JSON.parse(new TextDecoder().decode(fromB64url(body)));
-    return value.e > Date.now() / 1000 ? value : null;
+    return value.p === purpose && value.e > Date.now() / 1000 ? value : null;
   } catch {
     return null;
   }
@@ -94,16 +89,6 @@ function cookies(request) {
 
 function cookie(name, value, seconds) {
   return `${name}=${value}; Path=/; Max-Age=${seconds}; HttpOnly; Secure; SameSite=Lax`;
-}
-
-async function count(env, key, limit, seconds = 3600) {
-  // One more use of `key`, or false past `limit` in this window. KV is not strictly consistent, so a
-  // burst may slip a few past the limit; the coordinator and the code's few tries bound what that buys.
-  const bucket = `n:${key}:${Math.floor(Date.now() / 1000 / seconds)}`;
-  const used = parseInt((await env.ACCOUNTS.get(bucket)) || "0", 10);
-  if (used >= limit) return false;
-  await env.ACCOUNTS.put(bucket, String(used + 1), { expirationTtl: Math.max(60, seconds * 2) });
-  return true;
 }
 
 function nextPath(text) {
@@ -203,6 +188,30 @@ export function isAccountPath(pathname) {
 }
 
 export async function account(request, env, fetcher = fetch) {
+  try {
+    return await route(request, env, fetcher);
+  } catch (e) {
+    console.log("account page failed", String(e && e.stack || e));
+    return problem("Something went wrong on sparepool.dev. Try again in a minute.", null, 500);
+  }
+}
+
+// IPv4 addresses compare whole; IPv6 by their first 64 bits, the part one network keeps.
+export function sameNetwork(a, b) {
+  const norm = (x) => String(x || "").toLowerCase().replace(/^::ffff:(?=\d+\.)/, "");
+  const [x, y] = [norm(a), norm(b)];
+  if (!x || !y) return false;
+  if (!x.includes(":") || !y.includes(":")) return x === y;
+  const prefix = (ip) => {
+    const [head, tail = ""] = ip.split("::");
+    const h = head ? head.split(":") : [], t = tail ? tail.split(":") : [];
+    const full = ip.includes("::") ? [...h, ...Array(8 - h.length - t.length).fill("0"), ...t] : h;
+    return full.slice(0, 4).map((p) => parseInt(p || "0", 16)).join(":");
+  };
+  return prefix(x) === prefix(y);
+}
+
+async function route(request, env, fetcher) {
   const url = new URL(request.url);
   const path = url.pathname;
   if (request.method === "POST") {
@@ -214,17 +223,17 @@ export async function account(request, env, fetcher = fetch) {
   } else if (request.method !== "GET" && request.method !== "HEAD") {
     return new Response("Method not allowed\n", { status: 405 });
   }
-  if (!env.SESSION_KEY || !env.ACCOUNTS) {
+  if (!env.SESSION_KEY || !env.SITE_TOKEN) {
     return page("Not open yet", "<h1>Accounts are not open yet</h1><p>Check back soon.</p>", null, 503);
   }
   const jar = cookies(request);
-  const who = await unseal(env, jar.sp);
+  const who = await unseal(env, "session", jar[SESSION]);
   const form = request.method === "POST" ? await request.formData().catch(() => new FormData()) : null;
   const field = (name) => String(form?.get(name) ?? "").trim();
   const ip = request.headers.get("CF-Connecting-IP") || "";
 
   if (path === "/signout") {
-    return go("/", [cookie("sp", "", 0)]);
+    return request.method === "POST" ? go("/", [cookie(SESSION, "", 0)]) : go("/");
   }
 
   if (path === "/signin" && request.method === "GET") {
@@ -243,13 +252,12 @@ ${github}<form method="post" action="/signin/email" class="card">
   if (path === "/signin/email" && request.method === "POST") {
     const email = field("email").toLowerCase();
     if (!EMAIL.test(email)) return problem("That does not look like an email address.", null);
-    const id = await sha256(email);
-    if (!(await count(env, "ip:" + ip, LIMITS.codesPerAddress)) || !(await count(env, "mail:" + id, LIMITS.codesPerEmail))) {
-      return problem("Too many codes asked for. Wait an hour and try again.", null, 429);
+    const made = await coordinator(env, "/site/email-code", { email, address: ip }, fetcher);
+    if (made.status === 429) return problem("Too many codes asked for. Wait an hour and try again.", null, 429);
+    if (made.status !== 200 || !/^\d{6}$/.test(made.json.code || "")) {
+      return problem(made.json.error || "sparepool.dev could not make a code just now.", null, made.status === 400 ? 400 : 502);
     }
-    const code = sixDigits();
-    await env.ACCOUNTS.put("code:" + id, JSON.stringify({ h: await sha256(id + ":" + code), t: 0 }),
-      { expirationTtl: LIMITS.codeSeconds });
+    const code = made.json.code;
     try {
       await env.EMAIL.send({
         to: email,
@@ -262,12 +270,12 @@ ${github}<form method="post" action="/signin/email" class="card">
       console.log("email send failed", e && e.code);
       return problem("We could not send the email just now. Try again in a few minutes.", null, 502);
     }
-    const pending = await seal(env, { m: email, n: nextPath(field("next")) }, LIMITS.codeSeconds);
-    return go("/signin/code", [cookie("sp_mail", pending, LIMITS.codeSeconds)]);
+    const pending = await seal(env, "mail", { m: email, n: nextPath(field("next")) }, LIMITS.codeSeconds);
+    return go("/signin/code", [cookie(MAIL, pending, LIMITS.codeSeconds)]);
   }
 
   if (path === "/signin/code") {
-    const pending = await unseal(env, jar.sp_mail);
+    const pending = await unseal(env, "mail", jar[MAIL]);
     if (!pending) return go("/signin");
     if (request.method === "GET") {
       return page("Enter your code", `<h1>Check your email</h1>
@@ -276,40 +284,38 @@ ${github}<form method="post" action="/signin/email" class="card">
 <input id="code" class="code" type="text" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required>
 <button>Sign in</button></form><p class="quiet"><a href="/signin">Use another address</a></p>`, null);
     }
-    const id = await sha256(pending.m);
-    const saved = JSON.parse((await env.ACCOUNTS.get("code:" + id)) || "null");
-    if (!saved) return problem("That code ran out. Ask for a new one.", null);
-    if (!same(saved.h, await sha256(id + ":" + field("code").replace(/\D/g, "")))) {
-      if (saved.t + 1 >= LIMITS.codeTries) {
-        await env.ACCOUNTS.delete("code:" + id);
-        return problem("Too many wrong codes. Ask for a new one.", null);
-      }
-      await env.ACCOUNTS.put("code:" + id, JSON.stringify({ ...saved, t: saved.t + 1 }), { expirationTtl: LIMITS.codeSeconds });
-      return problem("That code is not right. Check the email and try again.", null);
-    }
-    await env.ACCOUNTS.delete("code:" + id);
-    const session = await seal(env, { a: "email:" + pending.m, l: pending.m }, LIMITS.sessionSeconds);
-    return go(pending.n, [cookie("sp", session, LIMITS.sessionSeconds), cookie("sp_mail", "", 0)]);
+    const r = await coordinator(env, "/site/email-check", { email: pending.m, code: field("code"), address: ip }, fetcher);
+    if (r.status === 400) return problem("That code is not right. Check the email and try again.", null);
+    if (r.status === 410) return problem("That code ran out, or was tried too often. Ask for a new one.", null);
+    if (r.status === 429) return problem("Too many codes tried. Wait an hour and try again.", null, 429);
+    if (r.status !== 200 || r.json.account !== "email:" + pending.m) return problem("sparepool.dev could not check the code just now.", null, 502);
+    const session = await seal(env, "session", { a: r.json.account, l: pending.m }, LIMITS.sessionSeconds);
+    return go(pending.n, [cookie(SESSION, session, LIMITS.sessionSeconds), cookie(MAIL, "", 0)]);
   }
 
   if (path === "/auth/github") {
     if (!env.GITHUB_CLIENT_ID || !env.GITHUB_CLIENT_SECRET) return go("/signin");
     const state = random(18);
-    const sealed = await seal(env, { s: state, n: nextPath(url.searchParams.get("next")) }, 600);
+    const sealed = await seal(env, "github", { s: state, n: nextPath(url.searchParams.get("next")) }, 600);
     const to = new URL("https://github.com/login/oauth/authorize");
     to.searchParams.set("client_id", env.GITHUB_CLIENT_ID);
     to.searchParams.set("redirect_uri", url.origin + "/auth/github/callback");
     to.searchParams.set("state", state);
     to.searchParams.set("scope", "");                   // public profile only: the id and login
-    return go(to.toString(), [cookie("sp_gh", sealed, 600)]);
+    return go(to.toString(), [cookie(GITHUB, sealed, 600)]);
   }
 
   if (path === "/auth/github/callback") {
-    const started = await unseal(env, jar.sp_gh);
+    const started = await unseal(env, "github", jar[GITHUB]);
+    const out = [cookie(GITHUB, "", 0)];
+    const fail = (text, status = 400) => {
+      const r = problem(text, null, status);
+      for (const c of out) r.headers.append("Set-Cookie", c);
+      return r;
+    };
     if (!started || !same(started.s, url.searchParams.get("state") || "")) {
-      return problem("This GitHub sign-in did not start here, or took too long. Start again.", null);
+      return fail("This GitHub sign-in did not start here, or took too long. Start again.");
     }
-    const out = [cookie("sp_gh", "", 0)];
     try {
       const token = await (await fetcher("https://github.com/login/oauth/access_token", {
         method: "POST",
@@ -317,17 +323,17 @@ ${github}<form method="post" action="/signin/email" class="card">
         body: JSON.stringify({ client_id: env.GITHUB_CLIENT_ID, client_secret: env.GITHUB_CLIENT_SECRET,
           code: url.searchParams.get("code") || "", redirect_uri: url.origin + "/auth/github/callback" }),
       })).json();
-      if (!token.access_token) return problem("GitHub did not sign you in. Start again.", null);
+      if (!token.access_token) return fail("GitHub did not sign you in. Start again.");
       const user = await (await fetcher("https://api.github.com/user", {
         headers: { Authorization: "Bearer " + token.access_token, Accept: "application/vnd.github+json",
           "User-Agent": "sparepool.dev" },
       })).json();
-      if (!Number.isInteger(user.id)) return problem("GitHub did not say who you are. Start again.", null);
-      const session = await seal(env, { a: "github:" + user.id, l: "@" + user.login }, LIMITS.sessionSeconds);
-      out.push(cookie("sp", session, LIMITS.sessionSeconds));
+      if (!Number.isInteger(user.id)) return fail("GitHub did not say who you are. Start again.");
+      const session = await seal(env, "session", { a: "github:" + user.id, l: "@" + String(user.login) }, LIMITS.sessionSeconds);
+      out.push(cookie(SESSION, session, LIMITS.sessionSeconds));
       return go(started.n, out);
     } catch {
-      return problem("sparepool.dev could not reach GitHub. Try again.", null, 502);
+      return fail("sparepool.dev could not reach GitHub. Try again.", 502);
     }
   }
 
@@ -343,20 +349,19 @@ ${github}<form method="post" action="/signin/email" class="card">
   }
 
   if (path === "/connect" && request.method === "POST") {
-    if (!(await count(env, "look:" + who.a, LIMITS.lookups))) return problem("Too many codes tried. Wait an hour.", who, 429);
     const code = field("code");
     const r = await coordinator(env, "/site/lookup", { code }, fetcher);
     if (r.status === 404) return problem("No machine is waiting with that code. Check it, or run sparepool login again.", who, 404);
-    if (r.status !== 200) return problem(r.json.error || "The coordinator did not answer.", who, 502);
+    if (r.status !== 200 || typeof r.json.machine !== "string") return problem(r.json.error || "The coordinator did not answer.", who, r.status >= 400 && r.status < 500 ? r.status : 502);
     const m = r.json;
     if (m.allowed) return problem("That machine was already allowed.", who);
-    const here = m.address && ip && m.address === ip;
-    const minutes = Math.max(0, Math.round((Date.now() / 1000 - m.created) / 60));
-    const where = here
-      ? `<p class="quiet">It asked from this network (${esc(m.address)}), ${minutes} min ago.</p>`
+    const minutes = Math.max(0, Math.round((Date.now() / 1000 - (Number(m.created) || 0)) / 60));
+    // A match is not proof (a café or office shares one address), so it is said plainly, not as reassurance.
+    const where = sameNetwork(m.address, ip)
+      ? `<p class="quiet">It asked ${minutes} min ago from the same network address as this browser (${esc(m.address)}).</p>`
       : `<div class="warn"><p><strong>This machine is on another network</strong> (${esc(m.address || "unknown")}; you are on ${esc(ip || "unknown")}).</p><p>That is fine if you are connecting a machine somewhere else, such as an office Mac. If someone sent you this code, stop: allowing it would let their machine into your group.</p></div>`;
     return page("Allow this machine?", `<h1>Allow ${esc(m.machine)}?</h1>
-<div class="card"><p><strong>${esc(m.machine)}</strong>, ${esc(SYSTEMS[m.os] || m.os || "unknown system")}</p>${where}
+<div class="card"><p><strong>${esc(m.machine)}</strong>, ${esc((Object.hasOwn(SYSTEMS, m.os) && SYSTEMS[m.os]) || m.os || "unknown system")}</p>${where}
 <p>It joins your group and lends its spare room. You can remove it any time.</p>
 <form method="post" action="/connect/allow"><input type="hidden" name="code" value="${esc(code)}">
 <button>Allow</button> <a class="button plain" href="/connect">Cancel</a></form></div>
@@ -365,7 +370,7 @@ ${github}<form method="post" action="/signin/email" class="card">
 
   if (path === "/connect/allow" && request.method === "POST") {
     const r = await coordinator(env, "/site/allow", { code: field("code"), account: who.a, label: who.l }, fetcher);
-    if (r.status !== 200) return problem(r.json.error || "The coordinator did not answer.", who, r.status === 400 ? 400 : 502);
+    if (r.status !== 200 || typeof r.json.name !== "string") return problem(r.json.error || "The coordinator did not answer.", who, r.status === 400 ? 400 : 502);
     return page("Connected", `<h1>${esc(r.json.name)} is joining your group</h1>
 <p>Its terminal will say <strong>Connected</strong> within a few seconds, then it starts lending.</p>
 <p><a class="button" href="/machines">My machines</a> <a class="button plain" href="/connect">Connect another</a></p>`, who);
@@ -375,7 +380,7 @@ ${github}<form method="post" action="/signin/email" class="card">
     const r = await coordinator(env, "/site/machines", { account: who.a }, fetcher);
     if (r.status !== 200) return problem(r.json.error || "The coordinator did not answer.", who, 502);
     const rows = (r.json.machines || []).map((m) => {
-      const seen = m.seen ? `last asked for work ${new Date(m.seen * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC` : "not seen yet";
+      const seen = Number.isFinite(m.seen) && m.seen > 0 ? `last asked for work ${new Date(m.seen * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC` : "not seen yet";
       return `<tr><td><strong>${esc(m.name)}</strong><br><span class="quiet">${esc(seen)}</span></td>
 <td><form method="post" action="/machines/forget"><input type="hidden" name="name" value="${esc(m.name)}"><button class="plain">Remove</button></form></td></tr>`;
     }).join("");

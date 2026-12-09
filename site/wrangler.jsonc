@@ -9,7 +9,8 @@
   "compatibility_date": "2026-12-01",
   "rules": [{ "type": "Text", "globs": ["**/*.html"], "fallthrough": true }],
   "routes": [{ "pattern": "sparepool.dev", "custom_domain": true }],
-  "kv_namespaces": [{ "binding": "ACCOUNTS", "id": "0c5cc19de9bf4226b17d6fff7b8ec941" }],
+  "workers_dev": false,
+  "preview_urls": false,
   "send_email": [{ "name": "EMAIL", "allowed_sender_addresses": ["sign-in@sparepool.dev"] }],
   "vars": {
     "COORDINATOR": "https://pool.sparepool.dev",

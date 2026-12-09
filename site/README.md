@@ -33,9 +33,13 @@ machine's key goes from the coordinator to the machine only. The link never
 carries the code, and the page warns when the machine is on another network,
 so a code someone else sends cannot quietly put their machine in your group.
 
-Sign-in codes and counters live in the KV namespace `sparepool-accounts`;
-only a hash of each code is kept. Limits are in `LIMITS` at the top of
-`account.mjs`. Tests: `node --test site/`.
+The coordinator makes each sign-in code, keeps only a salted hash, and
+counts every guess and every limit under its one lock (`/site/email-code`,
+`/site/email-check`): Workers KV cannot count tries, since a burst of
+guesses would each read the same count. A code lasts 10 minutes and five
+wrong tries end it; an address gets five codes an hour, a network twenty,
+and sixty guesses. Cookies are `__Host-` and each names what it is for.
+Tests: `node --test site/*.test.mjs` and `tests/test_connect.py`.
 
 To try it on one machine: a coordinator with a site key, the Worker under
 `wrangler dev` (it simulates email and writes each message under
@@ -51,7 +55,8 @@ To try it on one machine: a coordinator with a site key, the Worker under
 ## Publishing
 
 `wrangler.jsonc` holds the Worker (`sparepool-site`, custom domain
-`sparepool.dev`), its KV and email bindings and its public settings. Three
+`sparepool.dev`, no workers.dev address), its email binding and its public
+settings. Three
 secrets are set once and never kept here:
 
     npx wrangler secret put SITE_TOKEN            # the same text as the coordinator's site-token file
@@ -62,5 +67,5 @@ Then, from this folder:
 
     npx wrangler deploy
 
-Until `SESSION_KEY` is set the account pages say accounts are not open yet;
+Until `SESSION_KEY` and `SITE_TOKEN` are set the account pages say accounts are not open yet;
 until `GITHUB_CLIENT_SECRET` is set only the email code is offered.
