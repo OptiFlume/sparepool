@@ -343,6 +343,8 @@ class Agent:
             folder = self.workspaces.path(info["bundle"])
             if info.get("vm"):                    # the VM gets the copy, read-only, and runs in its own copy of it
                 info = dict(info, work=folder, vm_cwd=info.get("cwd") or "")
+        if info.get("vm") and policy.settings["only_vm"]:
+            info = dict(info, isolate=True)       # cut off from this home's network
             info = dict(info, cwd=os.path.join(folder, info.get("cwd") or ""))
         if info.get("bundle") or info.get("setup_for"):
             env = self.workspaces.env()           # pieces and setups alike are told where the lasting cache is
@@ -376,8 +378,11 @@ class Agent:
         # A macOS VM counts against Apple's limit once it runs; until then (cloning, waiting) it is held here.
         booting = sum(1 for p in self.pieces if p.is_vm() and not p.box.vm_pid() and p.guest() == "darwin")
         booting += sum(1 for i in self.parked if i.get("vm") and vm.guest_of(i, self.vms) == "darwin")
+        offer.update(policy.strangers_offer())
         if time.time() >= self._no_vms_until:
-            offer.update(self.vms.offer(policy.settings["vm_slots"], mine, booting))
+            offer.update(self.vms.offer(policy.settings["vm_slots"], mine, booting,
+                                        isolate=bool(policy.settings["only_vm"]),
+                                        macos=bool(policy.settings["vm_macos"])))
         got = False
         while len(self.pieces) < self.max_pieces:
             try:
@@ -392,6 +397,11 @@ class Agent:
                     self._next_ask = time.time() + self._ask_wait
                 return
             got, self._ask_wait, self._next_ask = True, 0.0, 0.0
+            if offer.get("only_vm") and not policy.suits(info, dict(offer, gb=1e9, cores=10**6, away=True),
+                                                         self.machine):
+                # The scheduler is not trusted to keep this Mac's rule: it is checked here again.
+                self._tell(info["id"], "cut_off", "this Mac runs others' work only in a VM it trusts")
+                continue
             if info.get("bundle"):
                 if not self.workspaces:
                     self._tell(info["id"], "failed", "the agent on this Mac keeps no project copies")

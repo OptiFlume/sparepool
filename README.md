@@ -304,6 +304,40 @@ sparepool submit --vm ghcr.io/cirruslabs/macos-sequoia-base:latest --ship --cwd 
   `sparepool results JOB` later. Each Mac sends at most `results_mb` (200 MB)
   per piece; the scheduler keeps results for a week.
 
+## Lending to strangers
+
+A pool can hold machines and senders you do not know. A Mac that joins one with
+`--strangers` follows stricter rules, kept by the Mac itself (it checks every
+piece again, whatever the scheduler sends):
+
+```sh
+sparepool join CODE --strangers --lend
+```
+
+- **Their work runs only inside a throwaway VM.** No command runs on the Mac
+  itself; the project is shared with the VM read-only, and the VM is deleted
+  when the piece ends.
+- **Cut off from your home network.** The VM runs under Tart's Softnet: it can
+  reach the internet, not your router, printer, NAS or other machines.
+- **Images only from places you trust:** `ghcr.io/cirruslabs/` by default
+  (`sparepool config vm_registries=ghcr.io/cirruslabs/,ghcr.io/your-org/`).
+- **Linux VMs only** by default (`vm_macos=0`): Apple's licence allows macOS
+  VMs for your own development and testing, not for running other people's
+  work.
+- A shipped project is unpacked on the Mac before the VM sees it: an entry
+  that would reach outside its folder (an absolute path, a `..`, a link out, a
+  path through a link) refuses the whole pack.
+
+**Setup, once per Mac:** `brew install cirruslabs/cli/tart cirruslabs/cli/softnet`,
+then give Softnet the rights it needs (it is a packet filter, so it runs as
+root): `sudo chown root $(which softnet) && sudo chmod u+s $(which softnet)`.
+Until both are there, a strangers Mac takes no work.
+
+**What this does not protect.** The lending Mac's owner can see everything that
+runs on their Mac, VM or not: your code, your data, any secret you pass in.
+Send strangers only work you would publish. A stranger's Mac can also return a
+wrong answer; for results that matter, run each piece on two Macs and compare.
+
 ## How it is laid out
 
 Each file is one part, and each part can be replaced without touching the rest.
@@ -453,9 +487,9 @@ runs `sparepool selftest` and the whole suite on macOS and on Windows.
 - A piece is one shell command: `sh` on a Mac, `cmd.exe` on Windows. A job
   meant for both must use commands that work in both, such as
   `python -m pytest ...`. `--os` keeps a piece to one system.
-- An open pool of machines you do not know. That needs the stronger box above,
-  each piece run on more than one machine with the results compared, and a
-  record of which machines can be trusted.
+- For an open pool of machines you do not know: each piece run on more than
+  one machine with the results compared, and a record of which machines can be
+  trusted. (Lending to strangers safely is built: see above.)
 
 ## Licence
 

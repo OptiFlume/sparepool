@@ -7,6 +7,7 @@ repository is only read, never written: no stash, no index refresh, no lock.
 import gzip
 import hashlib
 import os
+import posixpath
 import subprocess
 import tarfile
 import tempfile
@@ -56,3 +57,29 @@ def pack(cwd):
             else:
                 tar.addfile(entry)                                      # a symlink
     return sha256_of(path), path, "" if inside == "." else inside
+
+
+def unsafe(member, links=None):
+    """Why this entry of a project pack must not be unpacked on a lending Mac, or "".
+
+    A pack holds files, folders and links that stay inside the project. Anything else (an absolute path,
+    a .., a link pointing out, a path that passes through a link, a hard link, a device) could write or
+    read outside the project's folder. `links`: the links seen so far in this pack (this call adds to it).
+    """
+    name = member.name.rstrip("/")
+    if name.startswith("/") or ".." in name.split("/"):
+        return "holds a path outside its folder"
+    parts = name.split("/")
+    if links is not None and any("/".join(parts[:i]) in links for i in range(1, len(parts))):
+        return "holds a path that passes through one of its own links"
+    if member.issym():
+        target = member.linkname
+        inside = posixpath.normpath(posixpath.join(posixpath.dirname(name), target))
+        if target.startswith("/") or inside == ".." or inside.startswith("../"):
+            return "holds a link that points outside its folder"
+        if links is not None:
+            links.add(name)
+        return ""
+    if not (member.isfile() or member.isdir()):
+        return "holds something that is not a file, a folder or a link"
+    return ""

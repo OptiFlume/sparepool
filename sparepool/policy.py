@@ -25,7 +25,11 @@ DEFAULTS = {
     "lend_on_battery": 0,     # 1: a laptop lends on battery too; 0: only on mains power
     "max_heat": 1,            # lend up to this heat (0 nominal, 1 fair, 2 serious); above it, work freezes
     "vm_slots": 0,            # VM pieces this Mac may run at once (0: none; at most 2 macOS VMs run on a Mac)
-    "results_mb": 200,        # the most a piece may send back from $SPAREPOOL_OUT, packed
+    "results_mb": 200,        # the most a piece may send back from $SPAREPOOL_OUT
+    # For pools with people you do not know (`sparepool join CODE --strangers` sets all three):
+    "only_vm": 0,             # 1: run work only inside a throwaway VM, cut off from this home's network
+    "vm_macos": 1,            # 0: no macOS VMs for others' work (Apple's licence is about your own use)
+    "vm_registries": "ghcr.io/cirruslabs/",   # with only_vm: images only from these places (comma-separated)
 }
 settings = dict(DEFAULTS)
 _source = {"path": None, "stamp": None}
@@ -43,6 +47,9 @@ def _checked(changes):
             if value not in GIVE_BACK:
                 raise ValueError("unknown give-back rule %r (known: %s)" % (value, ", ".join(sorted(GIVE_BACK))))
             out[name] = value
+            continue
+        if isinstance(DEFAULTS[name], str):
+            out[name] = str(value).strip()
             continue
         try:
             number = float(value)
@@ -247,6 +254,14 @@ def should_yield(reading, running):
 
 # --- which piece goes where (scheduler side) -----------------------------
 
+def strangers_offer():
+    """What this Mac adds to its offer when it lends to people it does not know: {} otherwise."""
+    if not settings["only_vm"]:
+        return {}
+    return {"only_vm": True,
+            "vm_registries": [r.strip() for r in settings["vm_registries"].split(",") if r.strip()]}
+
+
 def suits(piece, offer, machine):
     """Can this machine run this piece now? Its system must match, full-speed work needs the owner away,
     and a VM piece needs a free VM slot and its image (or an image in a registry, which it can pull)."""
@@ -254,6 +269,8 @@ def suits(piece, offer, machine):
         return False
     if piece.get("full_speed") and not offer.get("away"):
         return False
+    if offer.get("only_vm") and not piece.get("vm"):
+        return False                       # this Mac runs others' work only inside a VM
     if piece.get("vm"):
         spec = json.loads(piece["vm"]) if isinstance(piece["vm"], str) else piece["vm"]
         if offer.get("vm_slots", 0) < 1:
@@ -261,6 +278,9 @@ def suits(piece, offer, machine):
         image, local = spec.get("image", ""), offer.get("vm_images") or {}
         if "/" not in image and image not in local:
             return False                   # a local image only where it is; a registry image anywhere
+        if "/" in image and offer.get("vm_registries") is not None and not any(
+                image.startswith(r) for r in offer["vm_registries"]):
+            return False                   # a stranger's image only from the places this Mac's owner trusts
         guest = local.get(image) or spec.get("guest") or "darwin"
         if guest == "darwin" and offer.get("macos_free", 0) < 1:
             return False                   # Apple's licence: at most two macOS VMs on one Mac

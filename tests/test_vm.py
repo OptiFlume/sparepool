@@ -231,5 +231,95 @@ class HostedResults(unittest.TestCase):
         self.assertIn("413", str(full.exception))
 
 
+class Strangers(unittest.TestCase):
+    def setUp(self):
+        policy.reset()
+        self.addCleanup(policy.reset)
+
+    def offer(self, **more):
+        policy.configure(only_vm=1)
+        return dict(OFFER, vm_slots=1, macos_free=0, vm_images={"mine": "linux"}, **policy.strangers_offer(), **more)
+
+    def test_plain_work_never_runs_on_a_strangers_mac(self):
+        self.assertFalse(policy.suits({"need_gb": 1, "need_cores": 1}, self.offer(), MAC))
+
+    def test_images_only_from_the_places_the_owner_trusts(self):
+        offer = self.offer()
+        self.assertTrue(policy.suits(vm_piece("ghcr.io/cirruslabs/ubuntu:latest", "linux"), offer, MAC))
+        self.assertFalse(policy.suits(vm_piece("ghcr.io/someone/ubuntu:latest", "linux"), offer, MAC))
+        self.assertTrue(policy.suits(vm_piece("mine"), offer, MAC))          # the owner's own image
+
+    def test_no_softnet_no_vms_and_no_macos_when_the_owner_says_so(self):
+        inv = vm.Inventory()
+        real_tart, real_softnet, real_count = vm.tart, vm.softnet, inv.running_macos
+        self.addCleanup(setattr, vm, "tart", real_tart)
+        self.addCleanup(setattr, vm, "softnet", real_softnet)
+        vm.tart, vm.softnet = (lambda: "/bin/true"), (lambda: None)
+        inv.running_macos, inv.images = (lambda: 0), (lambda: {})
+        self.assertEqual(inv.offer(1, 0, isolate=True), {})
+        vm.softnet = lambda: "/bin/true"
+        self.assertEqual(inv.offer(1, 0, isolate=True, macos=False)["macos_free"], 0)
+        self.assertEqual(inv.offer(1, 0, isolate=True, macos=True)["macos_free"], 2)
+
+    def test_a_strangers_vm_is_cut_off_from_the_home_network(self):
+        args = vm.run_args("tart", {"isolate": True, "work": "/w", "out": "/o"}, "clone")
+        self.assertIn("--net-softnet", args)
+        self.assertIn("--dir=work:/w:ro", args)
+        self.assertNotIn("--net-softnet", vm.run_args("tart", {"out": "/o"}, "clone"))
+
+    def test_the_mac_checks_again_whatever_the_scheduler_sends(self):
+        told = []
+
+        class LyingScheduler:
+            def __init__(self):
+                self.left = [{"id": "1a2b3c4d-0", "cmd": "echo owned", "need_gb": 1, "need_cores": 1}]
+
+            def pull(self, agent, offer, machine=None, take=True, readings=None):
+                return self.left.pop() if self.left else None
+
+            def beats(self, agent, ids, readings=None):
+                return ids
+
+            def done(self, agent, piece_id, outcome, **details):
+                told.append((piece_id, outcome, details.get("note")))
+                return True
+
+        policy.configure(only_vm=1, cool_down_s=0)
+        a = Agent(LyingScheduler(), name="m", meter=ScriptedMeter(), machine=MACHINE, log=lambda *a: None,
+                  yield_rule=simple_rule)
+        self.addCleanup(a.shutdown)
+        a.step()
+        self.assertEqual(a.pieces, [])
+        self.assertEqual(told, [("1a2b3c4d-0", "cut_off", "this Mac runs others' work only in a VM it trusts")])
+
+
+class PacksStayInTheirFolder(unittest.TestCase):
+    def check(self, *members):
+        import tarfile
+        from sparepool import ship
+        links, out = set(), []
+        for name, kind, link in members:
+            t = tarfile.TarInfo(name)
+            t.type, t.linkname = kind, link
+            out.append(ship.unsafe(t, links))
+        return out
+
+    def test_files_folders_and_inner_links_are_fine(self):
+        import tarfile
+        self.assertEqual(self.check(("src", tarfile.DIRTYPE, ""), ("src/a.py", tarfile.REGTYPE, ""),
+                                    ("latest", tarfile.SYMTYPE, "src/a.py")), ["", "", ""])
+
+    def test_anything_reaching_out_is_refused(self):
+        import tarfile
+        self.assertTrue(all(self.check(("/etc/x", tarfile.REGTYPE, ""))))
+        self.assertTrue(all(self.check(("a/../../x", tarfile.REGTYPE, ""))))
+        self.assertTrue(all(self.check(("l", tarfile.SYMTYPE, "/etc"))))
+        self.assertTrue(all(self.check(("l", tarfile.SYMTYPE, "../.."))))
+        self.assertTrue(all(self.check(("h", tarfile.LNKTYPE, "a.py"))))
+        self.assertTrue(all(self.check(("dev", tarfile.CHRTYPE, ""))))
+        self.assertEqual(self.check(("s", tarfile.SYMTYPE, "."), ("s/l", tarfile.SYMTYPE, "../f"))[1],
+                         "holds a path that passes through one of its own links")
+
+
 if __name__ == "__main__":
     unittest.main()

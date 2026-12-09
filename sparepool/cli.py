@@ -376,8 +376,17 @@ def join(a):
 
 
 def _join_extras(a):
-    """join and create: --vm-slots and --lend, so a Mac is ready in one command."""
-    if getattr(a, "vm_slots", None) is not None:
+    """join and create: --vm-slots, --strangers and --lend, so a Mac is ready in one command."""
+    if getattr(a, "strangers", False):
+        from . import vm
+        policy.save(_path("config.json"), {"only_vm": 1, "vm_macos": 0,
+                                           "vm_slots": a.vm_slots if a.vm_slots is not None else 1})
+        print("Strangers: their work runs here only inside a throwaway Linux VM (images from %s), cut off from "
+              "this home's network; nothing reaches this Mac's files." % policy.settings["vm_registries"])
+        if not vm.tart() or not vm.softnet():
+            print("  Not ready yet: this needs Tart and Softnet (see \"Lending to strangers\" in the README). "
+                  "Until then this Mac takes no work in this pool.")
+    elif getattr(a, "vm_slots", None) is not None:
         policy.save(_path("config.json"), {"vm_slots": a.vm_slots})
         print("VMs: up to %d at once here (`sparepool config vm_slots=N` changes it)." % a.vm_slots)
     if getattr(a, "lend", False):
@@ -726,6 +735,8 @@ def main(argv=None):
     p.add_argument("--no-login", action="store_true", help="do not start at login; run `sparepool agent` by hand")
     p.add_argument("--lend", action="store_true", help="lend at once, instead of only watching first")
     p.add_argument("--vm-slots", type=int, help="let this Mac run up to N VM pieces at once (needs Tart; at most 2)")
+    p.add_argument("--strangers", action="store_true",
+                   help="a pool with people you do not know: their work only in a throwaway VM, off your network")
     p.set_defaults(run=create)
 
     p = sub.add_parser("invite", help="a join code for another machine of the group")
@@ -763,6 +774,8 @@ def main(argv=None):
     p.add_argument("--no-login", action="store_true", help="do not start at login; run `sparepool agent` by hand")
     p.add_argument("--lend", action="store_true", help="lend at once, instead of only watching first")
     p.add_argument("--vm-slots", type=int, help="let this Mac run up to N VM pieces at once (needs Tart; at most 2)")
+    p.add_argument("--strangers", action="store_true",
+                   help="a pool with people you do not know: their work only in a throwaway VM, off your network")
     p.set_defaults(run=join)
 
     for mode, text in (("lend", "lend this machine's spare room"), ("watch", "take no work, only report"),

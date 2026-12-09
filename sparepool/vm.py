@@ -52,6 +52,17 @@ def tart():
     return None
 
 
+def softnet():
+    """Softnet's path, or None. Tart needs it to keep a VM off this home's network (--net-softnet)."""
+    found = shutil.which("softnet")
+    if found:
+        return found
+    for path in ("/opt/homebrew/bin/softnet", "/usr/local/bin/softnet"):
+        if os.access(path, os.X_OK):
+            return path
+    return None
+
+
 def tart_home():
     return os.path.expanduser(os.environ.get("TART_HOME", "~/.tart"))
 
@@ -152,7 +163,7 @@ class Inventory:
         return sum(1 for vm in listing if vm.get("Running") and vm.get("Source") == "local"
                    and self.os_of(vm["Name"]) == "darwin")
 
-    def offer(self, slots, mine, mine_macos=0):
+    def offer(self, slots, mine, mine_macos=0, isolate=False, macos=True):
         """What to add to this Mac's offer. {} when it lends no VMs.
 
         `slots` is the owner's vm_slots setting; `mine` is how many VM pieces this agent holds now (running or
@@ -160,11 +171,11 @@ class Inventory:
         vm_slots: VM pieces it may take; macos_free: macOS VMs it may still start (Apple's limit, counting
         every macOS VM on this Mac, whoever started it); vm_images: {name: guest system} of its local VMs.
         """
-        if not slots or not tart():
-            return {}
+        if not slots or not tart() or (isolate and not softnet()):
+            return {}                              # VMs that must be cut off need Softnet to be
         self._at = 0.0                             # always fresh: a slot is a promise
         return {"vm_slots": max(0, int(slots) - mine),
-                "macos_free": max(0, MACOS_LIMIT - self.running_macos() - mine_macos),
+                "macos_free": max(0, MACOS_LIMIT - self.running_macos() - mine_macos) if macos else 0,
                 "vm_images": self.images()}
 
 
@@ -342,6 +353,18 @@ def _failed(spec_path, why):
     return SETUP_FAILED
 
 
+def run_args(path, spec, name):
+    """`tart run` for one clone: no window, sound or clipboard; the project read-only; the results folder;
+    and, for others' work, Softnet: the internet, but nothing on this home's network."""
+    run = [path, "run", "--no-graphics", "--no-audio", "--no-clipboard"]
+    if spec.get("isolate"):
+        run.append("--net-softnet")
+    if spec.get("work"):
+        run.append("--dir=work:%s:ro" % spec["work"])
+    run.append("--dir=out:%s" % spec["out"])
+    return run + [name]
+
+
 def drive(spec_path):
     """Run one VM piece from start to end. Returns the command's exit code, or SETUP_FAILED with a mark
     left beside the spec when the VM itself could not be made ready."""
@@ -369,11 +392,7 @@ def drive(spec_path):
             change += ["--memory", str(int(float(spec["memory_gb"]) * 1024))]
         if change:
             _run([path, "set", name] + change, timeout=60)
-        run = [path, "run", "--no-graphics", "--no-audio", "--no-clipboard"]
-        if spec.get("work"):
-            run.append("--dir=work:%s:ro" % spec["work"])
-        run.append("--dir=out:%s" % spec["out"])
-        running["proc"] = subprocess.Popen(run + [name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        running["proc"] = subprocess.Popen(run_args(path, spec, name), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                            stdin=subprocess.DEVNULL)
         pid, deadline = None, time.time() + FIND_S
         while not pid and time.time() < deadline and running["proc"].poll() is None:

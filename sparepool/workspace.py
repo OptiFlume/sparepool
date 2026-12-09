@@ -60,9 +60,11 @@ class Workspaces:
                 raise ValueError("the pack that arrived is not the one that was sent")
             folder = tempfile.mkdtemp(dir=self.root)
             with tarfile.open(tar_path) as tar:
+                links = set()
                 for member in tar.getmembers():
-                    if member.name.startswith("/") or ".." in member.name.split("/"):
-                        raise ValueError("the pack holds a path outside its folder: %s" % member.name)
+                    why = ship.unsafe(member, links)
+                    if why:
+                        raise ValueError("the pack %s: %s" % (why, member.name))
                 tar.extractall(folder)
             os.rename(folder, self.path(sha))
             self._prune(keep=sha)
