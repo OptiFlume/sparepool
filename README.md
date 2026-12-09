@@ -1,13 +1,31 @@
 # sparepool
 
-Run small pieces of work on the spare capacity of machines you and your
-household own, and give that capacity back the moment its owner needs it.
+The machines you already own, doing the work you pay vendors for, from first
+test to after deploy.
 
 Made by [OptiFlume](https://optiflume.ai/?utm_source=sparepool&utm_medium=readme).
 
-A computer in daily use is idle most of the minute. sparepool measures what is
-spare, sends it work that fits, and gets out of the way when its owner comes
-back. A **scheduler** holds the work. Every machine that lends room runs an
+More and more software is written with AI agents, and writing it got fast.
+Building, testing, evals, security checks and monitoring still take hours and
+vendor bills. sparepool runs that work on the spare room of the Macs and PCs
+you already have, and gives the room back the moment their owner needs it.
+
+**Recipes for each stage**, with commands that run today and what each
+replaces at the vendor's list price: [build](docs/recipes/build.md),
+[test](docs/recipes/test.md), [AI evals on local models](docs/recipes/evals.md),
+[security](docs/recipes/security.md), [launch](docs/recipes/launch.md),
+[after deploy](docs/recipes/after-deploy.md). The costs side by side:
+[docs/recipes](docs/recipes/README.md).
+
+There are two kinds of pool:
+
+- **Friends pool**: you and people you trust. It runs any work. This is
+  sparepool today.
+- **Public pool**: strangers. Coming, and it starts narrow: only a built-in
+  menu of checks (HTTP, TLS, DNS), against targets the sender has proven it
+  owns.
+
+A **scheduler** holds the work. Every machine that lends room runs an
 **agent**. A job is a list of shell commands, and each command is a
 **piece**. Machines that lend can be Macs or Windows PCs, at home or anywhere
 else.
@@ -61,6 +79,15 @@ there. A
 new machine only **watches** at first: it reports what it could lend and runs
 nothing. It starts lending only when its own owner runs `sparepool lend`.
 
+On your own machines, install, join and lend in one line (add `--vm-slots 1` to
+let it run VM pieces):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/OptiFlume/sparepool/main/install.py | python3 - join CODE --lend
+```
+
+Leaving is one line too: `sparepool leave`.
+
 **4. Run your checks** on the group:
 
 ```sh
@@ -86,12 +113,19 @@ login moves onto the new code and restarts.
 
 ## Status
 
-Early. sparepool is for **machines you trust**: your own, and machines of
-people in your household who have agreed.
+Early. Today sparepool is a **friends pool**: your own machines, and machines
+of people you trust who have agreed.
 
 - A piece is an ordinary shell command, run as the machine's user. It can read
   anything that user can. Only lend a machine whose owner has agreed, and only
   run work you wrote.
+- **The public pool is coming, not open.** It will start with built-in checks
+  only (HTTP, TLS, DNS) of targets the sender has proven it owns. A stranger's
+  machine can see everything sent to it, so your code and your secrets never
+  go there. What is built is the lending Mac's side: a stricter mode for
+  lending to senders you do not know, inside throwaway VMs (see
+  [Lending to strangers](#lending-to-strangers)), for a pool that you or
+  someone you know runs.
 - Every machine has **its own key**, and there are two kinds (see below). A
   lending machine's key cannot give the group work or see who else is in it.
 - Every connection is encrypted:
@@ -131,7 +165,7 @@ On the Mac that runs the scheduler, start it open to the home network and make
 a key for the new machine:
 
 ```sh
-python3 -m sparepool serve --host 0.0.0.0
+python3 -m sparepool serve --host 0.0.0.0             # or --at-login: keep it running from every login on
 python3 -m sparepool key add kitchen-air          # its join code goes on your clipboard
 ```
 
@@ -261,6 +295,76 @@ python3 -m sparepool pytest --cwd . --full-speed       # only where the owner is
   tight timings. It goes only to a machine whose owner is away, runs in front
   rather than behind, and is handed back to run elsewhere if the owner
   returns.
+
+## Run each piece in a throwaway VM
+
+A piece can run inside a fresh [Tart](https://tart.run) virtual machine on the
+Mac that takes it, instead of on the Mac itself:
+
+```sh
+sparepool submit --vm ghcr.io/cirruslabs/macos-sequoia-base:latest --ship --cwd ~/code/app \
+    --cmd "./run-ui-tests.sh" --need-gb 8 --cores 4 --wait --results ./out
+```
+
+- **On the lending Mac:** the image is cloned (seconds; a registry image is
+  pulled once and kept), the clone boots with no window, the project is copied
+  in, the command runs through Tart's guest agent, and the clone is stopped and
+  deleted whatever happened. Nothing it does reaches the Mac's own files.
+- **Which Macs:** only those whose owner turned VMs on
+  (`sparepool config vm_slots=1`, or `sparepool join CODE --vm-slots 1`), that
+  have Tart (`brew install cirruslabs/cli/tart`), and that have the image: a
+  registry image (`ghcr.io/...`) can be pulled anywhere, a local VM's name only
+  goes to the Macs that have it.
+- **Size:** `--need-gb` and `--cores` are the VM's memory and cores (4 GB and 2
+  by default with `--vm`). The VM is frozen, slowed and stopped like any other
+  piece when the owner needs the room.
+- **Apple's licence** lets a Mac run at most two macOS VMs at once, for
+  development and testing, on a Mac its owner owns or controls. sparepool
+  never starts a macOS VM past two on a Mac, counting the ones other tools
+  started. Linux images (`ghcr.io/cirruslabs/ubuntu:latest`) are not limited.
+- **The image** needs the Tart Guest Agent (Cirrus Labs' images have it).
+  `--setup` runs inside each fresh VM before the command.
+- **Results:** whatever a piece writes to `$SPAREPOOL_OUT` comes back. That
+  works for every piece, VM or not: `--results DIR` with `--wait`, or
+  `sparepool results JOB` later. Each Mac sends at most `results_mb` (200 MB)
+  per piece; the scheduler keeps results for a week.
+
+## Lending to strangers
+
+A pool can hold machines and senders you do not know. A Mac that joins one with
+`--strangers` follows stricter rules, kept by the Mac itself (it checks every
+piece again, whatever the scheduler sends). This mode is built, for a pool that
+you or someone you know runs; it is not a public pool, and none is open. When
+the public pool opens, it starts with the built-in check menu only (see
+[Status](#status)).
+
+```sh
+sparepool join CODE --strangers --lend
+```
+
+- **Their work runs only inside a throwaway VM.** No command runs on the Mac
+  itself; the project is shared with the VM read-only, and the VM is deleted
+  when the piece ends.
+- **Cut off from your home network.** The VM runs under Tart's Softnet: it can
+  reach the internet, not your router, printer, NAS or other machines.
+- **Images only from places you trust:** `ghcr.io/cirruslabs/` by default
+  (`sparepool config vm_registries=ghcr.io/cirruslabs/,ghcr.io/your-org/`).
+- **Linux VMs only** by default (`vm_macos=0`): Apple's licence allows macOS
+  VMs for your own development and testing, not for running other people's
+  work.
+- A shipped project is unpacked on the Mac before the VM sees it: an entry
+  that would reach outside its folder (an absolute path, a `..`, a link out, a
+  path through a link) refuses the whole pack.
+
+**Setup, once per Mac:** `brew install cirruslabs/cli/tart cirruslabs/cli/softnet`,
+then give Softnet the rights it needs (it is a packet filter, so it runs as
+root): `sudo chown root $(which softnet) && sudo chmod u+s $(which softnet)`.
+Until both are there, a strangers Mac takes no work.
+
+**What this does not protect.** The lending Mac's owner can see everything that
+runs on their Mac, VM or not: your code, your data, any secret you pass in.
+Send strangers only work you would publish. A stranger's Mac can also return a
+wrong answer; for results that matter, run each piece on two Macs and compare.
 
 ## How it is laid out
 
@@ -398,12 +502,11 @@ runs `sparepool selftest` and the whole suite on macOS and on Windows.
 - **Proof on a Windows PC in use.** `sparepool selftest` passes on GitHub's
   Windows machines on every pull request, but no Windows PC has yet lent while
   its owner worked on it.
-- **A stronger box.** A piece runs as the machine's user and can read their
-  files. A separate user account per machine, then a virtual machine, before
-  anyone's machine but your household's.
+- **A stronger box for every piece.** A piece without `--vm` runs as the
+  machine's user and can read their files. VM pieces are the stronger box,
+  for Macs with Tart; a separate user account for the rest.
 - A machine that cannot set a project up still takes its pieces and fails them,
   where it should leave them for another machine.
-- Results larger than the last few thousand characters a piece printed.
 - Pieces ask for more memory than they use (1 GB asked, 0.14 GB typical in
   a real Python test suite); the scheduler could learn it.
 - The one-minute cool-down after giving room back is too short when the owner's
@@ -412,9 +515,10 @@ runs `sparepool selftest` and the whole suite on macOS and on Windows.
 - A piece is one shell command: `sh` on a Mac, `cmd.exe` on Windows. A job
   meant for both must use commands that work in both, such as
   `python -m pytest ...`. `--os` keeps a piece to one system.
-- An open pool of machines you do not know. That needs the stronger box above,
-  each piece run on more than one machine with the results compared, and a
-  record of which machines can be trusted.
+- For an open pool of machines you do not know: each piece run on more than
+  one machine with the results compared, and a record of which machines can be
+  trusted. (The lending Mac's side of lending to strangers is built: see
+  above. No public pool is open yet.)
 
 ## Licence
 

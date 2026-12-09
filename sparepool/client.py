@@ -73,17 +73,25 @@ class Client:
                 self._conn.close()
                 self._conn = None
 
-    def submit(self, name, pieces, bundle=None, setup=None):
-        return self.call("/jobs", {"name": name, "pieces": pieces, "bundle": bundle, "setup": setup})["job"]
+    def submit(self, name, pieces, bundle=None, setup=None, retries=None):
+        """`retries`: how many more times a failed piece runs, each time on another machine (None: the
+        scheduler's default, no retries)."""
+        if any(p.get("vm") for p in pieces) and "vm" not in self.status().get("features", []):
+            # An older scheduler would drop the VM and run the command on the lending Mac itself.
+            raise ValueError("this scheduler is older than VM pieces: update it before sending VM work")
+        body = {"name": name, "pieces": pieces, "bundle": bundle, "setup": setup}
+        if retries:
+            body["retries"] = retries
+        return self.call("/jobs", body)["job"]
 
     # --- project packs: each on a connection of its own ----------------------
 
-    def _pack(self, method, sha, timeout, body=None, size=None):
+    def _pack(self, method, sha, timeout, body=None, size=None, where="/bundles/"):
         conn = self._connect(timeout)
         headers = {"Authorization": "Bearer " + self.token}
         if size is not None:
             headers["Content-Length"] = str(size)
-        conn.request(method, "/bundles/" + sha, body=body, headers=headers)
+        conn.request(method, where + sha, body=body, headers=headers)
         return conn, conn.getresponse()
 
     def has_bundle(self, sha):
@@ -116,6 +124,37 @@ class Client:
                 raise self._refused("/bundles/" + sha, response, response.read())
             with open(dest, "wb") as f:
                 shutil.copyfileobj(response, f)
+        finally:
+            conn.close()
+
+    # --- what a piece wrote to $SPAREPOOL_OUT ---------------------------------
+
+    def put_result(self, piece_id, path, agent=None):
+        """Send back a piece's results (a tar.gz), while this machine runs that piece. `agent` names the
+        machine sending, for a send key (a lend key is its own machine's): a piece may run on two at once."""
+        where = piece_id + ("?agent=" + urllib.parse.quote(agent, safe="") if agent else "")
+        with open(path, "rb") as f:
+            conn, response = self._pack("PUT", where, 600, body=f, size=os.path.getsize(path), where="/results/")
+        try:
+            payload = response.read()
+            if response.status >= 400:
+                raise self._refused("/results/" + piece_id, response, payload)
+            return json.loads(payload)
+        finally:
+            conn.close()
+
+    def get_result(self, piece_id, dest):
+        """Download a piece's results to `dest`. False if the piece sent none back."""
+        conn, response = self._pack("GET", piece_id, 600, where="/results/")
+        try:
+            if response.status == 404:
+                response.read()
+                return False
+            if response.status >= 400:
+                raise self._refused("/results/" + piece_id, response, response.read())
+            with open(dest, "wb") as f:
+                shutil.copyfileobj(response, f)
+            return True
         finally:
             conn.close()
 

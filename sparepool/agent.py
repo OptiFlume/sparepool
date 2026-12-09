@@ -25,9 +25,11 @@ import sys
 import threading
 import time
 
-from . import capacity, policy, readings, runner
+from . import capacity, policy, readings, runner, vm
+from .workspace import is_sha
 
 SETUP_GB = 4.0          # what a setup is assumed to need; it is stopped well past this
+VM_REST_S = 600.0       # no VM pieces for this long after one would not start here
 SETUP_LIMIT_S = 1800
 
 
@@ -43,8 +45,11 @@ class Agent:
         self.yield_rule = yield_rule or policy.should_yield
         self.log = log or (lambda *a: print(time.strftime("%H:%M:%S"), *a, file=sys.stderr, flush=True))
         self.workspaces = workspaces  # where shipped projects are kept; None = this agent takes none
+        self.vms = vm.Inventory()     # the Tart images on this Mac, and how many VMs run (vm_slots > 0 only)
+        self._no_vms_until = 0.0      # after a VM would not start here: offer none for a while
         self.pieces = []            # runner.Piece: the work, and any setup, running on this Mac now
         self.parked = []            # pieces taken from the scheduler whose project is not ready here yet
+        self.sending = []           # finished pieces whose results are on their way (each its own thread)
         self._outbox = []           # results the scheduler has not been told yet
         self._quiet_until = 0.0     # no new work before this time: the cool-down after giving room back
         self._halt = threading.Event()
@@ -86,8 +91,48 @@ class Agent:
     def _report(self, piece, outcome, exit_code=None, note=""):
         details = {"exit_code": exit_code, "output": piece.tail(), "peak_gb": round(piece.peak_gb, 2),
                    "seconds": round(piece.ran_s(), 1)}
+        if outcome in ("ok", "failed") and not piece.info.get("setup_for") and piece.has_results():
+            # Results go up in a thread of their own: the loop keeps beating (the piece stays ours meanwhile)
+            # and keeps giving room back. The scheduler hears "done" only once they are there.
+            self.pieces.remove(piece)
+            job = {"piece": piece, "outcome": outcome, "details": details, "note": note}
+            job["thread"] = threading.Thread(target=self._send_results, args=(job,), daemon=True)
+            job["thread"].start()
+            self.sending.append(job)
+            return
         self._drop(piece)
         self._tell(piece.info["id"], outcome, note, **details)
+
+    def _sent(self, wait_s=0.0):
+        """Report the pieces whose results have gone up (or could not)."""
+        for job in list(self.sending):
+            job["thread"].join(wait_s)
+            if job["thread"].is_alive():
+                continue
+            self.sending.remove(job)
+            job["piece"].cleanup()
+            self._tell(job["piece"].info["id"], job["outcome"], job["note"], **job["details"])
+
+    def _send_results(self, job):
+        """In its own thread: send back what the piece wrote to $SPAREPOOL_OUT, before it is reported done
+        (after that, the scheduler no longer counts it as this Mac's). Trouble goes into the note."""
+        piece, trouble = job["piece"], ""
+        try:
+            path, size = piece.pack_results(policy.settings["results_mb"] * 2**20)
+        except OSError as e:
+            path, size = None, "its results could not be packed (%s)" % e
+        if isinstance(size, str):
+            trouble = size
+        elif path:
+            try:
+                self.client.put_result(piece.info["id"], path, agent=self.name)
+                job["details"]["results"] = size
+            except OSError as e:
+                trouble = "its results could not be sent (%s)" % e
+            finally:
+                os.unlink(path)
+        if trouble:
+            job["note"] = (job["note"] + "; " if job["note"] else "") + trouble
 
     # --- one look at the Mac ------------------------------------------
 
@@ -98,6 +143,7 @@ class Agent:
             self.log("settings:", changed)
         reading = self.meter.read()
         usage = runner.usage(self.pieces)
+        self._sent()
         self._flush()
         self._note_minute(reading, usage)
 
@@ -222,6 +268,10 @@ class Agent:
             return "used more memory than it asked for"
         if p.info.get("limit_s") and p.ran_s() > p.info["limit_s"]:
             return "ran past its time limit of %d s" % p.info["limit_s"]     # a hung piece must not hold its slot
+        if hasattr(p, "results_bytes") and time.time() >= getattr(p, "results_seen_at", 0):
+            p.results_seen_at = time.time() + 10      # results fill this Mac's disk while it runs: looked at often
+            if p.results_bytes() > policy.settings["results_mb"] * 2**20:
+                return "wrote more than this Mac's limit of %d MB of results" % policy.settings["results_mb"]
         return ""
 
     def _check(self, p, usage):
@@ -239,6 +289,11 @@ class Agent:
             else:
                 return
             return self._drop(p)
+        if code is not None and p.is_vm() and p.box.setup_failed():
+            # The VM could not be made ready here (no room for another macOS VM after all, a pull that
+            # failed): not the piece's fault, so it goes back for another Mac.
+            self._no_vms_until = time.time() + VM_REST_S
+            return self._report(p, "cut_off", note="this Mac could not start its VM: " + p.box.setup_failed())
         if code is not None:
             return self._report(p, "ok" if code == 0 else "failed", exit_code=code)
         if trouble:
@@ -246,17 +301,19 @@ class Agent:
             return self._report(p, "failed", note=trouble)
 
     def _check_parked(self):
-        """Pieces waiting for their project: keep them ours, and give up on a project this Mac cannot prepare."""
+        """Pieces waiting for their project: keep them ours, and give up on a project this Mac cannot prepare.
+        That says nothing against the pieces: they go to other machines, and this one gets no more of the job."""
         for info in list(self.parked):
             state = self.workspaces.state(info["bundle"])
             if isinstance(state, tuple):
                 self.parked.remove(info)
-                self._tell(info["id"], "failed", "this Mac could not prepare the project: " + state[1])
+                self._tell(info["id"], "unsuitable", "this Mac could not prepare the project: " + state[1])
 
     def _beat(self):
         """One heartbeat for every piece this machine holds. A piece the scheduler no longer
         counts as ours (we were silent too long, and it went elsewhere) is ended here."""
         ids = [p.info["id"] for p in self.pieces if not p.info.get("setup_for")] + [i["id"] for i in self.parked]
+        ids += [job["piece"].info["id"] for job in self.sending]
         if not ids or time.time() < self._next_beat:
             return
         try:
@@ -268,7 +325,7 @@ class Agent:
             if not p.info.get("setup_for") and p.info["id"] not in mine:
                 p.stop()
                 self._drop(p)
-                self.log(p.info["id"], "no longer ours: the scheduler gave it to another machine")
+                self.log(p.info["id"], "no longer ours: another machine finished it, or it went to another")
         self.parked = [i for i in self.parked if i["id"] in mine]
 
     def _ask_rule(self, reading, views):
@@ -288,12 +345,19 @@ class Agent:
 
     def _start(self, info, away):
         env = None
+        # Where the VM's project comes from, and how it is fenced in, are this Mac's to say, never the scheduler's.
+        info = {k: v for k, v in info.items() if k not in ("work", "vm_cwd", "isolate", "linux_only")}
         if info.get("bundle"):                    # run inside this Mac's copy of the project
             folder = self.workspaces.path(info["bundle"])
+            if info.get("vm"):                    # the VM gets the copy, read-only, and runs in its own copy of it
+                info = dict(info, work=folder, vm_cwd=info.get("cwd") or "")
             info = dict(info, cwd=os.path.join(folder, info.get("cwd") or ""))
+        if info.get("vm") and policy.settings["only_vm"]:
+            info = dict(info, isolate=True, linux_only=not policy.settings["vm_macos"])
         if info.get("bundle") or info.get("setup_for"):
             env = self.workspaces.env()           # pieces and setups alike are told where the lasting cache is
-        self.pieces.append(runner.Piece(info, background=not (away or info.get("full_speed")), env=env))
+        self.pieces.append(runner.Piece(info, background=not (away or info.get("full_speed")), env=env,
+                                        agent=self.name))
         self.log(info["id"], "started", "(%s GB, %s cores)" % (info["need_gb"], info["need_cores"]))
 
     def _start_parked(self, reading, views, away):
@@ -307,6 +371,9 @@ class Agent:
             if state == "ready":
                 self.parked.remove(info)
                 self._start(info, away)
+            elif state == "fetched" and policy.settings["only_vm"]:
+                self.parked.remove(info)                        # never a setup on this Mac for others' work
+                self._tell(info["id"], "cut_off", "this Mac runs no setup for others' work")
             elif state == "fetched" and not any(p.info.get("setup_for") == project for p in self.pieces):
                 room = policy.offer(reading, self.machine, views)
                 if room["gb"] >= 1 and room["cores"] >= 1:
@@ -318,6 +385,17 @@ class Agent:
         if time.time() < self._next_ask:
             return
         offer = policy.offer(reading, self.machine, views)
+        mine = sum(1 for p in self.pieces if p.is_vm()) + sum(1 for i in self.parked if i.get("vm"))
+        # A macOS VM counts against Apple's limit once it runs; until then (cloning, waiting) it is held here.
+        booting = sum(1 for p in self.pieces if p.is_vm() and not p.box.vm_pid() and p.guest() == "darwin")
+        booting += sum(1 for i in self.parked if i.get("vm") and vm.guest_of(i, self.vms) == "darwin")
+        offer.update(policy.strangers_offer())
+        if time.time() >= self._no_vms_until:
+            offer.update(self.vms.offer(policy.settings["vm_slots"], mine, booting,
+                                        isolate=bool(policy.settings["only_vm"]),
+                                        macos=bool(policy.settings["vm_macos"])))
+            if policy.settings["only_vm"]:
+                offer.pop("vm_images", None)      # the owner's own VMs are not for strangers, nor their names
         got = False
         while len(self.pieces) < self.max_pieces:
             try:
@@ -332,9 +410,27 @@ class Agent:
                     self._next_ask = time.time() + self._ask_wait
                 return
             got, self._ask_wait, self._next_ask = True, 0.0, 0.0
+            held = {p.info["id"] for p in self.pieces} | {i["id"] for i in self.parked}
+            if not policy.is_piece_id(info.get("id")) or info["id"] in held:
+                # An id names this piece's files and VM: one in another form, or one this Mac already runs,
+                # could reach something else. Not answered (it may not even be sayable); asked again later.
+                self.log("refused a piece with the id %r from the scheduler" % (info.get("id"),))
+                self._next_ask = time.time() + self.ask_max_s
+                return
+            if offer.get("only_vm") and not policy.suits(info, dict(offer, gb=1e9, cores=10**6, away=True),
+                                                         self.machine):
+                # The scheduler is not trusted to keep this Mac's rule: it is checked here again, and a
+                # scheduler that breaks it is not asked again for a while.
+                self._tell(info["id"], "cut_off", "this Mac runs others' work only in a VM it trusts")
+                self._next_ask = time.time() + self.ask_max_s
+                return
             if info.get("bundle"):
                 if not self.workspaces:
-                    self._tell(info["id"], "failed", "the agent on this Mac keeps no project copies")
+                    self._tell(info["id"], "unsuitable", "the agent on this Mac keeps no project copies")
+                    return
+                if not is_sha(info["bundle"]):    # a pack name that is not a sha256 could lead out of the copies
+                    self._tell(info["id"], "failed", "its project pack is not named by a sha256")
+                    self._next_ask = time.time() + self.ask_max_s
                     return
                 if self.workspaces.state(info["bundle"]) != "ready":
                     self.parked.append(info)      # take no more until this project is ready here
@@ -345,12 +441,17 @@ class Agent:
             self._next_beat = min(self._next_beat, time.time() + self.beat_every_s)
             # What this piece was promised is no longer on offer.
             offer = dict(offer, gb=round(offer["gb"] - info["need_gb"], 2), cores=offer["cores"] - info["need_cores"])
+            if info.get("vm"):
+                offer["vm_slots"] = offer.get("vm_slots", 1) - 1
+                if vm.guest_of(info, self.vms) == "darwin":
+                    offer["macos_free"] = offer.get("macos_free", 1) - 1
             if offer["gb"] <= 0 or offer["cores"] <= 0:
                 return
 
     # --- running until told to stop -----------------------------------
 
     def run(self):
+        vm.sweep(self.name, self.log)             # VMs an earlier run left behind (a crash, a power cut)
         self.log("agent %s: %s, %s GB, %s cores%s" % (
             self.name, self.machine["model"], self.machine["memory_gb"], self.machine["cores"],
             "" if self.mode() == "lend" else ", %s (takes no work)" % self.mode()))
@@ -380,3 +481,4 @@ class Agent:
     def shutdown(self):
         """Leaving: end everything and hand the pieces back so another machine can run them."""
         self._hand_back("the agent on this machine was stopped")
+        self._sent(wait_s=30.0)                   # results on their way: a moment to arrive

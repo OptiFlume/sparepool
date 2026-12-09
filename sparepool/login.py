@@ -87,6 +87,52 @@ def remove(home):
     return None
 
 
+SCHEDULER = "com.sparepool.scheduler"
+
+
+def scheduler_plan(home, args, python=None, user_home=None):
+    """(path, contents) of a LaunchAgent that runs `sparepool serve ARGS` from login on. macOS only."""
+    python = python or sys.executable
+    user_home = user_home or os.path.expanduser("~")
+    log = os.path.join(home, "scheduler.log")
+    path = os.path.join(user_home, "Library", "LaunchAgents", SCHEDULER + ".plist")
+    return path, plistlib.dumps({
+        "Label": SCHEDULER,
+        "ProgramArguments": [python, "-m", "sparepool", "serve"] + list(args),
+        "EnvironmentVariables": {"PYTHONPATH": code_dir(), "SPAREPOOL_HOME": home},
+        "RunAtLoad": True,
+        "KeepAlive": True,                                # a scheduler is always there for its machines
+        "ThrottleInterval": 30,
+        "StandardOutPath": log,
+        "StandardErrorPath": log,
+    }).decode()
+
+
+def install_scheduler(home, args):
+    """Run the scheduler from login on, and now. Returns the LaunchAgent's path."""
+    if sys.platform != "darwin":
+        raise SystemExit("Running the scheduler at login is set up for macOS only; run `sparepool serve` instead.")
+    path, body = scheduler_plan(home, args)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(body)
+    domain = "gui/%d" % os.getuid()
+    subprocess.run(["launchctl", "bootout", domain, path], capture_output=True)
+    done = subprocess.run(["launchctl", "bootstrap", domain, path], capture_output=True, text=True)
+    if done.returncode != 0:
+        raise SystemExit("macOS would not start the scheduler: %s" % done.stderr.strip())
+    return path
+
+
+def remove_scheduler(home):
+    path, _ = scheduler_plan(home, [])
+    if not os.path.exists(path):
+        return None
+    subprocess.run(["launchctl", "bootout", "gui/%d" % os.getuid(), path], capture_output=True)
+    os.unlink(path)
+    return path
+
+
 def stop_running(home):
     """Stop an agent started by hand or at login, from the process id it wrote down."""
     pid_file = os.path.join(home, "agent.pid")

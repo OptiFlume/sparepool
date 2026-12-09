@@ -58,7 +58,7 @@ form p { flex-basis: 100%; margin: 0; }
 #jobs button { background: none; border: 0; padding: 0; color: var(--fg); cursor: pointer; text-decoration: underline;
                text-decoration-color: var(--line); text-underline-offset: 3px; }
 #jobs button[aria-current="true"] { font-weight: 600; }
-.state-ok { color: var(--accent); } .state-failed { color: var(--warn); }
+.state-ok { color: var(--accent); } .state-failed { color: var(--warn); } .state-flaky { color: var(--warn); font-style: italic; }
 pre { white-space: pre-wrap; word-break: break-word; background: var(--bg); border: 1px solid var(--line);
       border-radius: 6px; padding: .5rem .7rem; margin: .4rem 0 0; font-size: .8rem; max-height: 16rem; overflow: auto; }
 code { font-size: .9em; }

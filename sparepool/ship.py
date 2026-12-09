@@ -7,6 +7,8 @@ repository is only read, never written: no stash, no index refresh, no lock.
 import gzip
 import hashlib
 import os
+import posixpath
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -56,3 +58,67 @@ def pack(cwd):
             else:
                 tar.addfile(entry)                                      # a symlink
     return sha256_of(path), path, "" if inside == "." else inside
+
+
+def safe_extract(tar, folder):
+    """Unpack a project pack into `folder` so that nothing lands, or points, outside it.
+
+    Every path is resolved on disk as it is written (os.path.realpath follows the links already made,
+    whatever their case or chain), so a link can only lead somewhere inside the folder, and nothing is
+    ever written through a link. Files, folders and links that stay inside are kept, with their run bit;
+    anything else (an absolute path, a .., a link out, a hard link, a device) refuses the whole pack.
+    Raises ValueError naming the entry.
+    """
+    root = os.path.realpath(folder)
+
+    def inside(path):
+        return path == root or path.startswith(root + os.sep)
+
+    def parent_of(name):
+        """The real folder an entry goes in, made if missing; ValueError if it leads out."""
+        cur = root
+        for part in name.split("/")[:-1]:
+            if part in ("", "."):
+                continue
+            nxt = os.path.join(cur, part)
+            if not os.path.lexists(nxt):
+                os.mkdir(nxt, 0o755)
+            cur = os.path.realpath(nxt)
+            if not inside(cur) or not os.path.isdir(cur):
+                raise ValueError("the pack holds a path that leads outside its folder: %s" % name)
+        return cur
+
+    for m in tar.getmembers():
+        name = m.name
+        if name.startswith("/") or ".." in name.split("/"):
+            raise ValueError("the pack holds a path outside its folder: %s" % name)
+        if not (m.isfile() or m.isdir() or m.issym()):
+            raise ValueError("the pack holds something that is not a file, a folder or a link: %s" % name)
+        base = [p for p in name.split("/") if p not in ("", ".")]
+        if not base:
+            continue
+        where = os.path.join(parent_of(name.rstrip("/")), base[-1])
+        if os.path.islink(where):
+            raise ValueError("the pack writes through one of its own links: %s" % name)
+        if m.isdir():
+            if not os.path.isdir(where):
+                os.mkdir(where, 0o755)
+        elif m.issym():
+            if m.linkname.startswith("/") or not inside(os.path.realpath(
+                    os.path.join(os.path.dirname(where), m.linkname))):
+                raise ValueError("the pack holds a link that points outside its folder: %s" % name)
+            if os.path.lexists(where):
+                raise ValueError("the pack holds a name twice: %s" % name)
+            os.symlink(m.linkname, where)
+        else:
+            source = tar.extractfile(m)
+            fd = os.open(where, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+                         0o755 if m.mode & 0o111 else 0o644)
+            with source, os.fdopen(fd, "wb") as f:
+                shutil.copyfileobj(source, f)
+    # A later link can change where an earlier one leads (a -> b/.., then b -> .): look at them all again.
+    for here, dirs, files in os.walk(root):
+        for name in dirs + files:
+            path = os.path.join(here, name)
+            if os.path.islink(path) and not inside(os.path.realpath(path)):
+                raise ValueError("the pack holds a link that points outside its folder: %s" % path[len(root) + 1:])

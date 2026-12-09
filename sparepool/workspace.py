@@ -6,6 +6,7 @@ runs the job's setup command there once, and then runs pieces in it. The
 owner's own checkout is never touched, on this Mac or any other.
 """
 import os
+import re
 import shutil
 import tarfile
 import tempfile
@@ -14,6 +15,11 @@ import threading
 from . import ship
 
 READY = ".sparepool-ready"
+
+
+def is_sha(name):
+    """A project pack's name: its sha256, 64 lowercase hex digits."""
+    return isinstance(name, str) and re.fullmatch(r"[0-9a-f]{64}", name) is not None
 
 
 class Workspaces:
@@ -25,6 +31,8 @@ class Workspaces:
         self._lock = threading.Lock()
 
     def path(self, sha):
+        if not is_sha(sha):                           # a name from the scheduler must never lead out of root
+            raise ValueError("a project pack is named by its sha256, not %r" % (sha,))
         return os.path.join(self.root, sha[:16])
 
     def env(self):
@@ -60,10 +68,7 @@ class Workspaces:
                 raise ValueError("the pack that arrived is not the one that was sent")
             folder = tempfile.mkdtemp(dir=self.root)
             with tarfile.open(tar_path) as tar:
-                for member in tar.getmembers():
-                    if member.name.startswith("/") or ".." in member.name.split("/"):
-                        raise ValueError("the pack holds a path outside its folder: %s" % member.name)
-                tar.extractall(folder)
+                ship.safe_extract(tar, folder)
             os.rename(folder, self.path(sha))
             self._prune(keep=sha)
             with self._lock:
