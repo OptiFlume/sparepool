@@ -43,7 +43,8 @@ Tests: `node --test site/*.test.mjs` and `tests/test_connect.py`.
 
 To try it on one machine: a coordinator with a site key, the Worker under
 `wrangler dev` (it simulates email and writes each message under
-`.wrangler/tmp/email/`), and `sparepool login`:
+`.wrangler/tmp/email/`), and `sparepool login`. Use Chrome or Firefox:
+the sign-in cookies are `Secure`, which Safari refuses on http://localhost.
 
     echo SOME-RANDOM-TEXT > /tmp/sp/site-token      # the coordinator's home
     SPAREPOOL_HOME=/tmp/sp SPAREPOOL_CONNECT_URL=http://localhost:8787/connect \

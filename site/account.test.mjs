@@ -156,6 +156,8 @@ test("same network: IPv4 whole, IPv6 by its first 64 bits", () => {
   assert.ok(sameNetwork("2001:db8::1", "2001:0db8:0:0:9::"));
   assert.ok(!sameNetwork("2001:db8:1:2::1", "2001:db8:1:3::1"));
   assert.ok(!sameNetwork("", ""));
+  assert.ok(!sameNetwork("zz::", "yy::"));
+  assert.ok(!sameNetwork("1:2:3:4:5:6:7:8:9", "1:2:3:4:5:6:7:8:9"));
   assert.ok(!sameNetwork(null, "1.2.3.4"));
 });
 

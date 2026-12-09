@@ -200,15 +200,18 @@ export async function account(request, env, fetcher = fetch) {
 export function sameNetwork(a, b) {
   const norm = (x) => String(x || "").toLowerCase().replace(/^::ffff:(?=\d+\.)/, "");
   const [x, y] = [norm(a), norm(b)];
-  if (!x || !y) return false;
-  if (!x.includes(":") || !y.includes(":")) return x === y;
-  const prefix = (ip) => {
+  const v4 = /^\d{1,3}(\.\d{1,3}){3}$/;
+  if (v4.test(x) || v4.test(y)) return x === y;
+  const prefix = (ip) => {                              // the first four groups, or null if not IPv6
+    if (!/^[0-9a-f:]{2,39}$/.test(ip) || (ip.match(/::/g) || []).length > 1) return null;
     const [head, tail = ""] = ip.split("::");
     const h = head ? head.split(":") : [], t = tail ? tail.split(":") : [];
-    const full = ip.includes("::") ? [...h, ...Array(8 - h.length - t.length).fill("0"), ...t] : h;
-    return full.slice(0, 4).map((p) => parseInt(p || "0", 16)).join(":");
+    const full = ip.includes("::") ? [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill("0"), ...t] : h;
+    if (full.length !== 8 || full.some((p) => !/^[0-9a-f]{1,4}$/.test(p))) return null;
+    return full.slice(0, 4).map((p) => parseInt(p, 16)).join(":");
   };
-  return prefix(x) === prefix(y);
+  const [p, q] = [prefix(x), prefix(y)];
+  return p !== null && p === q;
 }
 
 async function route(request, env, fetcher) {
@@ -350,7 +353,8 @@ ${github}<form method="post" action="/signin/email" class="card">
 
   if (path === "/connect" && request.method === "POST") {
     const code = field("code");
-    const r = await coordinator(env, "/site/lookup", { code }, fetcher);
+    const r = await coordinator(env, "/site/lookup", { code, account: who.a }, fetcher);
+    if (r.status === 429) return problem("Too many codes tried. Wait an hour and try again.", who, 429);
     if (r.status === 404) return problem("No machine is waiting with that code. Check it, or run sparepool login again.", who, 404);
     if (r.status !== 200 || typeof r.json.machine !== "string") return problem(r.json.error || "The coordinator did not answer.", who, r.status >= 400 && r.status < 500 ? r.status : 502);
     const m = r.json;

@@ -484,7 +484,13 @@ class Store:
             raise ValueError("that does not look like an email address")
         return email
 
-    def email_code(self, email):
+    @staticmethod
+    def _code_mac(key, salt, code):
+        # Keyed with the site key, which is not in pool.db: a copy of the database alone cannot
+        # recover a live six-digit code (a plain hash of a million values would fall at once).
+        return hmac.new(key.encode(), (salt + code).encode(), "sha256").hexdigest()
+
+    def email_code(self, email, key):
         """A new six-digit code for signing in as this address; any earlier one stops working.
         The website emails it; only a salted hash is kept here."""
         email = self._email(email)
@@ -494,10 +500,10 @@ class Store:
         with self._change():
             self._db.execute("delete from email_codes where created < ?", (now - EMAIL_CODE_S,))
             self._db.execute("insert or replace into email_codes (email, salt, hash, tries, created)"
-                             " values (?,?,?,0,?)", (email, salt, _hash(salt + code), now))
+                             " values (?,?,?,0,?)", (email, salt, self._code_mac(key, salt, code), now))
         return code
 
-    def email_check(self, email, code):
+    def email_check(self, email, code, key):
         """"ok" once (the code is then gone), "wrong", or "gone": no fresh code, or its tries are used up.
         Every guess is counted: the read and the write of the tries are one step under the lock."""
         email = self._email(email)
@@ -507,7 +513,7 @@ class Store:
                                    (email, time.time() - EMAIL_CODE_S)).fetchone()
             if not row:
                 return "gone"
-            if hmac.compare_digest(_hash(row[0] + code), row[1]):
+            if hmac.compare_digest(self._code_mac(key, row[0], code), row[1]):
                 self._db.execute("delete from email_codes where email=?", (email,))
                 return "ok"
             if row[2] + 1 >= EMAIL_TRIES:
@@ -1164,7 +1170,7 @@ class Hosted:
 
     def __init__(self, groups_per_hour=3, requests_per_s=20.0, burst=200, pack_mb=500, behind_proxy=False,
                  results_mb=2048, site_token=None, connect_url="https://sparepool.dev/connect", connects_per_hour=20,
-                 codes_per_email=5, codes_per_address=20, guesses_per_address=60):
+                 codes_per_email=5, codes_per_address=20, guesses_per_address=60, lookups_per_account=60):
         # The website's own key: it may ask who waits with a code, allow a machine for the person signed in
         # there, and list that person's machines. It never sees a machine's key. None: no website.
         self.site_token = site_token
@@ -1175,7 +1181,8 @@ class Hosted:
         # and code guesses per network address, an hour (each code also dies after EMAIL_TRIES).
         self.codes_per_email, self.codes_per_address = codes_per_email, codes_per_address
         self.guesses_per_address = guesses_per_address
-        self._windows = {}
+        self.lookups_per_account = lookups_per_account   # machine codes one signed-in person looks up, an hour
+        self._windows, self._swept = {}, 0.0
         self.groups_per_hour = groups_per_hour      # new groups from one address in an hour
         self.requests_per_s, self.burst = requests_per_s, burst   # per hosted group's key, a token bucket
         self.pack_bytes = int(pack_mb * 2**20)      # largest project pack a hosted group may send
@@ -1193,23 +1200,35 @@ class Hosted:
         recent.append(now)
         return True
 
-    def _within(self, key, limit, now, seconds=3600):
-        """One more `key` in the last `seconds`, or False at `limit`. The event loop is one thread: no race."""
-        if len(self._windows) > 20000:
+    def _within(self, limits, now, seconds=3600):
+        """One more of each (key, limit) in the last `seconds`, or False, counting none, if any is at its
+        limit. The event loop is one thread: no race. Stale keys are swept at most once a minute, and
+        past 50000 keys the oldest go, so a flood of new addresses costs neither time nor memory."""
+        if now - self._swept > 60 and len(self._windows) > 5000:
+            self._swept = now
             self._windows = {k: ts for k, ts in self._windows.items() if ts and now - ts[-1] < seconds}
-        recent = [t for t in self._windows.get(key, []) if now - t < seconds]
-        self._windows[key] = recent
-        if len(recent) >= limit:
-            return False
-        recent.append(now)
+            if len(self._windows) > 50000:
+                newest = sorted(self._windows.items(), key=lambda kv: kv[1][-1])[-25000:]
+                self._windows = dict(newest)
+        recents = []
+        for key, limit in limits:
+            recent = [t for t in self._windows.get(key, []) if now - t < seconds]
+            if len(recent) >= limit:
+                return False
+            recents.append((key, recent))
+        for key, recent in recents:
+            self._windows[key] = recent + [now]
         return True
 
     def may_email(self, email, address, now):
-        return (self._within("mail:" + email, self.codes_per_email, now)
-                and self._within("mail-from:" + address, self.codes_per_address, now))
+        return self._within([("mail:" + email, self.codes_per_email),
+                             ("mail-from:" + address, self.codes_per_address)], now)
 
     def may_guess(self, address, now):
-        return self._within("guess:" + address, self.guesses_per_address, now)
+        return self._within([("guess:" + address, self.guesses_per_address)], now)
+
+    def may_look(self, account, now):
+        return self._within([("look:" + str(account), self.lookups_per_account)], now)
 
     def may_connect(self, address, now):
         recent = [t for t in self._connects.get(address, []) if now - t < 3600]
@@ -1554,7 +1573,7 @@ class Door:
         return True
 
     async def _site(self, method, path, headers, length, reader, writer, keep):
-        """The website, with its own key: POST /site/lookup {"code"}, /site/allow {"code", "account"},
+        """The website, with its own key: POST /site/lookup {"code", "account"}, /site/allow {"code", "account"},
         /site/machines {"account"}, /site/forget {"account", "name"}; and for signing in by email,
         /site/email-code {"email", "address"} and /site/email-check {"email", "code", "address"}, where
         address is the network address of the person at the website."""
@@ -1575,18 +1594,21 @@ class Door:
                 if not self.hosted.may_email(email, who, now):
                     answer = (429, "too many codes asked for; wait an hour")
                 else:
-                    answer = {"code": self.store.email_code(email)}
+                    answer = {"code": self.store.email_code(email, self.hosted.site_token)}
             elif path == "/site/email-check":
                 if not self.hosted.may_guess(who, now):
                     answer = (429, "too many codes tried; wait an hour")
                 else:
-                    said = self.store.email_check(body.get("email"), body.get("code"))
+                    said = self.store.email_check(body.get("email"), body.get("code"), self.hosted.site_token)
                     answer = ({"account": "email:" + self.store._email(body.get("email"))} if said == "ok" else
                               (400, "that code is not right") if said == "wrong" else
                               (410, "that code ran out or was tried too often; ask for a new one"))
             elif path == "/site/lookup":
-                found = self.store.connect_lookup(body.get("code"))
-                answer = found or (404, "no machine is waiting with that code; it may have expired")
+                if not self.hosted.may_look(body.get("account"), now):
+                    answer = (429, "too many codes looked up; wait an hour")
+                else:
+                    found = self.store.connect_lookup(body.get("code"))
+                    answer = found or (404, "no machine is waiting with that code; it may have expired")
             elif path == "/site/allow":
                 answer = self.store.connect_allow(body.get("code"), body.get("account"), body.get("label"))
             elif path == "/site/machines":

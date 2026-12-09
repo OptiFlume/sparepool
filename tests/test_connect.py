@@ -153,6 +153,10 @@ class EmailCodes(Connect):
         code = self.code()
         salt, digest = self.pool.store._db.execute("select salt, hash from email_codes").fetchone()
         self.assertNotIn(code, salt + digest)
+        import hashlib
+        cracked = [c for c in ("%06d" % n for n in range(10 ** 6))
+                   if hashlib.sha256((salt + c).encode()).hexdigest() == digest]
+        self.assertEqual(cracked, [])                              # keyed outside pool.db: not crackable from it
 
     def test_guesses_all_at_once_each_count(self):
         code = self.code()
@@ -187,12 +191,26 @@ class EmailCodes(Connect):
             self.code("g%d@example.com" % i, address="198.51.100.%d" % i)
             for _ in range(5):
                 try:
-                    self.check("999999", "g%d@example.com" % i, address="203.0.113.9")
+                    self.check("99999", "g%d@example.com" % i, address="203.0.113.9")   # never a code
                 except urllib.error.HTTPError as e:
                     if e.code == 429:
                         self.assertEqual(i, 12)                # the 61st guess
                         return
         self.fail("60 guesses from one network were never refused")
+
+    def test_a_refused_network_uses_up_none_of_an_inbox_s_codes(self):
+        for i in range(20):
+            self.code("n%d@example.com" % i, address="198.51.100.9")
+        for _ in range(3):
+            self.refused(lambda: self.code("victim@example.com", address="198.51.100.9"), 429)
+        for _ in range(5):
+            self.code("victim@example.com", address="198.51.100.10")   # all five are still there
+
+    def test_machine_codes_looked_up_by_one_person_are_limited(self):
+        for _ in range(60):
+            self.refused(lambda: self.site.call("/site/lookup", {"code": "AAAA-BBBB", "account": "github:5"}), 404)
+        self.refused(lambda: self.site.call("/site/lookup", {"code": "AAAA-BBBB", "account": "github:5"}), 429)
+        self.refused(lambda: self.site.call("/site/lookup", {"code": "AAAA-BBBB", "account": "github:6"}), 404)
 
     def test_not_an_address(self):
         for bad in ("someone", "a@b", 5, "x" * 70 + "@example.com"):
