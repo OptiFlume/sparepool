@@ -94,6 +94,9 @@ def _client(url=None):
         key = os.environ["SPAREPOOL_TOKEN"]
     elif os.path.exists(_path("key")):
         key = open(_path("key")).read().strip()            # a joined machine's own key
+    elif not joined and not os.path.exists(_path("token")):
+        sys.exit("This machine is in no pool yet: `sparepool join CODE` with a code you were given, "
+                 "or `sparepool create NAME` for a group of your own.")
     else:
         key = _token()                                    # the scheduler's machine: the owner's key
     if joined.get("verify") == "ca" and url == joined.get("scheduler"):
