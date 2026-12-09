@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>sparepool: your idle Macs and PCs, one test pool</title>
-<meta name="description" content="Run your tests on the spare capacity of the Macs and Windows PCs you already own, and give it back the moment someone needs their machine. Open source, no account.">
-<meta property="og:title" content="sparepool: your idle Macs and PCs, one test pool">
-<meta property="og:description" content="Run your tests on the spare capacity of machines you already own. Open source, no account.">
+<title>sparepool: the machines you already own, doing the work you pay vendors for</title>
+<meta name="description" content="Builds, tests, evals on local models, security scans, load tests and uptime checks, run on the spare room of the Macs and PCs you already own. Open source, no account.">
+<meta property="og:title" content="sparepool: the machines you already own, doing the work you pay vendors for">
+<meta property="og:description" content="From first test to after deploy, on the spare room of machines you already own. Open source, no account.">
 <meta property="og:url" content="https://sparepool.dev/">
 <meta name="theme-color" content="#2f6f4f">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232f6f4f'/%3E%3Crect x='7' y='17' width='4' height='8' rx='1' fill='%23cfe6d8'/%3E%3Crect x='14' y='11' width='4' height='14' rx='1' fill='%23fff'/%3E%3Crect x='21' y='7' width='4' height='18' rx='1' fill='%23cfe6d8'/%3E%3C/svg%3E">
@@ -52,18 +52,31 @@ footer a { color: inherit; }
 <div class="wrap">
   <nav>
     <a class="name" href="/">sparepool</a>
-    <span><a href="#how">How it works</a><a href="#trust">Trust</a><a href="https://github.com/OptiFlume/sparepool">GitHub</a></span>
+    <span><a href="#stages">Recipes</a><a href="#how">How it works</a><a href="#trust">Trust</a><a href="https://github.com/OptiFlume/sparepool">GitHub</a></span>
   </nav>
 
   <header class="hero">
-    <h1>Your idle Macs and PCs, one test pool.</h1>
-    <p class="lede">sparepool runs your test suite on the spare capacity of machines you already own: the second Mac, the family laptop, the PC in the other room. It gives the room back the moment someone needs their machine. Open source, no account.</p>
+    <h1>The machines you already own, doing the work you pay vendors for.</h1>
+    <p class="lede">From first test to after deploy. Writing code got fast; building, testing, evals, security checks and monitoring still take hours and vendor bills. sparepool runs that work on the spare room of your Macs and PCs, and gives the room back the moment someone needs their machine. Open source, no account.</p>
     <a class="cta" href="#start">Get started</a><a class="cta plain" href="https://github.com/OptiFlume/sparepool">Read the code</a>
     <p class="label">Install on macOS (Python 3.9+ is already there)</p>
-    <pre>curl -fsSL https://raw.githubusercontent.com/OptiFlume/sparepool/main/install.py | python3 -</pre>
+    <pre>curl -fsSL https://sparepool.dev/install.py | python3 -</pre>
     <p class="label">Install on Windows (PowerShell, Python from python.org)</p>
-    <pre>irm https://raw.githubusercontent.com/OptiFlume/sparepool/main/install.py | py -</pre>
+    <pre>irm https://sparepool.dev/install.py | py -</pre>
   </header>
+
+  <section id="stages">
+    <h2>From first test to after deploy</h2>
+    <div class="grid">
+      <div><h3>Build</h3><p>Docker images, Swift and Xcode builds, Python wheels, on a spare Mac instead of a paid build minute. <a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/build.md">Recipe</a></p></div>
+      <div><h3>Test</h3><p>A test suite cut into pieces by how long each file takes; Playwright in Chromium, Firefox and WebKit; a matrix across macOS versions in throwaway VMs. <a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/test.md">Recipe</a></p></div>
+      <div><h3>AI evals on local models</h3><p>Batches of prompts through Ollama or MLX on idle Apple Silicon. Prompts and answers stay on your machines. <a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/evals.md">Recipe</a></p></div>
+      <div><h3>Security</h3><p>pip-audit, npm audit and osv-scanner across every repository, and a fuzzer on the idle hours. <a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/security.md">Recipe</a></p></div>
+      <div><h3>Launch</h3><p>A load test of your own site from several of your machines before it goes live. <a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/launch.md">Recipe</a></p></div>
+      <div><h3>After deploy</h3><p>Uptime, TLS and DNS checks of your own endpoints from your machines, on a schedule. <a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/after-deploy.md">Recipe</a></p></div>
+    </div>
+    <p>Each recipe says what it replaces and that vendor's list price, with a link to the source: <a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/README.md">the costs side by side</a>.</p>
+  </section>
 
   <section id="start">
     <h2>Three commands to a pool</h2>
@@ -88,10 +101,14 @@ sparepool join &lt;code&gt;</pre></div>
   </section>
 
   <section id="trust">
-    <h2>Machines you trust, for now</h2>
-    <div class="note"><p>A piece runs as the machine's user and can read what that user can. sparepool is for your own machines and your household's, with their owners' agreement, running work you wrote. Every machine has its own key, every connection is encrypted, and groups never see each other.</p></div>
+    <h2>Two kinds of pool</h2>
+    <div class="grid">
+      <div><h3>Friends pool</h3><p>You and people you trust, with their agreement. It runs any work. This is sparepool today.</p></div>
+      <div><h3>Public pool, coming</h3><p>Strangers' machines, and only a built-in menu of checks (HTTP, TLS, DNS) of targets the sender has proven it owns. A stranger's machine can see what is sent to it, so your code and secrets never go there.</p></div>
+    </div>
+    <div class="note" style="margin-top:1.5rem"><p>A piece runs as the machine's user and can read what that user can, so run only work you wrote, on machines whose owners agreed. Every machine has its own key, every connection is encrypted, and groups never see each other.</p></div>
     <div class="grid" style="margin-top:1.5rem">
-      <div><h3>Free coordinator</h3><p>Groups meet at <code>pool.sparepool.dev</code>, run by OptiFlume at no cost on one machine, so it can be down at times. Machines wait and carry on.</p></div>
+      <div><h3>A hosted coordinator</h3><p>Groups meet at <code>pool.sparepool.dev</code>, run by OptiFlume at no cost on one machine, so it can be down at times. Machines wait and carry on.</p></div>
       <div><h3>Or run your own</h3><p>Put the scheduler on one of your own Macs and nothing leaves your network. <a href="https://github.com/OptiFlume/sparepool#run-your-own-scheduler">How</a>.</p></div>
       <div><h3>Open source</h3><p>Apache 2.0, Python's standard library only, macOS and Windows. Contributions welcome.</p></div>
     </div>
