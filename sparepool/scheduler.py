@@ -673,6 +673,7 @@ ACTIONS = {("GET", "/status"): "status", ("POST", "/jobs"): "submit", ("POST", "
            ("GET", "/keys"): "keys", ("POST", "/keys"): "invite", ("POST", "/forget"): "forget"}
 MAX_HEADERS = 16 * 1024          # a request's first line and headers together
 MAX_JSON = 64 * 2**20            # a request's JSON body (a job of many pieces)
+REFUSED_READ = 64 * 1024         # a refused request's body is read (and dropped) up to this size
 IDLE_S = 120                     # a kept connection with nothing said for this long is closed
 FEATURES = ["vm", "results"]     # what this scheduler understands; a client checks before relying on one
 RESULT_MAX = 2 * 2**30           # the most a piece may send back from $SPAREPOOL_OUT, on your own scheduler
@@ -837,7 +838,13 @@ class Door:
             return True
         key, refused = self._who(method, path, headers)
         if refused:
-            # The body, if any, was not read: this connection cannot be trusted for another request.
+            # This connection carries no more requests. A small body is read first: a socket closed with
+            # unread data is reset on Windows, and the client then never sees why it was refused.
+            if 0 < length <= REFUSED_READ:
+                try:
+                    await asyncio.wait_for(reader.readexactly(length), 5)
+                except (asyncio.IncompleteReadError, asyncio.TimeoutError, OSError):
+                    pass
             await self._reply(writer, refused[0], {"error": refused[1]}, keep=False)
             return False
         group = key["group"]

@@ -375,7 +375,8 @@ class TheThirdReviewsFindings(unittest.TestCase):
         self.assertEqual(told, [("failed", "its project pack is not named by a sha256")])
 
 
-class TheFourthReviewsFindings(unittest.TestCase):
+@unittest.skipIf(os.name == "nt", "Tart and its VMs are macOS only; the fake tart is a shell script")
+class TheFourthReviewsDriver(unittest.TestCase):
     def setUp(self):
         policy.reset()
         self.addCleanup(policy.reset)
@@ -423,6 +424,13 @@ class TheFourthReviewsFindings(unittest.TestCase):
         self.assertNotIn("run", self.calls(log))              # refused before it booted
         self.assertEqual(self.calls(log)[-2:], ["stop", "delete"])   # and its own clone is cleaned up
         self.assertIn("only Linux", open(path[:-len(".vm.json")] + ".vm.failed").read())
+
+
+
+class TheFourthReviewsFindings(unittest.TestCase):
+    def setUp(self):
+        policy.reset()
+        self.addCleanup(policy.reset)
 
     def test_the_tag_does_not_say_what_an_image_runs(self):
         self.assertEqual(policy.guess_guest("ghcr.io/cirruslabs/macos-sequoia-base:linux"), "darwin")
@@ -514,20 +522,20 @@ class PacksStayInTheirFolder(unittest.TestCase):
         import tarfile
         refused, outside, _ = self.unpack(("t", tarfile.SYMTYPE, "."), ("s", tarfile.SYMTYPE, "t/.."),
                                           ("u", tarfile.SYMTYPE, "s/.."), ("./u/X", tarfile.REGTYPE, ""))
-        self.assertTrue(refused)
+        self.assertTrue(refused or os.name == "nt")       # Windows makes these links inert
         self.assertEqual(outside, [])
 
     def test_a_link_in_another_case_cannot_climb_out(self):
         import tarfile
         refused, outside, _ = self.unpack(("t", tarfile.SYMTYPE, "."), ("S", tarfile.SYMTYPE, "t/.."),
                                           ("s/X", tarfile.REGTYPE, ""))
-        self.assertTrue(refused)
+        self.assertTrue(refused or os.name == "nt")       # Windows makes these links inert
         self.assertEqual(outside, [])
 
     def test_a_later_link_cannot_turn_an_earlier_one_outward(self):
         import tarfile
         refused, outside, _ = self.unpack(("a", tarfile.SYMTYPE, "b/.."), ("b", tarfile.SYMTYPE, "."))
-        self.assertTrue(refused)
+        self.assertTrue(refused or os.name == "nt")       # Windows makes these links inert
         self.assertEqual(outside, [])
 
 
