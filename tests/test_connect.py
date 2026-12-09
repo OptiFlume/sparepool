@@ -54,7 +54,7 @@ class Connect(unittest.TestCase):
         self.assertEqual(wait["url"], "https://site.test/connect")      # no code in the link: its owner types it
         self.assertEqual(self.poll(wait), {"waiting": True})
         for typed in (wait["code"].lower(), wait["code"].replace("-", ""), wait["code"].replace("-", " ")):
-            seen = self.site.call("/site/lookup", {"code": typed})
+            seen = self.site.call("/site/lookup", {"code": typed, "account": "email:you@example.com"})
             self.assertEqual((seen["machine"], seen["os"], seen["allowed"]), ("air", "darwin", False))
         self.assertEqual(seen["address"], "127.0.0.1")                  # where it asked from, for the page to show
         allowed = self.site.call("/site/allow", {"code": wait["code"], "account": "email:You@Example.com",
@@ -96,7 +96,7 @@ class Connect(unittest.TestCase):
         self.refused(lambda: self.allow(wait["code"]), 400)
         late = self.wait("late")
         self.pool.store._db.execute("update connects set created = created - 700 where user_code=?", (late["code"],))
-        self.refused(lambda: self.site.call("/site/lookup", {"code": late["code"]}), 404)
+        self.refused(lambda: self.site.call("/site/lookup", {"code": late["code"], "account": "email:you@example.com"}), 404)
         self.refused(lambda: self.allow(late["code"]), 400)
         self.refused(lambda: self.poll(late), 410)
         self.refused(lambda: self.machine.call("/connect/poll", {"secret": "made-up"}), 410)
@@ -116,7 +116,7 @@ class Connect(unittest.TestCase):
         self.refused(lambda: self.machine.call("/connect/poll", {"secret": 5}), 410)
         for path, body in (("/site/machines", {"account": 5}), ("/site/allow", {"code": 5, "account": 5}),
                            ("/site/forget", {"account": ["x"], "name": 5}), ("/site/lookup", {"code": 5})):
-            self.refused(lambda: self.site.call(path, body), 404 if path == "/site/lookup" else 400)
+            self.refused(lambda: self.site.call(path, body), 400)
 
     def test_a_full_group_is_refused_at_allow_and_said_at_poll(self):
         first = self.wait("one")
@@ -153,10 +153,9 @@ class EmailCodes(Connect):
         code = self.code()
         salt, digest = self.pool.store._db.execute("select salt, hash from email_codes").fetchone()
         self.assertNotIn(code, salt + digest)
-        import hashlib
-        cracked = [c for c in ("%06d" % n for n in range(10 ** 6))
-                   if hashlib.sha256((salt + c).encode()).hexdigest() == digest]
-        self.assertEqual(cracked, [])                              # keyed outside pool.db: not crackable from it
+        store = self.pool.store                                   # keyed with a secret that is not in pool.db
+        self.assertEqual(store._code_mac(SITE, salt, code), digest)
+        self.assertNotEqual(store._code_mac("another key", salt, code), digest)
 
     def test_guesses_all_at_once_each_count(self):
         code = self.code()
@@ -205,6 +204,17 @@ class EmailCodes(Connect):
             self.refused(lambda: self.code("victim@example.com", address="198.51.100.9"), 429)
         for _ in range(5):
             self.code("victim@example.com", address="198.51.100.10")   # all five are still there
+
+    def test_a_flood_of_other_keys_never_resets_an_inbox_count(self):
+        hosted, now = Hosted(), 1000.0
+        for _ in range(5):
+            self.assertTrue(hosted.may_email("victim@example.com", "198.51.100.1", now))
+        self.assertFalse(hosted.may_email("victim@example.com", "198.51.100.2", now))
+        for i in range(50001):
+            hosted.may_guess("2001:db8::%x" % i, now + 1)
+        self.assertTrue(hosted.may_guess("2001:db8::new", now + 120))       # sweeps and caps
+        self.assertLess(len(hosted._windows), 30000)
+        self.assertFalse(hosted.may_email("victim@example.com", "198.51.100.3", now + 121))
 
     def test_machine_codes_looked_up_by_one_person_are_limited(self):
         for _ in range(60):

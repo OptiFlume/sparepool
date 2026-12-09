@@ -488,7 +488,8 @@ class Store:
     def _code_mac(key, salt, code):
         # Keyed with the site key, which is not in pool.db: a copy of the database alone cannot
         # recover a live six-digit code (a plain hash of a million values would fall at once).
-        return hmac.new(key.encode(), (salt + code).encode(), "sha256").hexdigest()
+        key = hmac.new(key.encode(), b"sparepool email code", "sha256").digest()   # not the bearer key itself
+        return hmac.new(key, (salt + code).encode(), "sha256").hexdigest()
 
     def email_code(self, email, key):
         """A new six-digit code for signing in as this address; any earlier one stops working.
@@ -1203,13 +1204,17 @@ class Hosted:
     def _within(self, limits, now, seconds=3600):
         """One more of each (key, limit) in the last `seconds`, or False, counting none, if any is at its
         limit. The event loop is one thread: no race. Stale keys are swept at most once a minute, and
-        past 50000 keys the oldest go, so a flood of new addresses costs neither time nor memory."""
+        past 50000 keys the oldest go, so a flood of new addresses costs neither time nor memory; but never
+        an inbox's count of codes ("mail:"), the limit sign-in rests on. Each of those cost a sent email,
+        so there are few, and a flood of other keys must not be able to reset one."""
         if now - self._swept > 60 and len(self._windows) > 5000:
             self._swept = now
             self._windows = {k: ts for k, ts in self._windows.items() if ts and now - ts[-1] < seconds}
             if len(self._windows) > 50000:
-                newest = sorted(self._windows.items(), key=lambda kv: kv[1][-1])[-25000:]
-                self._windows = dict(newest)
+                kept = {k: ts for k, ts in self._windows.items() if k.startswith("mail:")}
+                rest = sorted((kv for kv in self._windows.items() if not kv[0].startswith("mail:")),
+                              key=lambda kv: kv[1][-1])[-25000:]
+                self._windows = {**dict(rest), **kept}
         recents = []
         for key, limit in limits:
             recent = [t for t in self._windows.get(key, []) if now - t < seconds]
@@ -1228,7 +1233,7 @@ class Hosted:
         return self._within([("guess:" + address, self.guesses_per_address)], now)
 
     def may_look(self, account, now):
-        return self._within([("look:" + str(account), self.lookups_per_account)], now)
+        return isinstance(account, str) and self._within([("look:" + account, self.lookups_per_account)], now)
 
     def may_connect(self, address, now):
         recent = [t for t in self._connects.get(address, []) if now - t < 3600]
@@ -1604,7 +1609,9 @@ class Door:
                               (400, "that code is not right") if said == "wrong" else
                               (410, "that code ran out or was tried too often; ask for a new one"))
             elif path == "/site/lookup":
-                if not self.hosted.may_look(body.get("account"), now):
+                if not isinstance(body.get("account"), str):
+                    answer = (400, "say whose lookup this is: account")
+                elif not self.hosted.may_look(body.get("account"), now):
                     answer = (429, "too many codes looked up; wait an hour")
                 else:
                     found = self.store.connect_lookup(body.get("code"))
