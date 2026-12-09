@@ -77,7 +77,9 @@ def pieces(cwd, python, files, seconds=None, target_s=0, need_gb=1.0, need_cores
     """The job's pieces, ready to give to a scheduler.
 
     With no `limit_s`, a piece may run five times its expected length, and
-    never less than ten minutes, before it is stopped as hung.
+    never less than ten minutes, before it is stopped as hung. A piece whose
+    every file has a known time is marked "timed": the scheduler trusts its
+    est_s when it looks for pieces running far too long (see Store._second_run).
     """
     seconds = seconds or {}
     known = sorted(seconds[f] for f in files if f in seconds)
@@ -89,7 +91,7 @@ def pieces(cwd, python, files, seconds=None, target_s=0, need_gb=1.0, need_cores
         est = sum(estimate[f] for f in group)
         out.append({"cmd": " ".join(shlex.quote(x) for x in cmd), "cwd": cwd, "need_gb": need_gb,
                     "need_cores": need_cores, "est_s": round(est, 1), "limit_s": limit_s or max(600.0, 5 * est),
-                    "os": os_name, "full_speed": full_speed})
+                    "os": os_name, "full_speed": full_speed, "timed": all(f in seconds for f in group)})
     return out
 
 

@@ -444,22 +444,45 @@ def _wait(client, job, every_s=2.0, say_every_s=30.0):
         time.sleep(every_s)
 
 
+WORDS = {"ok": "passed", "failed": "failed", "cut_off": "cut off", "lost": "went silent", "stopped": "stopped",
+         "unsuitable": "could not set it up"}
+
+
+def _runs(piece):
+    """Every run of a piece in one line: "failed on mac-a (exit 1), then passed on mac-b"."""
+    said = []
+    for r in piece.get("attempts") or []:
+        what = "%s on %s" % (WORDS.get(r["outcome"], r["outcome"]), r["agent"])
+        if r["outcome"] == "failed" and r.get("exit_code") is not None:
+            what += " (exit %s)" % r["exit_code"]
+        if r.get("copy"):
+            what += " (second run)"
+        said.append(what)
+    return ", then ".join(said)
+
+
 def _print_summary(job, wall_s):
-    """A large job in a few lines: totals, what failed, what was slow or big."""
+    """A large job in a few lines: totals, what failed, what was flaky, what was slow or big."""
     pieces = job["pieces"]
     ran = [p for p in pieces if p["seconds"] is not None]
     print("job %s %s: %s" % (job["id"], job["name"], _counts(job)))
-    print("  wall time %.0f s; work done %.0f s; cut off %d times; lost %d times" % (
-        wall_s, sum(p["seconds"] for p in ran), sum(p["cut_offs"] for p in pieces), sum(p["lost"] for p in pieces)))
+    print("  wall time %.0f s; work done %.0f s; cut off %d times; lost %d times; second runs %d" % (
+        wall_s, sum(p["seconds"] for p in ran), sum(p["cut_offs"] for p in pieces), sum(p["lost"] for p in pieces),
+        sum(p.get("copies") or 0 for p in pieces)))
     peaks = sorted((p["peak_gb"] or 0.0 for p in ran), reverse=True)
     if peaks:
         print("  memory per piece: most %.2f GB, typical %.2f GB" % (peaks[0], peaks[len(peaks) // 2]))
     for p in sorted(ran, key=lambda p: -p["seconds"])[:5]:
         print("  slow: %5.0f s  %.2f GB  %s" % (p["seconds"], p["peak_gb"] or 0.0, " ".join(pytest_adapter.files_of(p)) or p["cmd"][:60]))
     for p in pieces:
+        if p["state"] == "flaky":
+            print("  FLAKY %s: %s" % (" ".join(pytest_adapter.files_of(p)) or p["cmd"][:60], _runs(p)))
+    for p in pieces:
         if p["state"] == "failed":
             print("  FAILED %s (%s) %s" % (" ".join(pytest_adapter.files_of(p)) or p["cmd"][:60],
                                           "exit %s" % p["exit_code"] if p["exit_code"] is not None else "no exit code", p["note"] or ""))
+            if len(p.get("attempts") or []) > 1:
+                print("      runs: " + _runs(p))
             for line in (p["output"] or "").strip().splitlines()[-6:]:
                 print("      " + line)
 
@@ -478,6 +501,10 @@ def _print_job(job):
             extra.append("lost %d times" % p["lost"])
         if p["note"]:
             extra.append(p["note"])
+        if len(p.get("attempts") or []) > 1:
+            extra.append("runs: " + _runs(p))
+        if p.get("copy_agent"):
+            extra.append("second run on " + p["copy_agent"])
         print("  %-12s %-8s %s   %s" % (p["id"], p["state"], p["cmd"][:50], "; ".join(extra)))
 
 
@@ -588,9 +615,11 @@ def results(a):
 def submit(a):
     client = _client(a.scheduler)
     bundle, setup = None, None
+    retries = a.retries
     if a.file:
         spec = json.load(open(a.file))
         name, pieces = spec.get("name", a.name), spec["pieces"]
+        retries = spec.get("retries", retries)
     else:
         name, cwd = a.name, a.cwd
         vm_need = _vm_need(a)
@@ -610,7 +639,7 @@ def submit(a):
     if not pieces:
         sys.exit("Nothing to run: give --cmd once per piece, or a job file.")
     try:
-        job = client.submit(name, pieces, bundle, setup)
+        job = client.submit(name, pieces, bundle, setup, retries)
     except ValueError as e:
         sys.exit(str(e))
     print(job)
@@ -638,7 +667,8 @@ def run_pytest(a):
         bundle, inside = _ship(client, cwd)
         for p in pieces:
             p["cwd"] = inside                      # each Mac runs it in its own copy of the project
-    job = client.submit(a.name or "pytest " + os.path.basename(cwd), pieces, bundle, a.setup if bundle else None)
+    job = client.submit(a.name or "pytest " + os.path.basename(cwd), pieces, bundle, a.setup if bundle else None,
+                        a.retries)
     print("%s: %d test files in %d pieces, %d with a known time (expected work %.0f s)" % (
         job, len(files), len(pieces), sum(1 for f in files if f in seconds), sum(p["est_s"] for p in pieces)), flush=True)
     if a.wait:
@@ -666,6 +696,10 @@ def status(a):
             ag["name"], m.get("os", "?"), m.get("model", "?"), m.get("memory_gb", "?"),
             ", laptop" if m.get("battery") else "", doing,
             "away" if offer.get("away") else "working", s["now"] - ag["seen"]))
+        if ag.get("resting"):
+            print("      resting, no new work for %d s more: %s" % (ag["resting"]["until"] - s["now"], ag["resting"]["why"]))
+        for u in ag.get("unsuitable") or []:
+            print("      no work from job %s: %s" % (u["job"], u["why"]))
         day = ag.get("day")
         if day:
             print("      last day: could lend %.0f%% of %d minutes, typically %.2f GB and %s cores; "
@@ -831,6 +865,8 @@ def main(argv=None):
     p.add_argument("--os", default="any", help="the system it must run on: any (default), here, darwin, win32, linux")
     p.add_argument("--full-speed", action="store_true", help="only where the owner is away, never behind them")
     p.add_argument("--wait", action="store_true", help="wait for the job and print how it went")
+    p.add_argument("--retries", type=int, default=0,
+                   help="run a failed piece again, on another machine, up to N times (default 0)")
     p.set_defaults(run=submit)
 
     p = sub.add_parser("pytest", help="give the pool a test suite, cut into pieces")
@@ -855,6 +891,9 @@ def main(argv=None):
     p.add_argument("--scheduler")
     p.add_argument("--name")
     p.add_argument("--wait", action="store_true", help="wait for the job and print how it went")
+    p.add_argument("--retries", type=int, default=1,
+                   help="run a failed piece again, on another machine, up to N times (default 1); a piece that "
+                        "fails and then passes is reported as flaky")
     p.set_defaults(run=run_pytest)
 
     p = sub.add_parser("results", help="download what a job's pieces wrote to $SPAREPOOL_OUT")

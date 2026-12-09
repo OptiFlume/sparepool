@@ -41,7 +41,8 @@ from . import policy, readings
 SCHEMA = """
 create table if not exists jobs (id text primary key, name text, created real,
   bundle text,                   -- sha256 of the project pack shipped with the job, or null
-  setup text);                   -- command each Mac runs once in the unpacked project, or null
+  setup text,                    -- command each Mac runs once in the unpacked project, or null
+  retries integer default 0);    -- times a failed piece is run again, each time on another machine
 create table if not exists pieces (
   id text primary key, job text, idx integer,
   cmd text, cwd text, need_gb real, need_cores integer, est_s real,
@@ -54,8 +55,24 @@ create table if not exists pieces (
   cut_offs integer default 0,    -- times a Mac took its room back mid-run
   lost integer default 0,        -- times a Mac went silent mid-run
   exit_code integer, seconds real, peak_gb real, output text, note text,
-  results integer);              -- bytes of results the machine sent back from $SPAREPOOL_OUT, or null
-create table if not exists agents (name text primary key, seen real, offer text, machine text);
+  results integer,               -- bytes of results the machine sent back from $SPAREPOOL_OUT, or null
+  failures integer default 0,    -- runs that failed; a piece that fails and then passes is flaky
+  avoid text,                    -- JSON list of machines it failed or went silent on: given to them last
+  est_known integer default 0,   -- 1: est_s is a measured time (the pytest adapter's), not a guess
+  started real,                  -- when its current run began
+  copy_agent text, copy_lease real, copy_started real,   -- a second run of a slow piece, on another machine
+  copies integer default 0);     -- second runs started for it
+create table if not exists agents (name text primary key, seen real, offer text, machine text,
+  failing text,                  -- JSON list of pieces that failed here one after another, or null
+  failing_since real,
+  rest_until real default 0,     -- no new work before this: too many failures in a row
+  rest_why text);
+create table if not exists attempts (   -- every run of a piece: where, and how it ended
+  piece text, n integer, agent text, outcome text, exit_code integer, seconds real, note text,
+  output text,                   -- kept only for a run that was not the last (the last is the piece's own)
+  copy integer default 0, ended real, primary key (piece, n)) without rowid;
+create table if not exists unsuitable (   -- machines that could not set a job's project up
+  agent text, job text, why text, at real, primary key (agent, job)) without rowid;
 create table if not exists readings (agent text, t real, line text, primary key (agent, t)) without rowid;
 create index if not exists pieces_by_state on pieces (state, lease_until);
 create index if not exists pieces_by_job on pieces (job, idx);
@@ -73,7 +90,8 @@ create table if not exists groups (
 create table if not exists packs (sha text, grp text, primary key (sha, grp)) without rowid;
                                  -- which hosted group sent which pack: a group sees only its own
 """
-DONE = ("ok", "failed")
+DONE = ("ok", "failed", "flaky")
+MAX_RETRIES = 5                  # the most times one failed piece is run again
 KINDS = ("lend", "send")
 HOME = ""                        # the group of whoever runs this scheduler: today's one pool
 # What one hosted group may hold at once, unless the scheduler's owner sets otherwise (set_limits).
@@ -106,12 +124,15 @@ def _hash(key):
 class ReadyQueue:
     """The waiting pieces, in memory: {shape: heap of (-est_s, rowid, id)}.
 
-    A shape is what decides whether a piece suits a machine: (os, full_speed,
-    need_gb, need_cores, vm). Every piece of one shape suits the same machines, so
-    only the longest of each shape (the top of its heap) needs to be shown to
-    the placement rule.
+    A shape is what decides whether a piece suits a machine: (job, os,
+    full_speed, need_gb, need_cores, vm, avoid). Every piece of one shape suits
+    the same machines, so only the longest of each shape (the top of its heap)
+    needs to be shown to the placement rule. The job is part of it because a
+    machine may be unsuitable for one job (it could not set it up); `avoid`, the
+    machines a piece failed or went silent on, because those take it last. A
+    job's pieces mostly share one shape, so looks still grow with jobs, not pieces.
     """
-    COLUMNS = "rowid, id, os, full_speed, need_gb, need_cores, est_s, grp, vm"
+    COLUMNS = "rowid, id, os, full_speed, need_gb, need_cores, est_s, grp, vm, job, avoid"
 
     def __init__(self, rows=(), group=""):
         self.shapes, self.size, self.group = {}, 0, group
@@ -120,8 +141,8 @@ class ReadyQueue:
 
     @staticmethod
     def shape(row):
-        return (row["os"], int(row["full_speed"] or 0), row["need_gb"], row["need_cores"],
-                row["vm"] if "vm" in row.keys() else None)
+        return (row.get("job"), row["os"], int(row["full_speed"] or 0), row["need_gb"], row["need_cores"],
+                row.get("vm"), row.get("avoid"))
 
     def add(self, row):
         heapq.heappush(self.shapes.setdefault(self.shape(row), []), (-row["est_s"], row["rowid"], row["id"]))
@@ -130,11 +151,11 @@ class ReadyQueue:
     def tops(self):
         """The longest waiting piece of each shape, oldest first, as the placement rule reads pieces."""
         out = []
-        for (os_name, full_speed, need_gb, need_cores, vm), heap in self.shapes.items():
+        for (job, os_name, full_speed, need_gb, need_cores, vm, avoid), heap in self.shapes.items():
             neg_est, rowid, piece_id = heap[0]
             out.append({"id": piece_id, "est_s": -neg_est, "os": os_name, "full_speed": full_speed,
                         "need_gb": need_gb, "need_cores": need_cores, "rowid": rowid, "grp": self.group,
-                        "vm": vm})
+                        "vm": vm, "job": job, "avoid": avoid})
         return sorted(out, key=lambda p: p["rowid"])      # ties between equal lengths go to the older piece
 
     def take(self, piece):
@@ -182,8 +203,15 @@ class Queues:
 class Store:
     """Everything the scheduler knows, in one SQLite file."""
 
-    def __init__(self, path=":memory:", lease_s=60, max_cut_offs=20, bundles=None, results=None):
+    def __init__(self, path=":memory:", lease_s=60, max_cut_offs=20, bundles=None, results=None,
+                 bad_streak=3, rest_s=900, slow_factor=2.0, slow_min_s=60, min_done=3):
         self.lease_s, self.max_cut_offs = lease_s, max_cut_offs
+        # A machine whose last `bad_streak` pieces all failed, while others passed theirs, rests for rest_s.
+        self.bad_streak, self.rest_s = bad_streak, rest_s
+        # A piece still running after slow_factor times what it was expected to take, and slow_min_s more,
+        # gets a second run on an idle machine once its job has nothing left waiting. Without a measured
+        # time, it is expected to take the median of its job's pieces, once min_done of them have passed.
+        self.slow_factor, self.slow_min_s, self.min_done = slow_factor, slow_min_s, min_done
         self.bundles = bundles                     # folder where project packs are kept; None = no shipping
         # Folder where pieces' results are kept; by default beside the packs. None = results are not kept.
         self.results = results or (os.path.join(os.path.dirname(os.path.abspath(bundles)), "results")
@@ -200,18 +228,30 @@ class Store:
         self._db.executescript(SCHEMA)
         have = {row[1] for row in self._db.execute("pragma table_info(pieces)")}
         for column, kind in (("limit_s", "real"), ("os", "text"), ("full_speed", "integer default 0"),
-                             ("vm", "text"), ("results", "integer")):
+                             ("vm", "text"), ("results", "integer"), ("failures", "integer default 0"),
+                             ("avoid", "text default null"), ("est_known", "integer default 0"),
+                             ("started", "real default null"), ("copy_agent", "text default null"),
+                             ("copy_lease", "real default null"), ("copy_started", "real default null"),
+                             ("copies", "integer default 0")):
             if column not in have:
                 self._db.execute("alter table pieces add column %s %s" % (column, kind))   # an older pool file
         have = {row[1] for row in self._db.execute("pragma table_info(jobs)")}
-        for column in ("bundle", "setup"):
+        for column, kind in (("bundle", "text"), ("setup", "text"), ("retries", "integer default 0")):
             if column not in have:
-                self._db.execute("alter table jobs add column %s text" % column)   # from before shipping
+                self._db.execute("alter table jobs add column %s %s" % (column, kind))   # from before shipping
+        have = {row[1] for row in self._db.execute("pragma table_info(agents)")}
+        for column, kind in (("failing", "text default null"), ("failing_since", "real default null"),
+                             ("rest_until", "real default 0"), ("rest_why", "text default null")):
+            if column not in have:
+                self._db.execute("alter table agents add column %s %s" % (column, kind))  # from before failover
         for table in ("keys", "jobs", "pieces", "agents"):                         # from before groups
             if "grp" not in {row[1] for row in self._db.execute("pragma table_info(%s)" % table)}:
                 self._db.execute("alter table %s add column grp text default ''" % table)
         self._db.execute("create index if not exists pieces_by_group on pieces (grp, state)")
         self._db.execute("create index if not exists jobs_by_group on jobs (grp, created)")
+        self._db.execute("create index if not exists pieces_by_job_state on pieces (job, state)")
+        self._db.execute("create index if not exists pieces_by_copy on pieces (copy_agent, state)")
+        self._db.execute("create index if not exists attempts_by_end on attempts (ended)")
 
     @contextlib.contextmanager
     def _change(self):
@@ -332,8 +372,8 @@ class Store:
             key = self._db.execute("delete from keys where name=?", (name,)).rowcount == 1
             machine = self._db.execute("delete from agents where name=?", (name,)).rowcount == 1
             self._db.execute("delete from readings where agent=?", (name,))   # what it said about its owner goes too
-            holding = self._db.execute("select count(*) from pieces where agent=? and state='running'",
-                                       (name,)).fetchone()[0]
+            holding = self._db.execute("select count(*) from pieces where (agent=? or copy_agent=?)"
+                                       " and state='running'", (name, name)).fetchone()[0]
         return {"key": key, "machine": machine, "holding": holding}
 
     # --- readings: what each machine could lend, minute by minute ---------
@@ -395,45 +435,186 @@ class Store:
         with self._lock:
             return bool(self._rows(
                 "select 1 from pieces p join jobs j on j.id = p.job"
-                " where p.agent=? and p.state='running' and j.bundle=? limit 1", (agent, sha)))
+                " where (p.agent=? or p.copy_agent=?) and p.state='running' and j.bundle=? limit 1",
+                (agent, agent, sha)))
 
     # --- jobs and pieces -----------------------------------------------
 
-    def add_job(self, name, pieces, bundle=None, setup=None, group=HOME):
+    def add_job(self, name, pieces, bundle=None, setup=None, group=HOME, retries=0):
         """`pieces` is a list of {"cmd", and optionally "cwd", "need_gb", "need_cores", "est_s", "limit_s",
-        "os" (the system it must run on), "full_speed" (true: only where the owner is away)}."""
+        "os" (the system it must run on), "full_speed" (true: only where the owner is away), "timed" (true:
+        est_s was measured, as the pytest adapter's times are)}.
+
+        `retries`: how many more times a piece that fails is run, each time on a machine it has not
+        failed on yet. A piece that fails and then passes ends "flaky", not "ok".
+        """
         if bundle and group != HOME and not self.has_pack(bundle, group):
             raise ValueError("this group has not sent the pack %s" % bundle)
         if setup and any(p.get("vm") for p in pieces):
             raise ValueError("a setup runs on the Mac itself: for VM pieces, put it in front of each command")
+        if not isinstance(retries, int) or isinstance(retries, bool) or not 0 <= retries <= MAX_RETRIES:
+            raise ValueError("retries is a whole number from 0 to %d" % MAX_RETRIES)
         job = uuid.uuid4().hex[:8]
         rows = [("%s-%d" % (job, i), job, i, p["cmd"], p.get("cwd"),
                  float(p.get("need_gb", 1)), int(p.get("need_cores", 1)), float(p.get("est_s", 60)),
                  float(p["limit_s"]) if p.get("limit_s") else None,
-                 p.get("os") or None, 1 if p.get("full_speed") else 0, _vm_text(p.get("vm")), group)
+                 p.get("os") or None, 1 if p.get("full_speed") else 0, _vm_text(p.get("vm")),
+                 1 if p.get("timed") else 0, group)
                 for i, p in enumerate(pieces)]
         with self._change():
             ready = self.ready()
             self._within(group, "jobs_per_hour")
             self._within(group, "waiting", len(rows))
-            self._db.execute("insert into jobs (id, name, created, bundle, setup, grp) values (?,?,?,?,?,?)",
-                             (job, name, time.time(), bundle, setup, group))
+            self._db.execute("insert into jobs (id, name, created, bundle, setup, retries, grp)"
+                             " values (?,?,?,?,?,?,?)", (job, name, time.time(), bundle, setup, retries, group))
             self._db.executemany(
                 "insert into pieces (id, job, idx, cmd, cwd, need_gb, need_cores, est_s, limit_s, os,"
-                " full_speed, vm, grp, state) values (?,?,?,?,?,?,?,?,?,?,?,?,?, 'waiting')", rows)
+                " full_speed, vm, est_known, grp, state) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'waiting')", rows)
             added = self._rows("select %s from pieces where job=? order by rowid" % ReadyQueue.COLUMNS, (job,))
         for row in added:
             ready.add(row)
         return job
 
-    def _reclaim(self, now):
-        """Pieces whose machine went silent go back in the queue. Call inside a change."""
-        late = self._rows("select %s from pieces where state='running' and lease_until < ?"
-                          % ReadyQueue.COLUMNS, (now,))
-        if late:
-            self._db.execute("update pieces set state='waiting', agent=null, lost=lost+1"
-                             " where state='running' and lease_until < ?", (now,))
-        return late
+    # --- runs of a piece: where each ran and how it ended -----------------
+
+    def _attempt(self, piece, agent, outcome, now, copy=False, exit_code=None, seconds=None, note="",
+                 output=None):
+        """Write down one run of a piece. Call inside a change."""
+        n = self._db.execute("select count(*) from attempts where piece=?", (piece["id"],)).fetchone()[0] + 1
+        self._db.execute(
+            "insert into attempts (piece, n, agent, outcome, exit_code, seconds, note, output, copy, ended)"
+            " values (?,?,?,?,?,?,?,?,?,?)",
+            (piece["id"], n, agent, outcome, exit_code, seconds, note or None, output or None, 1 if copy else 0, now))
+
+    @staticmethod
+    def _avoiding(piece, agent):
+        """The piece's list of machines to give it to last, with this one added (JSON text)."""
+        return json.dumps(sorted(set(json.loads(piece["avoid"] or "[]")) | {agent}))
+
+    def _promote(self, piece_id, sets="", args=()):
+        """The second run of a piece becomes its only run. Call inside a change."""
+        self._db.execute("update pieces set agent=copy_agent, lease_until=copy_lease, started=copy_started,"
+                         " copy_agent=null, copy_lease=null, copy_started=null%s where id=?" % sets,
+                         list(args) + [piece_id])
+
+    def _reclaim(self, now, ready):
+        """Runs whose machine went silent end. The piece goes on with its other run if it has one, else back in
+        the queue; either way the silent machine is given it last. Call inside a change."""
+        for p in self._rows("select * from pieces where state='running' and copy_agent is not null"
+                            " and copy_lease < ?", (now,)):
+            self._attempt(p, p["copy_agent"], "lost", now, copy=True, seconds=now - (p["copy_started"] or now))
+            self._db.execute("update pieces set copy_agent=null, copy_lease=null, copy_started=null, lost=lost+1,"
+                             " avoid=? where id=?", (self._avoiding(p, p["copy_agent"]), p["id"]))
+        for p in self._rows("select rowid, * from pieces where state='running' and lease_until < ?", (now,)):
+            self._attempt(p, p["agent"], "lost", now, seconds=now - (p["started"] or now))
+            avoid = self._avoiding(p, p["agent"])
+            if p["copy_agent"]:
+                self._promote(p["id"], ", lost=lost+1, avoid=?", (avoid,))
+            else:
+                self._db.execute("update pieces set state='waiting', agent=null, started=null, lost=lost+1, avoid=?"
+                                 " where id=?", (avoid, p["id"]))
+                ready.add(dict(p, avoid=avoid))
+
+    # --- which machine runs what ---------------------------------------
+
+    def _live(self, group, now):
+        """The group's machines that are here: they asked for work lately, or are running something."""
+        return self._rows(
+            "select * from agents a where a.grp=? and (a.seen > ?"
+            " or exists (select 1 from pieces p where p.agent=a.name and p.state='running')"
+            " or exists (select 1 from pieces p where p.copy_agent=a.name and p.state='running'))",
+            (group, now - 2 * self.lease_s))
+
+    @staticmethod
+    def _could_take(piece, machine_row):
+        """Could this machine run this piece once it has room? Its system and the kind of offer it makes say."""
+        offer = json.loads(machine_row["offer"] or "null") or {}
+        if offer.get("held"):
+            return False                                  # watching or paused: it takes nothing
+        some = dict(offer, gb=1e9, cores=10**6, away=True)
+        if "vm_slots" in offer:                           # it lends VMs, even if all its slots are busy now
+            some.update(vm_slots=max(1, offer["vm_slots"]), macos_free=max(1, offer.get("macos_free", 0)))
+        return policy.suits(piece, some, json.loads(machine_row["machine"] or "null") or {})
+
+    def _others(self, piece, but, now, live=None, resting=False):
+        """Is there a machine here, other than those in `but`, that could run this piece? A resting machine
+        counts only with resting=True (it could, later). Call inside a change."""
+        for other in live if live is not None else self._live(piece["grp"] or HOME, now):
+            if other["name"] in but or (not resting and (other["rest_until"] or 0) > now):
+                continue
+            if self._db.execute("select 1 from unsuitable where agent=? and job=?",
+                                (other["name"], piece["job"])).fetchone():
+                continue
+            if self._could_take(piece, other):
+                return True
+        return False
+
+    def _held_back(self, piece, agent, now, cache):
+        """Is this piece kept from this machine? Only when it failed or went silent here, and another
+        machine could take it. Call inside a change."""
+        if not piece.get("avoid"):
+            return False
+        avoid = json.loads(piece["avoid"])
+        if agent not in avoid:
+            return False
+        if "live" not in cache:
+            cache["live"] = self._live(piece["grp"] or HOME, now)
+        return self._others(piece, set(avoid), now, cache["live"])
+
+    def _choose(self, agent, offer, machine, group, now, ready):
+        """The piece for this machine: a waiting one, else a second run of a slow one. Call inside a change."""
+        mine = self._rows("select rest_until from agents where name=?", (agent,))
+        if mine and (mine[0]["rest_until"] or 0) > now:
+            return None                                   # resting after too many failures in a row
+        barred = {r["job"] for r in self._rows("select job from unsuitable where agent=?", (agent,))}
+        cache = {}
+        tops = [t for t in ready.tops(group) if t["job"] not in barred and not self._held_back(t, agent, now, cache)]
+        piece = policy.choose(tops, offer, machine)
+        if piece:
+            self._db.execute("update pieces set state='running', agent=?, lease_until=?, started=? where id=?",
+                             (agent, now + self.lease_s, now, piece["id"]))
+            ready.take(piece)
+            return piece
+        return self._second_run(agent, offer, machine, group, now, barred)
+
+    def _expected(self, piece, medians):
+        """How long a piece should take: its measured time, else the median of its job's finished pieces."""
+        if piece["est_known"]:
+            return piece["est_s"]
+        job = piece["job"]
+        if job not in medians:
+            times = sorted(r[0] for r in self._db.execute(
+                "select seconds from pieces where job=? and state in ('ok', 'flaky') and seconds is not null", (job,)))
+            medians[job] = times[len(times) // 2] if len(times) >= max(1, self.min_done) else None
+        return medians[job]
+
+    def _second_run(self, agent, offer, machine, group, now, barred):
+        """A copy of the slowest overdue piece, for a machine that would otherwise get nothing.
+
+        Only for a job with nothing left waiting, so a copy never takes a machine from work not yet
+        started. The first of the two runs to finish ends the piece. Call inside a change.
+        """
+        rows = self._rows(
+            "select p.*, j.setup from pieces p join jobs j on j.id = p.job where p.grp=? and p.state='running'"
+            " and p.copy_agent is null and p.agent != ? and p.started is not null and not exists"
+            " (select 1 from pieces w where w.job = p.job and w.state='waiting')", (group, agent))
+        best, medians = None, {}
+        for p in rows:
+            if p["job"] in barred or agent in json.loads(p["avoid"] or "[]"):
+                continue
+            expected = self._expected(p, medians)
+            if expected is None:
+                continue
+            ran = now - p["started"]
+            if ran < max(self.slow_factor * expected, expected + self.slow_min_s):
+                continue
+            if policy.suits(p, offer, machine) and (best is None or ran / max(expected, 1.0) > best[0]):
+                best = (ran / max(expected, 1.0), p)
+        if not best:
+            return None
+        self._db.execute("update pieces set copy_agent=?, copy_lease=?, copy_started=?, copies=copies+1 where id=?",
+                         (agent, now + self.lease_s, now, best[1]["id"]))
+        return best[1]
 
     def pull(self, agent, offer, machine=None, take=True, group=HOME):
         """An agent says what room it has; it gets the piece the placement rule picks, or None.
@@ -445,35 +626,36 @@ class Store:
         piece = None
         with self._change():
             ready = self.ready()
-            late = self._reclaim(now)
+            self._reclaim(now, ready)
             self._db.execute(
                 "insert into agents (name, seen, offer, machine, grp) values (?,?,?,?,?) on conflict(name) do update"
                 " set seen=excluded.seen, offer=excluded.offer, machine=coalesce(excluded.machine, agents.machine)",
                 (agent, now, json.dumps(offer), json.dumps(machine) if machine else None, group))
-            for row in late:
-                ready.add(row)
             if take:
                 if machine is None:            # an agent that has said what it is before, but not this time
                     known = self._rows("select machine from agents where name=?", (agent,))
                     machine = json.loads(known[0]["machine"] or "null") if known else None
-                piece = policy.choose(ready.tops(group), offer, machine or {})
-                if piece:
-                    self._db.execute("update pieces set state='running', agent=?, lease_until=? where id=?",
-                                     (agent, now + self.lease_s, piece["id"]))
-                    ready.take(piece)
+                piece = self._choose(agent, offer, machine or {}, group, now, ready)
         if not piece:
             return None
         with self._lock:
-            return self._rows("select p.*, j.bundle, j.setup from pieces p join jobs j on j.id = p.job"
-                              " where p.id=?", (piece["id"],))[0]
+            row = self._rows("select p.*, j.bundle, j.setup from pieces p join jobs j on j.id = p.job"
+                             " where p.id=?", (piece["id"],))[0]
+        if row["copy_agent"] == agent:
+            row.update(agent=agent, copy=True)        # a second run: the machine runs it like any other piece
+        for field in ("avoid", "copy_agent", "copy_lease", "copy_started"):
+            row.pop(field)                            # other machines' names are none of this one's business
+        return row
 
     def beat(self, agent, piece_id):
         """An agent says a piece is still running. False means it is no longer that agent's."""
-        with self._lock:
-            done = self._db.execute(
-                "update pieces set lease_until=? where id=? and agent=? and state='running'",
-                (time.time() + self.lease_s, piece_id, agent))
-            return done.rowcount == 1
+        with self._change():
+            until = time.time() + self.lease_s
+            done = self._db.execute("update pieces set lease_until=? where id=? and agent=? and state='running'",
+                                    (until, piece_id, agent)).rowcount
+            done += self._db.execute("update pieces set copy_lease=? where id=? and copy_agent=? and state='running'",
+                                     (until, piece_id, agent)).rowcount
+        return done == 1
 
     def beat_many(self, agent, piece_ids):
         """One heartbeat for all of a machine's pieces. Returns the ids that are still that machine's."""
@@ -483,32 +665,115 @@ class Store:
             return []
         marks = ",".join("?" * len(piece_ids))
         with self._change():
+            until = time.time() + self.lease_s
             self._db.execute("update pieces set lease_until=? where agent=? and state='running' and id in (%s)"
-                             % marks, [time.time() + self.lease_s, agent] + piece_ids)
-            mine = self._rows("select id from pieces where agent=? and state='running' and id in (%s)" % marks,
-                              [agent] + piece_ids)
+                             % marks, [until, agent] + piece_ids)
+            self._db.execute("update pieces set copy_lease=? where copy_agent=? and state='running' and id in (%s)"
+                             % marks, [until, agent] + piece_ids)
+            mine = self._rows("select id from pieces where (agent=? or copy_agent=?) and state='running'"
+                              " and id in (%s)" % marks, [agent, agent] + piece_ids)
         return [r["id"] for r in mine]
+
+    def _note_streak(self, agent, piece_id, failed, began, now, group):
+        """Count a machine's failures in a row. Enough of them, on different pieces, while other machines
+        passed theirs, and it rests: no new work for rest_s. Call inside a change."""
+        rows = self._rows("select failing, failing_since from agents where name=?", (agent,))
+        if not rows:
+            return
+        if not failed:
+            if rows[0]["failing"]:
+                self._db.execute("update agents set failing=null, failing_since=null where name=?", (agent,))
+            return
+        failing = json.loads(rows[0]["failing"] or "[]")
+        if piece_id in failing:
+            return
+        failing.append(piece_id)
+        since = rows[0]["failing_since"] or began
+        if len(failing) >= self.bad_streak and self._db.execute(
+                "select 1 from attempts a join pieces p on p.id = a.piece where a.ended >= ? and a.outcome='ok'"
+                " and a.agent != ? and p.grp=? limit 1", (since, agent, group)).fetchone():
+            why = "%d pieces in a row failed here (%s) while other machines passed theirs" % (
+                len(failing), ", ".join(failing[-self.bad_streak:]))
+            self._db.execute("update agents set rest_until=?, rest_why=?, failing=null, failing_since=null"
+                             " where name=?", (now + self.rest_s, why, agent))
+        else:
+            self._db.execute("update agents set failing=?, failing_since=? where name=?",
+                             (json.dumps(failing), since, agent))
 
     def finish(self, agent, piece_id, outcome, exit_code=None, seconds=None, output="", note="", peak_gb=None,
                results=None):
-        """outcome: "ok", "failed", or "cut_off" (the Mac took its room back; run it again)."""
+        """A machine ends its run of a piece. outcome is one of:
+          ok           it passed
+          failed       it failed: run it again on another machine while the job's retries last
+          cut_off      the machine took its room back: run it again, anywhere
+          unsuitable   the machine could not set the job's project up: it gets none of the job's pieces,
+                       and they go to other machines (when there is none, they fail with its reason)
+
+        A piece that passes after failing ends "flaky". When a piece has two runs (see _second_run), the
+        first to end it wins; the other machine hears at its next heartbeat that the piece is no longer its.
+        `results` is what the machine says it sent; the scheduler counts what it kept itself.
+        """
+        if outcome not in ("ok", "failed", "cut_off", "unsuitable"):
+            raise ValueError("an outcome is ok, failed, cut_off or unsuitable")
+        now = time.time()
         with self._change():
-            rows = self._rows("select rowid, * from pieces where id=? and agent=? and state='running'",
-                              (piece_id, agent))
+            rows = self._rows("select p.rowid, p.*, j.retries, j.setup from pieces p join jobs j on j.id = p.job"
+                              " where p.id=? and p.state='running' and (p.agent=? or p.copy_agent=?)",
+                              (piece_id, agent, agent))
             if not rows:
                 return False
-            if outcome == "cut_off" and rows[0]["cut_offs"] < self.max_cut_offs:
-                ready = self.ready()
-                self._db.execute("update pieces set state='waiting', agent=null, cut_offs=cut_offs+1 where id=?",
-                                 (piece_id,))
-                ready.add(rows[0])
+            p = rows[0]
+            copy = p["copy_agent"] == agent
+            other = p["agent"] if copy else p["copy_agent"]
+            began = (p["copy_started"] if copy else p["started"]) or now
+            if outcome in ("ok", "failed"):
+                self._note_streak(agent, piece_id, outcome == "failed", began, now, p["grp"] or HOME)
+            failures, avoid, final, stuck = p["failures"], p["avoid"], outcome, False
+            if outcome == "unsuitable":
+                self._db.execute("insert or replace into unsuitable values (?,?,?,?)", (agent, p["job"], note, now))
+                stuck = not other and not self._others(p, {agent}, now, resting=True)
+                again = not stuck
+                if stuck:
+                    final, note = "failed", "no machine here could set the project up; on %s: %s" % (local(agent), note)
+            elif outcome == "cut_off":
+                again = bool(other) or p["cut_offs"] < self.max_cut_offs
+                if not again:
+                    final, note = "failed", "cut off %d times; no Mac kept room for it" % (p["cut_offs"] + 1)
+            elif outcome == "failed":
+                failures, avoid = failures + 1, self._avoiding(p, agent)
+                again = failures <= p["retries"]
+            else:
+                again = False
+            cut = 1 if outcome == "cut_off" else 0
+            self._attempt(p, agent, outcome, now, copy, exit_code, seconds, note, output if again else None)
+            if again:
+                self._drop_results(piece_id, agent)
+                sets, args = ", failures=?, avoid=?, cut_offs=cut_offs+?", (failures, avoid, cut)
+                if copy:                                      # the piece's first run carries on alone
+                    self._db.execute("update pieces set copy_agent=null, copy_lease=null, copy_started=null%s"
+                                     " where id=?" % sets, list(args) + [piece_id])
+                elif other:                                   # its second run carries on alone
+                    self._promote(piece_id, sets, args)
+                else:
+                    self._db.execute("update pieces set state='waiting', agent=null, started=null%s where id=?"
+                                     % sets, list(args) + [piece_id])
+                    self.ready().add(dict(p, avoid=avoid))
                 return True
-            if outcome == "cut_off":
-                outcome, note = "failed", "cut off %d times; no Mac kept room for it" % (rows[0]["cut_offs"] + 1)
-            # `results` is what the machine says it sent; the scheduler keeps its own count (kept_results).
+            if other:                                         # this run ended the piece: the other one stops
+                other_began = (p["started"] if copy else p["copy_started"]) or now
+                self._attempt(p, other, "stopped", now, not copy, seconds=now - other_began,
+                              note="another machine finished it first")
+                self._drop_results(piece_id, other)
+            state = "failed" if final != "ok" else "flaky" if failures else "ok"
             self._db.execute(
-                "update pieces set state=?, exit_code=?, seconds=?, peak_gb=?, output=?, note=? where id=?",
-                ("ok" if outcome == "ok" else "failed", exit_code, seconds, peak_gb, output, note, piece_id))
+                "update pieces set state=?, agent=?, exit_code=?, seconds=?, peak_gb=?, output=?, note=?, results=?,"
+                " failures=?, avoid=?, cut_offs=cut_offs+?, copy_agent=null, copy_lease=null, copy_started=null"
+                " where id=?", (state, agent, exit_code, seconds, peak_gb, output, note,
+                                self._keep_results(piece_id, agent), failures, avoid, cut, piece_id))
+            if stuck:                                         # and so do the job's other waiting pieces
+                self._db.execute("update pieces set state='failed', note=? where job=? and state='waiting'",
+                                 (note, p["job"]))
+                self._ready = None                            # rebuilt from the file at its next use
             return True
 
     # --- results: what a piece wrote to $SPAREPOOL_OUT ----------------------
@@ -519,16 +784,45 @@ class Store:
             return None
         return os.path.join(self.results, piece_id + ".tar.gz")
 
+    def pending_result_path(self, piece_id, agent):
+        """Where one machine's results for a piece wait until its run ends the piece (see finish).
+
+        A piece may have two runs at once; each machine's results wait apart, and only the winner's are kept.
+        """
+        final = self.result_path(piece_id)
+        if not final or not agent:
+            return None
+        return "%s.%s.part" % (final[:-len(".tar.gz")], hashlib.sha256(agent.encode()).hexdigest()[:12])
+
+    def _keep_results(self, piece_id, agent):
+        """The winning run's results become the piece's. Returns their size, or None if it sent none."""
+        pending = self.pending_result_path(piece_id, agent)
+        if not pending or not os.path.exists(pending):
+            return None
+        os.replace(pending, self.result_path(piece_id))
+        return os.path.getsize(self.result_path(piece_id))
+
+    def _drop_results(self, piece_id, agent):
+        """A run that did not end the piece: its results are not kept."""
+        pending = self.pending_result_path(piece_id, agent)
+        if pending and os.path.exists(pending):
+            try:
+                os.unlink(pending)
+            except OSError:
+                pass
+
     def runs(self, agent, piece_id):
         """Is this machine running this piece now? Only then may it send the piece's results."""
         with self._lock:
-            return bool(self._db.execute("select 1 from pieces where id=? and agent=? and state='running'",
-                                         (piece_id, agent)).fetchone())
+            return bool(self._db.execute("select 1 from pieces where id=? and (agent=? or copy_agent=?)"
+                                         " and state='running'", (piece_id, agent, agent)).fetchone())
 
-    def kept_results(self, piece_id, size):
-        """The scheduler took this many bytes of results for a piece (its own count, not the machine's)."""
-        with self._change():
-            self._db.execute("update pieces set results=? where id=?", (int(size), piece_id))
+    def holder(self, piece_id):
+        """The one machine running this piece, or None when none is or two are (a second run)."""
+        with self._lock:
+            row = self._db.execute("select agent, copy_agent from pieces where id=? and state='running'",
+                                   (piece_id,)).fetchone()
+        return row[0] if row and not row[1] else None
 
     def results_bytes(self, group):
         """Bytes of results this group's pieces sent back in the last week (what the scheduler still keeps)."""
@@ -570,20 +864,29 @@ class Store:
             if not jobs:
                 return None
             pieces = self._rows("select * from pieces where job=? order by idx", (job_id,))
+            runs = self._rows("select a.* from attempts a join pieces p on p.id = a.piece where p.job=?"
+                              " order by a.piece, a.n", (job_id,))
+        by_piece = {}
+        for r in runs:
+            r["agent"] = local(r["agent"])
+            by_piece.setdefault(r.pop("piece"), []).append(r)
         counts = {}
         for p in pieces:
-            p["agent"] = local(p["agent"])
+            p["agent"], p["copy_agent"] = local(p["agent"]), local(p["copy_agent"])
+            p["avoid"] = [local(a) for a in json.loads(p["avoid"] or "[]")]
+            p["attempts"] = by_piece.get(p["id"], [])     # every run so far: where, and how it ended
             counts[p["state"]] = counts.get(p["state"], 0) + 1
         return dict(jobs[0], pieces=pieces, counts=counts, done=all(p["state"] in DONE for p in pieces))
 
     def status(self, group=HOME):
         """One group's machines, how many of its pieces are in each state, and its latest jobs."""
+        now = time.time()
         with self._change():
-            ready = self.ready()
-            for row in self._reclaim(time.time()):
-                ready.add(row)
+            self._reclaim(now, self.ready())
         with self._lock:
             agents = self._rows("select * from agents where grp=? order by name", (group,))
+            unsuitable = self._rows("select u.agent, u.job, u.why, u.at from unsuitable u join jobs j on j.id = u.job"
+                                    " where j.grp=? and j.created > ? order by u.at", (group, now - 7 * 86400))
             counts = self._rows("select state, count(*) n from pieces where grp=? group by state", (group,))
             jobs = self._rows("select id, name, created from jobs where grp=? order by created desc limit 20",
                               (group,))
@@ -592,8 +895,13 @@ class Store:
             a["offer"] = json.loads(a["offer"] or "null")
             a["machine"] = json.loads(a["machine"] or "null")
             a["day"] = readings.summary(self.readings(a["name"], day_ago))
+            # Why it gets no work now: resting after failures in a row, and the jobs it could not set up.
+            a["resting"] = {"until": a["rest_until"], "why": a["rest_why"]} if (a["rest_until"] or 0) > now else None
+            a["unsuitable"] = [{"job": u["job"], "why": u["why"]} for u in unsuitable if u["agent"] == a["name"]]
+            a["failing"] = len(json.loads(a["failing"] or "[]"))     # pieces failed here in a row, so far
             a["name"] = local(a["name"])
-            del a["grp"]
+            for field in ("grp", "rest_until", "rest_why", "failing_since"):
+                del a[field]
         found = self.group(group)
         return {"agents": agents, "pieces": {c["state"]: c["n"] for c in counts}, "jobs": jobs, "now": time.time(),
                 "features": FEATURES,
@@ -675,7 +983,7 @@ MAX_HEADERS = 16 * 1024          # a request's first line and headers together
 MAX_JSON = 64 * 2**20            # a request's JSON body (a job of many pieces)
 REFUSED_READ = 64 * 1024         # a refused request's body is read (and dropped) up to this size
 IDLE_S = 120                     # a kept connection with nothing said for this long is closed
-FEATURES = ["vm", "results"]     # what this scheduler understands; a client checks before relying on one
+FEATURES = ["vm", "results", "failover"]     # what this scheduler understands; a client checks before relying on one
 RESULT_MAX = 2 * 2**30           # the most a piece may send back from $SPAREPOOL_OUT, on your own scheduler
 
 
@@ -795,7 +1103,8 @@ class Door:
             return None, (429, "too many requests from this key; slow down")
         sha = piece = None
         if path.startswith("/results/") and method in ("GET", "PUT"):
-            action, piece = ("put_result" if method == "PUT" else "get_result"), path[len("/results/"):]
+            piece = urllib.parse.urlsplit(path).path[len("/results/"):]
+            action = "put_result" if method == "PUT" else "get_result"
             if not self.store.result_path(piece) or self.store.piece_group(piece) != key["group"]:
                 return None, (404, "no such piece")
             holds = method == "PUT" and key["name"] is not None and self.store.runs(key["name"], piece)
@@ -838,18 +1147,19 @@ class Door:
             return True
         key, refused = self._who(method, path, headers)
         if refused:
-            # This connection carries no more requests. A small body is read first: a socket closed with
-            # unread data is reset on Windows, and the client then never sees why it was refused.
-            if 0 < length <= REFUSED_READ:
-                try:
-                    await asyncio.wait_for(reader.readexactly(length), 5)
-                except (asyncio.IncompleteReadError, asyncio.TimeoutError, OSError):
-                    pass
-            await self._reply(writer, refused[0], {"error": refused[1]}, keep=False)
-            return False
+            return await self._refuse(reader, writer, length, *refused)
         group = key["group"]
         if path.startswith("/results/"):
-            return await self._result(method, path[len("/results/"):], length, reader, writer, keep, group)
+            parts = urllib.parse.urlsplit(path)
+            agent = key["name"]                    # a lend key speaks for its own machine; a send key names one
+            if key["kind"] != "lend":
+                named = (urllib.parse.parse_qs(parts.query).get("agent") or [None])[0]
+                try:
+                    agent = qualify(group, _name(named)) if named else self.store.holder(parts.path[len("/results/"):])
+                except ValueError:
+                    agent = None
+            return await self._result(method, parts.path[len("/results/"):], length, reader, writer, keep, group,
+                                      agent)
         if method == "PUT":
             if self.hosted and group != HOME and length > self.hosted.pack_bytes:
                 await self._reply(writer, 413, {"error": "a project pack may be at most %d MB here"
@@ -891,7 +1201,7 @@ class Door:
             data = json.loads(body or b"{}")
             if path == "/jobs":
                 answer = {"job": store.add_job(data.get("name", ""), data["pieces"], data.get("bundle"),
-                                               data.get("setup"), group)}
+                                               data.get("setup"), group, data.get("retries") or 0)}
             elif path == "/keys":
                 answer = {"key": store.add_key(data["name"], data.get("kind", "lend"), group)}
             elif path == "/forget":
@@ -924,6 +1234,17 @@ class Door:
             answer["piece"]["agent"] = local(answer["piece"]["agent"])
         await self._reply(writer, 200, answer, keep)
         return True
+
+    async def _refuse(self, reader, writer, length, code, why):
+        """Refuse a request; its connection carries no more. A small body is read first: a socket closed
+        with unread data is reset on Windows, and the client then never sees why it was refused."""
+        if 0 < length <= REFUSED_READ:
+            try:
+                await asyncio.wait_for(reader.readexactly(length), 5)
+            except (asyncio.IncompleteReadError, asyncio.TimeoutError, OSError):
+                pass
+        await self._reply(writer, code, {"error": why}, keep=False)
+        return False
 
     async def _new_group(self, headers, length, reader, writer, keep):
         """POST /groups {"name"}: a new group and its owner's key. Only on a hosted coordinator."""
@@ -971,8 +1292,12 @@ class Door:
                 await writer.drain()
         return True
 
-    async def _result(self, method, piece, length, reader, writer, keep, group=HOME):
-        """PUT: a machine sends back what its piece wrote to $SPAREPOOL_OUT (a tar.gz). GET: fetch it."""
+    async def _result(self, method, piece, length, reader, writer, keep, group=HOME, agent=None):
+        """PUT: a machine sends back what its piece wrote to $SPAREPOOL_OUT (a tar.gz). GET: fetch it.
+
+        What is sent waits beside the piece's results until the machine says its run ended the piece:
+        of two runs of one piece, only the winner's results are kept (see Store.finish).
+        """
         target = self.store.result_path(piece)
         if method == "GET":
             if length:                       # a body nobody reads: this connection carries no more requests
@@ -982,6 +1307,13 @@ class Door:
                 await self._reply(writer, 404, {"error": "this piece sent back no results"}, keep)
                 return True
             return await self._send_pack(target, writer, keep)
+        if not agent:
+            return await self._refuse(reader, writer, length, 409,
+                                      "two machines run this piece: say which one sends (?agent=NAME)")
+        if not self.store.runs(agent, piece):
+            return await self._refuse(reader, writer, length, 403,
+                                      "results are taken only from a machine running their piece")
+        target = self.store.pending_result_path(piece, agent)
         limit = self.hosted.pack_bytes if self.hosted else RESULT_MAX
         if length > limit:
             await self._reply(writer, 413, {"error": "results may be at most %d MB" % (limit // 2**20)}, keep=False)
@@ -1003,7 +1335,6 @@ class Door:
             os.unlink(tmp.name)
             return False
         os.replace(tmp.name, target)
-        self.store.kept_results(piece, length)
         self.store.prune_results()
         await self._reply(writer, 200, {"kept": length}, keep)
         return True
