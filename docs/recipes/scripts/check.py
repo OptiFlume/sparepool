@@ -29,6 +29,7 @@ def dns(host):
 
 def tls_days_left(host, port):
     context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     with socket.create_connection((host, port), timeout=10) as raw:
         with context.wrap_socket(raw, server_hostname=host) as s:
             not_after = s.getpeercert()["notAfter"]
