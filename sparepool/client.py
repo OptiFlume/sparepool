@@ -73,11 +73,16 @@ class Client:
                 self._conn.close()
                 self._conn = None
 
-    def submit(self, name, pieces, bundle=None, setup=None):
+    def submit(self, name, pieces, bundle=None, setup=None, retries=None):
+        """`retries`: how many more times a failed piece runs, each time on another machine (None: the
+        scheduler's default, no retries)."""
         if any(p.get("vm") for p in pieces) and "vm" not in self.status().get("features", []):
             # An older scheduler would drop the VM and run the command on the lending Mac itself.
             raise ValueError("this scheduler is older than VM pieces: update it before sending VM work")
-        return self.call("/jobs", {"name": name, "pieces": pieces, "bundle": bundle, "setup": setup})["job"]
+        body = {"name": name, "pieces": pieces, "bundle": bundle, "setup": setup}
+        if retries:
+            body["retries"] = retries
+        return self.call("/jobs", body)["job"]
 
     # --- project packs: each on a connection of its own ----------------------
 
@@ -124,10 +129,12 @@ class Client:
 
     # --- what a piece wrote to $SPAREPOOL_OUT ---------------------------------
 
-    def put_result(self, piece_id, path):
-        """Send back a piece's results (a tar.gz), while this machine runs that piece."""
+    def put_result(self, piece_id, path, agent=None):
+        """Send back a piece's results (a tar.gz), while this machine runs that piece. `agent` names the
+        machine sending, for a send key (a lend key is its own machine's): a piece may run on two at once."""
+        where = piece_id + ("?agent=" + urllib.parse.quote(agent, safe="") if agent else "")
         with open(path, "rb") as f:
-            conn, response = self._pack("PUT", piece_id, 600, body=f, size=os.path.getsize(path), where="/results/")
+            conn, response = self._pack("PUT", where, 600, body=f, size=os.path.getsize(path), where="/results/")
         try:
             payload = response.read()
             if response.status >= 400:

@@ -125,7 +125,7 @@ class Agent:
             trouble = size
         elif path:
             try:
-                self.client.put_result(piece.info["id"], path)
+                self.client.put_result(piece.info["id"], path, agent=self.name)
                 job["details"]["results"] = size
             except OSError as e:
                 trouble = "its results could not be sent (%s)" % e
@@ -301,12 +301,13 @@ class Agent:
             return self._report(p, "failed", note=trouble)
 
     def _check_parked(self):
-        """Pieces waiting for their project: keep them ours, and give up on a project this Mac cannot prepare."""
+        """Pieces waiting for their project: keep them ours, and give up on a project this Mac cannot prepare.
+        That says nothing against the pieces: they go to other machines, and this one gets no more of the job."""
         for info in list(self.parked):
             state = self.workspaces.state(info["bundle"])
             if isinstance(state, tuple):
                 self.parked.remove(info)
-                self._tell(info["id"], "failed", "this Mac could not prepare the project: " + state[1])
+                self._tell(info["id"], "unsuitable", "this Mac could not prepare the project: " + state[1])
 
     def _beat(self):
         """One heartbeat for every piece this machine holds. A piece the scheduler no longer
@@ -324,7 +325,7 @@ class Agent:
             if not p.info.get("setup_for") and p.info["id"] not in mine:
                 p.stop()
                 self._drop(p)
-                self.log(p.info["id"], "no longer ours: the scheduler gave it to another machine")
+                self.log(p.info["id"], "no longer ours: another machine finished it, or it went to another")
         self.parked = [i for i in self.parked if i["id"] in mine]
 
     def _ask_rule(self, reading, views):
@@ -425,7 +426,7 @@ class Agent:
                 return
             if info.get("bundle"):
                 if not self.workspaces:
-                    self._tell(info["id"], "failed", "the agent on this Mac keeps no project copies")
+                    self._tell(info["id"], "unsuitable", "the agent on this Mac keeps no project copies")
                     return
                 if not is_sha(info["bundle"]):    # a pack name that is not a sha256 could lead out of the copies
                     self._tell(info["id"], "failed", "its project pack is not named by a sha256")

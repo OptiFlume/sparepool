@@ -140,7 +140,9 @@ function renderPool(s) {
       el("td", agent.name + (agent.name === s.machine.name ? " (this one)" : "")),
       el("td", [machine.os, machine.model, machine.memory_gb ? machine.memory_gb + " GB" : null, machine.battery ? "laptop" : null]
         .filter(Boolean).join(", ")),
-      el("td", offer.held || ("offering " + gb(offer.gb) + ", " + (offer.cores ?? "?") + " cores")),
+      el("td", [offer.held || ("offering " + gb(offer.gb) + ", " + (offer.cores ?? "?") + " cores"),
+        agent.resting && "resting " + ago(agent.resting.until - status.now).replace(" ago", "") + " more: " + agent.resting.why,
+        ...(agent.unsuitable || []).map((u) => "no work from job " + u.job + ": " + u.why)].filter(Boolean).join("; ")),
       el("td", offer.away ? "away" : "working"),
       el("td", ago(status.now - agent.seen)),
     );
@@ -197,6 +199,15 @@ function forgetButton(name) {
   return button;
 }
 
+const OUTCOMES = { ok: "passed", failed: "failed", cut_off: "cut off", lost: "went silent", stopped: "stopped",
+  unsuitable: "could not set it up" };
+
+function runWords(run) {
+  return (OUTCOMES[run.outcome] || run.outcome) + " on " + run.agent +
+    (run.outcome === "failed" && run.exit_code != null ? " (exit " + run.exit_code + ")" : "") +
+    (run.copy ? " (second run)" : "");
+}
+
 async function showJob(id) {
   if (id !== openJob) openOutput.clear();
   openJob = id;
@@ -212,7 +223,9 @@ async function showJob(id) {
     for (const piece of job.pieces) {
       const row = el("tr");
       const where = [piece.agent && "on " + piece.agent, piece.seconds != null && Math.round(piece.seconds) + " s",
-        piece.cut_offs && "cut off " + piece.cut_offs + "×", piece.lost && "lost " + piece.lost + "×", piece.note]
+        piece.cut_offs && "cut off " + piece.cut_offs + "×", piece.lost && "lost " + piece.lost + "×", piece.note,
+        piece.copy_agent && "second run on " + piece.copy_agent,
+        (piece.attempts || []).length > 1 && "runs: " + piece.attempts.map(runWords).join(", then ")]
         .filter(Boolean).join("; ");
       const command = el("td");
       command.append(el("code", piece.cmd));
