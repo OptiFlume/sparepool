@@ -5,8 +5,8 @@
 // and only if its bytes hash to the value below, so a moved tag or a new push
 // cannot change the script this address hands out. What the script then
 // installs is not pinned: it downloads sparepool's latest release (or the one
-// named by SPAREPOOL_REF); if GitHub's API refuses it, the script stops with a message.
-// To move to a new release, change all three lines together:
+// named by SPAREPOOL_REF); if GitHub's API and its release page both fail, the script stops with a message.
+// To move to a new release, change all three lines together (release, url, sha256):
 //   git rev-list -n1 vX.Y.Z
 //   git show vX.Y.Z:install.py | shasum -a 256
 export const INSTALLER = {
