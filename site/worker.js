@@ -1,6 +1,7 @@
 // sparepool.dev: the project's website, one page, served by a Cloudflare Worker.
 // The coordinator is elsewhere (pool.sparepool.dev); this Worker never sees a key.
 import page from "./index.html";
+import { installer } from "./installer.mjs";
 
 const HEADERS = {
   "Content-Type": "text/html; charset=utf-8",
@@ -16,6 +17,9 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === "/" || url.pathname === "/index.html") {
       return new Response(request.method === "HEAD" ? null : page, { headers: HEADERS });
+    }
+    if (url.pathname === "/install.py") {
+      return installer(request);
     }
     if (url.pathname === "/robots.txt") {
       return new Response("User-agent: *\nAllow: /\n", { headers: { "Content-Type": "text/plain" } });

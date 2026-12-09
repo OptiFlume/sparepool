@@ -53,3 +53,17 @@ jobs:
           /tmp/try/bin/pip install dist/*.whl
           /tmp/try/bin/sparepool --version
           /tmp/try/bin/sparepool ui --help
+
+  # sparepool.dev's Worker: the /install.py route, and that GitHub's pinned file still matches.
+  site:
+    name: Site
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node --test site/installer.test.mjs
+        env:
+          SPAREPOOL_SITE_ONLINE: "1"
