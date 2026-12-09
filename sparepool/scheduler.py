@@ -87,12 +87,23 @@ create table if not exists groups (
   id text primary key,           -- short, random, not secret: the keys are the secret
   name text, created real,
   limits text);                  -- JSON: this group's limits over the defaults in GROUP_LIMITS, or null
+create table if not exists accounts (
+  account text primary key,      -- who signed in on the website: "email:you@example.com" or "github:12345"
+  grp text, created real);       -- the group of that person's own machines
+create table if not exists connects (
+  hash text primary key,         -- sha256 of the secret the machine waits with; the secret is not kept
+  user_code text unique,         -- what the person checks in the browser, e.g. KXQR-7JMD
+  machine text, os text, created real,
+  account text, name text);      -- who allowed it, and its name in their group; null until allowed
 create table if not exists packs (sha text, grp text, primary key (sha, grp)) without rowid;
                                  -- which hosted group sent which pack: a group sees only its own
 """
 DONE = ("ok", "failed", "flaky")
 MAX_RETRIES = 5                  # the most times one failed piece is run again
 KINDS = ("lend", "send")
+CONNECT_S = 600                   # a machine waiting to be allowed in the browser gives up after this long
+CODE_LETTERS = "BCDFGHJKLMNPQRSTVWXZ23456789"    # no vowels (no words), nothing that reads as another letter
+ACCOUNT = r"(email|github):[^\s]{1,200}"
 HOME = ""                        # the group of whoever runs this scheduler: today's one pool
 # What one hosted group may hold at once, unless the scheduler's owner sets otherwise (set_limits).
 GROUP_LIMITS = {"machines": 25, "waiting": 20000, "jobs_per_hour": 120}
@@ -337,6 +348,100 @@ class Store:
                                     (group, time.time() - 3600)).fetchone()[0]
         if have + adding > limit:
             raise Full("this group may have at most %d %s; it has %d" % (limit, LIMIT_WORDS[what], have))
+
+    # --- connecting a machine from the browser: no join code to carry ---------
+    #
+    # The machine asks for a short code and waits (connect_start, connect_poll). Its owner, signed in on
+    # the website, checks the code and allows it (connect_allow): the machine then gets a key in that
+    # person's group. The website never sees a key, and the coordinator keeps only its hash, as for any key.
+
+    def connect_start(self, machine, system=""):
+        """A new wait: (secret for the machine, short code for its owner). Both last CONNECT_S."""
+        if not re.fullmatch(NAME, machine or ""):
+            raise ValueError("a machine's name is letters, digits, dots, dashes and underscores")
+        secret, now = secrets.token_urlsafe(32), time.time()
+        with self._change():
+            self._db.execute("delete from connects where created < ?", (now - CONNECT_S,))
+            while True:
+                code = "".join(secrets.choice(CODE_LETTERS) for _ in range(8))
+                code = code[:4] + "-" + code[4:]
+                if not self._db.execute("select 1 from connects where user_code=?", (code,)).fetchone():
+                    break
+            self._db.execute("insert into connects (hash, user_code, machine, os, created) values (?,?,?,?,?)",
+                             (_hash(secret), code, machine, str(system or "")[:20], now))
+        return secret, code
+
+    def _waiting(self, user_code):
+        rows = self._rows("select * from connects where user_code=? and created >= ?",
+                          (str(user_code or "").strip().upper(), time.time() - CONNECT_S))
+        return rows[0] if rows else None
+
+    def connect_lookup(self, user_code):
+        """{"machine", "os", "created", "allowed"} of a machine waiting with this code, or None."""
+        with self._lock:
+            row = self._waiting(user_code)
+        return row and {"machine": row["machine"], "os": row["os"], "created": row["created"],
+                        "allowed": row["account"] is not None}
+
+    def account_group(self, account, make=False):
+        """The group of this person's own machines; with make, made the first time they connect one."""
+        if not re.fullmatch(ACCOUNT, account or ""):
+            raise ValueError("an account is email:ADDRESS or github:ID")
+        with self._lock:
+            row = self._db.execute("select grp from accounts where account=?", (account,)).fetchone()
+            if row or not make:
+                return row[0] if row else None
+            group, _ = self.add_group("my-machines")
+            self.remove_key("owner", group)               # nobody holds it: each machine gets a key of its own
+            self._db.execute("insert into accounts (account, grp, created) values (?,?,?)", (account, group, time.time()))
+            return group
+
+    def connect_allow(self, user_code, account):
+        """The person signed in as `account` allows the machine waiting with this code.
+        Returns {"group", "name"}: the name it will have in their group. Raises ValueError if no machine waits."""
+        with self._lock:
+            row = self._waiting(user_code)
+            if not row or row["account"] is not None:
+                raise ValueError("no machine is waiting with that code; it may have expired")
+            group = self.account_group(account, make=True)
+            name = self._free_name(group, row["machine"], account)
+            self._db.execute("update connects set account=?, name=? where hash=?", (account, name, row["hash"]))
+        return {"group": group, "name": name}
+
+    def _free_name(self, group, wanted, account=None):
+        """`wanted`, or wanted-2, -3...: a name no machine of the group has, nor is promised while it waits."""
+        taken = {local(r[0]) for r in self._db.execute("select name from keys where grp=?", (group,))}
+        taken |= {r[0] for r in self._db.execute("select name from connects where account=? and name is not null"
+                                                  " and created >= ?", (account, time.time() - CONNECT_S))}
+        name, n = wanted, 1
+        while name in taken:
+            n += 1
+            name = "%s-%d" % (wanted[:60], n)
+        return name
+
+    def connect_poll(self, secret):
+        """For the waiting machine: None if its wait is unknown or over, {"waiting": True} until it is
+        allowed, then once {"group", "name", "key"}. The key is made here and shown only this once."""
+        with self._lock:
+            rows = self._rows("select * from connects where hash=? and created >= ?",
+                              (_hash(secret or ""), time.time() - CONNECT_S))
+            if not rows:
+                return None
+            row = rows[0]
+            if row["account"] is None:
+                return {"waiting": True}
+            group = self.account_group(row["account"])
+            name = row["name"]
+            if name in {local(r[0]) for r in self._db.execute("select name from keys where grp=?", (group,))}:
+                name = self._free_name(group, name)        # another machine took the name in the meantime
+            key = self.add_key(name, "send", group)        # their own machine: it may lend, and give work too
+            self._db.execute("delete from connects where hash=?", (row["hash"],))
+        return {"group": group, "name": name, "key": key}
+
+    def account_machines(self, account):
+        """{"group", "machines"} for the website's list of this person's machines; no keys."""
+        group = self.account_group(account)
+        return {"group": group, "machines": self.keys(group) if group else []}
 
     # --- keys: who may come through the door ---------------------------
 
@@ -973,7 +1078,13 @@ class Hosted:
     """A coordinator open to anyone: the limits that keep one group, or one address, from taking it over."""
 
     def __init__(self, groups_per_hour=3, requests_per_s=20.0, burst=200, pack_mb=500, behind_proxy=False,
-                 results_mb=2048):
+                 results_mb=2048, site_token=None, connect_url="https://sparepool.dev/connect", connects_per_hour=20):
+        # The website's own key: it may ask who waits with a code, allow a machine for the person signed in
+        # there, and list that person's machines. It never sees a machine's key. None: no website.
+        self.site_token = site_token
+        self.connect_url = connect_url              # where a waiting machine sends its owner
+        self.connects_per_hour = connects_per_hour  # machines from one address starting to wait, in an hour
+        self._connects = {}
         self.groups_per_hour = groups_per_hour      # new groups from one address in an hour
         self.requests_per_s, self.burst = requests_per_s, burst   # per hosted group's key, a token bucket
         self.pack_bytes = int(pack_mb * 2**20)      # largest project pack a hosted group may send
@@ -987,6 +1098,16 @@ class Hosted:
         recent = [t for t in self._made.get(address, []) if now - t < 3600]
         self._made[address] = recent
         if len(recent) >= self.groups_per_hour:
+            return False
+        recent.append(now)
+        return True
+
+    def may_connect(self, address, now):
+        recent = [t for t in self._connects.get(address, []) if now - t < 3600]
+        if len(self._connects) > 10000:
+            self._connects = {a: ts for a, ts in self._connects.items() if ts and now - ts[-1] < 3600}
+        self._connects[address] = recent
+        if len(recent) >= self.connects_per_hour:
             return False
         recent.append(now)
         return True
@@ -1168,6 +1289,10 @@ class Door:
             return False
         if method == "POST" and path == "/groups":
             return await self._new_group(headers, length, reader, writer, keep)
+        if self.hosted and method == "POST" and path in ("/connect", "/connect/poll"):
+            return await self._connect(path, headers, length, reader, writer, keep)
+        if self.hosted and path.startswith("/site/"):
+            return await self._site(method, path, headers, length, reader, writer, keep)
         if self.hosted and method == "GET" and path == "/" and not length:
             await self._reply(writer, 200, PAGE.encode(), keep, content_type="text/html; charset=utf-8")
             return True
@@ -1271,6 +1396,78 @@ class Door:
                 pass
         await self._reply(writer, code, {"error": why}, keep=False)
         return False
+
+    async def _small_json(self, length, reader, writer):
+        """The body of a small JSON request as a dict, or None after refusing it."""
+        if length > 4096:
+            await self._reply(writer, 413, {"error": "request too large"}, keep=False)
+            return None
+        try:
+            body = json.loads(await reader.readexactly(length) if length else b"{}")
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            await self._reply(writer, 400, {"error": "send a JSON object"}, keep=False)
+            return None
+        return body
+
+    async def _connect(self, path, headers, length, reader, writer, keep):
+        """A machine connecting from the browser. POST /connect {"machine", "os"}: a code to show its owner
+        and a secret to wait with. POST /connect/poll {"secret"}: 202 while waiting, then once its key."""
+        address, now = self._address(writer, headers), time.time()
+        allowed = (self.hosted.may_connect(address, now) if path == "/connect"
+                   else self.hosted.may_ask("poll:" + address, now))
+        if not allowed:
+            return await self._refuse(reader, writer, length, 429, "too many requests from this address; slow down")
+        body = await self._small_json(length, reader, writer)
+        if body is None:
+            return False
+        if path == "/connect":
+            try:
+                secret, code = self.store.connect_start(body.get("machine"), body.get("os"))
+            except ValueError as e:
+                await self._reply(writer, 400, {"error": str(e)}, keep)
+                return True
+            await self._reply(writer, 200, {"secret": secret, "code": code, "interval": 3, "expires_in": CONNECT_S,
+                                            "url": "%s?code=%s" % (self.hosted.connect_url, code)}, keep)
+            return True
+        answer = self.store.connect_poll(body.get("secret"))
+        if answer is None:
+            await self._reply(writer, 410, {"error": "this wait is over: start again with `sparepool login`"}, keep)
+        else:
+            await self._reply(writer, 202 if answer.get("waiting") else 200, answer, keep)
+        return True
+
+    async def _site(self, method, path, headers, length, reader, writer, keep):
+        """The website, with its own key: POST /site/lookup {"code"}, /site/allow {"code", "account"},
+        /site/machines {"account"}, /site/forget {"account", "name"}."""
+        token, sent = self.hosted.site_token, headers.get("authorization", "")
+        if not token or not hmac.compare_digest(sent.encode("utf-8", "replace"), ("Bearer " + token).encode()):
+            return await self._refuse(reader, writer, length, 401 if token else 404,
+                                      "wrong or missing key" if token else "no such path")
+        if method != "POST" or path not in ("/site/lookup", "/site/allow", "/site/machines", "/site/forget"):
+            return await self._refuse(reader, writer, length, 404, "no such path")
+        body = await self._small_json(length, reader, writer)
+        if body is None:
+            return False
+        try:
+            if path == "/site/lookup":
+                found = self.store.connect_lookup(body.get("code"))
+                answer = found or (404, "no machine is waiting with that code; it may have expired")
+            elif path == "/site/allow":
+                answer = self.store.connect_allow(body.get("code"), body.get("account"))
+            elif path == "/site/machines":
+                answer = self.store.account_machines(body.get("account"))
+            else:
+                group = self.store.account_group(body.get("account"))
+                answer = self.store.forget(_name(body.get("name")), group) if group else (404, "no such machine")
+        except ValueError as e:
+            answer = (400, str(e))
+        if isinstance(answer, tuple):
+            await self._reply(writer, answer[0], {"error": answer[1]}, keep)
+        else:
+            await self._reply(writer, 200, answer, keep)
+        return True
 
     async def _new_group(self, headers, length, reader, writer, keep):
         """POST /groups {"name"}: a new group and its owner's key. Only on a hosted coordinator."""
