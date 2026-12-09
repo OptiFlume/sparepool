@@ -404,6 +404,8 @@ class Store:
         "os" (the system it must run on), "full_speed" (true: only where the owner is away)}."""
         if bundle and group != HOME and not self.has_pack(bundle, group):
             raise ValueError("this group has not sent the pack %s" % bundle)
+        if setup and any(p.get("vm") for p in pieces):
+            raise ValueError("a setup runs on the Mac itself: for VM pieces, put it in front of each command")
         job = uuid.uuid4().hex[:8]
         rows = [("%s-%d" % (job, i), job, i, p["cmd"], p.get("cwd"),
                  float(p.get("need_gb", 1)), int(p.get("need_cores", 1)), float(p.get("est_s", 60)),
@@ -523,6 +525,18 @@ class Store:
             return bool(self._db.execute("select 1 from pieces where id=? and agent=? and state='running'",
                                          (piece_id, agent)).fetchone())
 
+    def results_bytes(self, group):
+        """Bytes of results this group's pieces sent back in the last week (what the scheduler still keeps)."""
+        with self._lock:
+            row = self._db.execute("select coalesce(sum(p.results), 0) from pieces p join jobs j on j.id = p.job"
+                                   " where p.grp=? and j.created > ?", (group, time.time() - 7 * 86400)).fetchone()
+        return row[0]
+
+    def running(self, piece_id):
+        with self._lock:
+            return bool(self._db.execute("select 1 from pieces where id=? and state='running'",
+                                         (piece_id,)).fetchone())
+
     def piece_group(self, piece_id):
         """The group a piece belongs to, or None if there is no such piece."""
         with self._lock:
@@ -619,10 +633,12 @@ Made by <a href="https://optiflume.ai/?utm_source=sparepool&amp;utm_medium=coord
 class Hosted:
     """A coordinator open to anyone: the limits that keep one group, or one address, from taking it over."""
 
-    def __init__(self, groups_per_hour=3, requests_per_s=20.0, burst=200, pack_mb=500, behind_proxy=False):
+    def __init__(self, groups_per_hour=3, requests_per_s=20.0, burst=200, pack_mb=500, behind_proxy=False,
+                 results_mb=2048):
         self.groups_per_hour = groups_per_hour      # new groups from one address in an hour
         self.requests_per_s, self.burst = requests_per_s, burst   # per hosted group's key, a token bucket
         self.pack_bytes = int(pack_mb * 2**20)      # largest project pack a hosted group may send
+        self.results_bytes = int(results_mb * 2**20)  # results one hosted group may have kept (a week's)
         self.behind_proxy = behind_proxy            # trust the proxy's X-Forwarded-For for the address
         self._made, self._buckets = {}, {}
 
@@ -777,8 +793,8 @@ class Door:
             if not self.store.result_path(piece) or self.store.piece_group(piece) != key["group"]:
                 return None, (404, "no such piece")
             holds = method == "PUT" and key["name"] is not None and self.store.runs(key["name"], piece)
-            if key["kind"] == "send" and method == "PUT":
-                holds = True                 # a send key may do anything in its own group
+            if method == "PUT" and not self.store.running(piece):
+                return None, (403, "results are taken only while their piece runs")   # whoever sends them
             if not self.may(key["kind"], action, holds):
                 return None, (403, "a %s key may not do this" % key["kind"])
             return key, None
@@ -821,7 +837,7 @@ class Door:
             return False
         group = key["group"]
         if path.startswith("/results/"):
-            return await self._result(method, path[len("/results/"):], length, reader, writer, keep)
+            return await self._result(method, path[len("/results/"):], length, reader, writer, keep, group)
         if method == "PUT":
             if self.hosted and group != HOME and length > self.hosted.pack_bytes:
                 await self._reply(writer, 413, {"error": "a project pack may be at most %d MB here"
@@ -943,10 +959,13 @@ class Door:
                 await writer.drain()
         return True
 
-    async def _result(self, method, piece, length, reader, writer, keep):
+    async def _result(self, method, piece, length, reader, writer, keep, group=HOME):
         """PUT: a machine sends back what its piece wrote to $SPAREPOOL_OUT (a tar.gz). GET: fetch it."""
         target = self.store.result_path(piece)
         if method == "GET":
+            if length:                       # a body nobody reads: this connection carries no more requests
+                await self._reply(writer, 400, {"error": "a GET has no body"}, keep=False)
+                return False
             if not os.path.exists(target):
                 await self._reply(writer, 404, {"error": "this piece sent back no results"}, keep)
                 return True
@@ -954,6 +973,10 @@ class Door:
         limit = self.hosted.pack_bytes if self.hosted else RESULT_MAX
         if length > limit:
             await self._reply(writer, 413, {"error": "results may be at most %d MB" % (limit // 2**20)}, keep=False)
+            return False
+        if self.hosted and group != HOME and self.store.results_bytes(group) + length > self.hosted.results_bytes:
+            await self._reply(writer, 413, {"error": "this group's results of the last week are at their limit of"
+                                            " %d MB" % (self.hosted.results_bytes // 2**20)}, keep=False)
             return False
         os.makedirs(self.store.results, mode=0o700, exist_ok=True)
         left = length

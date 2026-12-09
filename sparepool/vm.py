@@ -25,6 +25,7 @@ past two running macOS VMs, counting the ones other tools started.
 """
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -75,13 +76,15 @@ def is_remote(image):
     return "/" in image
 
 
-LINUX_WORDS = ("ubuntu", "debian", "fedora", "linux", "alpine", "arch", "rocky", "alma")
+LINUX_WORDS = {"ubuntu", "debian", "fedora", "linux", "alpine", "archlinux", "rocky", "rockylinux", "almalinux"}
+SETUP_FAILED = 97                # the driver's exit code when the VM itself could not be made ready
 
 
 def guess_guest(image):
-    """darwin or linux: what a registry image runs, from its name. Apple's two-VM limit counts only macOS."""
-    name = image.lower().rsplit("/", 1)[-1]
-    return "linux" if any(w in name for w in LINUX_WORDS) else "darwin"
+    """darwin or linux: what a registry image runs, from its name's whole words. Unsure means darwin,
+    the side of Apple's two-VM limit that never lets a third macOS VM start."""
+    words = set(re.split(r"[^a-z0-9]+", image.lower().rsplit("/", 1)[-1].split("@")[0]))
+    return "linux" if words & LINUX_WORDS else "darwin"
 
 
 def guest_of(piece, inventory=None):
@@ -99,6 +102,11 @@ def clone_name(agent, piece_id):
     return PREFIX + safe[:80]
 
 
+def is_my_clone(name, agent):
+    """Is this one of this agent's clones? Exactly: agent "mac" never sweeps "mac-mini"'s."""
+    return re.fullmatch(re.escape(clone_name(agent, "")) + r"[0-9a-f]{8}-[0-9]+", name) is not None
+
+
 # --- what this Mac has ------------------------------------------------------
 
 class Inventory:
@@ -109,15 +117,16 @@ class Inventory:
         self._os = {}                              # VM name: "darwin" or "linux"; it never changes
 
     def listing(self):
+        """Tart's VMs, or None when Tart could not say (then nothing is promised)."""
         path = tart()
         if not path:
             return []
         if time.time() - self._at >= self.every_s:
             out = _run([path, "list", "--format", "json"], timeout=30)
             try:
-                self._list = json.loads(out.stdout) if out.returncode == 0 else []
+                self._list = json.loads(out.stdout) if out.returncode == 0 else None
             except ValueError:
-                self._list = []
+                self._list = None
             self._at = time.time()
         return self._list
 
@@ -132,14 +141,16 @@ class Inventory:
 
     def images(self):
         """{name: "darwin" or "linux"} for the VMs on this Mac a piece may clone."""
-        return {vm["Name"]: self.os_of(vm["Name"]) for vm in self.listing()
+        return {vm["Name"]: self.os_of(vm["Name"]) for vm in self.listing() or []
                 if vm.get("Source") == "local" and not vm["Name"].startswith(PREFIX)}
 
-    def running(self):
-        return [vm["Name"] for vm in self.listing() if vm.get("Running") and vm.get("Source") == "local"]
-
     def running_macos(self):
-        return sum(1 for name in self.running() if self.os_of(name) == "darwin")
+        """macOS VMs running on this Mac, whoever started them. Tart silent: counted as full."""
+        listing = self.listing()
+        if listing is None:
+            return MACOS_LIMIT
+        return sum(1 for vm in listing if vm.get("Running") and vm.get("Source") == "local"
+                   and self.os_of(vm["Name"]) == "darwin")
 
     def offer(self, slots, mine, mine_macos=0):
         """What to add to this Mac's offer. {} when it lends no VMs.
@@ -167,10 +178,9 @@ def sweep(agent, log=print):
         vms = json.loads(out.stdout) if out.returncode == 0 else []
     except ValueError:
         return []
-    mine = clone_name(agent, "")
     gone = []
     for vm in vms:
-        if vm["Name"].startswith(mine):
+        if is_my_clone(vm["Name"], agent):
             _run([path, "stop", "--timeout", "0", vm["Name"]], timeout=60)
             _run([path, "delete", vm["Name"]], timeout=120)
             gone.append(vm["Name"])
@@ -181,11 +191,21 @@ def sweep(agent, log=print):
 # --- the VM's own process -------------------------------------------------
 
 def vm_process(name):
-    """The id of the process running this clone (it holds the clone's disk open), or None."""
+    """The id of Apple's process running this clone, or None: of the processes holding the clone's disk open,
+    only com.apple.Virtualization.VirtualMachine (a backup or a search index may hold it too)."""
     disk = os.path.join(tart_home(), "vms", name, "disk.img")
+    if not os.path.exists(disk):
+        return None
     out = _run(["lsof", "-t", disk], timeout=15)
-    pids = [int(p) for p in out.stdout.split() if p.isdigit() and int(p) != os.getpid()]
-    return pids[0] if pids else None
+    pids = [p for p in out.stdout.split() if p.isdigit() and int(p) != os.getpid()]
+    if not pids:
+        return None
+    named = _run(["ps", "-o", "pid=,comm=", "-p", ",".join(pids)], timeout=15)
+    for line in named.stdout.splitlines():
+        pid, _, comm = line.strip().partition(" ")
+        if "com.apple.Virtualization.VirtualMachine" in comm:
+            return int(pid)
+    return None
 
 
 def alive(pid):
@@ -249,22 +269,35 @@ def make_box(base_box):
             signal_vm(self.vm_pid(), signal.SIGCONT)      # a frozen VM cannot be shut down
             super().terminate()
 
+        def setup_failed(self):
+            """Why the VM itself could not be made ready (another Mac may manage), or ""."""
+            try:
+                with open(self.spec_path[:-len(".vm.json")] + ".vm.failed") as f:
+                    return f.read().strip() or "the VM could not be made ready"
+            except OSError:
+                return ""
+
         def kill(self):
             super().kill()
+            if not os.path.isdir(os.path.join(tart_home(), "vms", self.name)):
+                return                                    # the driver cleaned up: nothing left to do
             pid = vm_process(self.name)                   # asked afresh: a written-down id may be reused by now
+            path = tart()
             if pid:                                       # the driver died before it could clean up
                 signal_vm(pid, signal.SIGCONT)
-                path = tart()
                 if path:
                     _run([path, "stop", "--timeout", "0", self.name], timeout=60)
-                if alive(pid):
+                if alive(pid) and vm_process(self.name) == pid:
                     signal_vm(pid, signal.SIGKILL)
-            path = tart()
             if path:
                 _run([path, "delete", self.name], timeout=120)
 
         def close(self):
             self.kill()
+            try:
+                os.unlink(self.spec_path[:-len(".vm.json")] + ".vm.failed")
+            except OSError:
+                pass
             for p in (self.spec_path, self.pid_path):
                 try:
                     os.unlink(p)
@@ -300,13 +333,22 @@ def _say(*words):
     print("[sparepool vm]", *words, flush=True)
 
 
+def _failed(spec_path, why):
+    """The VM itself could not be made ready: say so, and leave a mark so the agent hands the piece back
+    for another Mac rather than failing it (the exit code alone could be the command's own)."""
+    _say(why)
+    with open(spec_path[:-len(".vm.json")] + ".vm.failed", "w") as f:
+        f.write(why)
+    return SETUP_FAILED
+
+
 def drive(spec_path):
-    """Run one VM piece from start to end. Returns the command's exit code (97: the VM itself failed)."""
+    """Run one VM piece from start to end. Returns the command's exit code, or SETUP_FAILED with a mark
+    left beside the spec when the VM itself could not be made ready."""
     spec = json.load(open(spec_path))
     path, name = tart(), spec["name"]
     if not path:
-        _say("this Mac has no Tart; install it with `brew install cirruslabs/cli/tart`")
-        return 97
+        return _failed(spec_path, "this Mac has no Tart; install it with `brew install cirruslabs/cli/tart`")
     running = {"proc": None}
 
     def stop_everything(*_):
@@ -318,8 +360,8 @@ def drive(spec_path):
         _say("cloning %s" % spec["image"])
         done = _run(args, timeout=6 * 3600)                # a remote image may need pulling first
         if done.returncode != 0:
-            _say("could not clone %s: %s" % (spec["image"], (done.stderr or done.stdout).strip()[-500:]))
-            return 97
+            return _failed(spec_path, "could not clone %s: %s" % (
+                spec["image"], (done.stderr or done.stdout).strip()[-500:]))
         change = []
         if spec.get("cpu"):
             change += ["--cpu", str(int(spec["cpu"]))]
@@ -338,8 +380,7 @@ def drive(spec_path):
             time.sleep(1)
             pid = vm_process(name)
         if not pid:
-            _say("the VM did not start")
-            return 97
+            return _failed(spec_path, "the VM did not start")
         with open(spec_path[:-len(".vm.json")] + ".vm.pid", "w") as f:
             f.write(str(pid))
         if spec.get("background"):
@@ -348,14 +389,12 @@ def drive(spec_path):
         deadline = time.time() + BOOT_S
         while True:
             if running["proc"].poll() is not None:
-                _say("the VM stopped while booting")
-                return 97
+                return _failed(spec_path, "the VM stopped while booting")
             if _run([path, "exec", name, "true"], timeout=20).returncode == 0:
                 break
             if time.time() > deadline:
-                _say("the VM's guest agent did not answer in %d s (does the image have the Tart Guest Agent?)"
-                     % BOOT_S)
-                return 97
+                return _failed(spec_path, "the VM's guest agent did not answer in %d s (does the image have"
+                               " the Tart Guest Agent?)" % BOOT_S)
             time.sleep(3)
         os_name = Inventory().os_of(name)
         shell = "/bin/bash" if os_name == "linux" else "/bin/zsh"
@@ -364,6 +403,8 @@ def drive(spec_path):
         return subprocess.call([path, "exec", name, shell, "-lc", script], stdin=subprocess.DEVNULL)
     finally:
         proc = running["proc"]
+        if not path:
+            return SETUP_FAILED
         _run([path, "stop", "--timeout", "10", name], timeout=60)
         if proc and proc.poll() is None:
             proc.terminate()

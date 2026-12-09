@@ -142,5 +142,94 @@ class ResultsComeBack(unittest.TestCase):
         self.assertIn("403", str(refused.exception))
 
 
+class TheReviewsFindings(unittest.TestCase):
+    def test_guest_words_are_whole_words(self):
+        self.assertEqual(vm.guess_guest("ghcr.io/x/macos-tahoe-aarch64:latest"), "darwin")
+        self.assertEqual(vm.guess_guest("ghcr.io/x/macos-sequoia-xcode:16.4"), "darwin")
+        self.assertEqual(vm.guess_guest("ghcr.io/x/debian:bookworm"), "linux")
+
+    def test_an_agent_sweeps_only_its_own_clones(self):
+        self.assertTrue(vm.is_my_clone(vm.clone_name("mac", "1a2b3c4d-0"), "mac"))
+        self.assertFalse(vm.is_my_clone(vm.clone_name("mac-mini", "1a2b3c4d-0"), "mac"))
+        self.assertFalse(vm.is_my_clone("sparepool-mac-something-else", "mac"))
+
+    def test_a_tart_that_cannot_answer_offers_no_macos_room(self):
+        inv = vm.Inventory()
+        inv._list, inv._at = None, time.time() + 3600        # as if `tart list` had just failed
+        self.assertEqual(inv.running_macos(), vm.MACOS_LIMIT)
+
+    def test_results_unpack_only_plain_files_inside_the_folder(self):
+        import io
+        import tarfile
+        packed = tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False).name
+        with tarfile.open(packed, "w:gz") as tar:
+            for name, data in (("ok/report.txt", b"fine"), ("../escape.txt", b"no"), ("/abs.txt", b"no")):
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+            link = tarfile.TarInfo("link")
+            link.type, link.linkname = tarfile.SYMTYPE, "/etc/passwd"
+            tar.addfile(link)
+        folder = os.path.join(tempfile.mkdtemp(), "piece")
+        os.makedirs(folder)
+        with tarfile.open(packed) as tar:
+            skipped = cli._extract(tar, folder)
+        self.assertEqual(skipped, 3)                                        # ../, an absolute path and a link
+        self.assertEqual(os.listdir(folder), ["ok"])
+        self.assertFalse(os.path.exists(os.path.join(os.path.dirname(folder), "escape.txt")))
+        with open(os.path.join(folder, "ok", "report.txt")) as f:
+            self.assertEqual(f.read(), "fine")
+
+    def test_a_vm_job_may_not_run_a_setup_on_the_mac(self):
+        with self.assertRaises(ValueError):
+            Store().add_job("vm", [{"cmd": "true", "vm": {"image": "img"}}], setup="make deps")
+
+    def test_vm_work_is_never_sent_to_a_scheduler_that_would_run_it_bare(self):
+        from sparepool.client import Client
+
+        class OldScheduler(Client):
+            sent = []
+
+            def status(self):
+                return {"agents": []}                          # no "features": older than VM pieces
+
+            def call(self, path, body=None):
+                self.sent.append(path)
+                return {"job": "x"}
+
+        old = OldScheduler("http://127.0.0.1:1", "k")
+        with self.assertRaises(ValueError):
+            old.submit("vm", [{"cmd": "true", "vm": {"image": "img"}}])
+        self.assertEqual(old.sent, [])
+        self.assertEqual(old.submit("plain", [{"cmd": "true"}]), "x")
+
+
+class HostedResults(unittest.TestCase):
+    def test_results_only_for_a_running_piece_and_within_the_groups_share(self):
+        from sparepool.client import Client
+        from sparepool.scheduler import Hosted
+        pool = Pool(hosted=Hosted(results_mb=0.001))             # about 1 KB a group
+        self.addCleanup(pool.close)
+        group, owner_key = pool.store.add_group("g")
+        owner = Client(pool.client.url, owner_key)
+        job = owner.submit("one", [{"cmd": "true"}])
+        packed = tempfile.NamedTemporaryFile(delete=False)
+        packed.write(b"x" * 600)
+        packed.close()
+        with self.assertRaises(OSError) as waiting:
+            owner.put_result(job + "-0", packed.name)                # not running yet
+        self.assertIn("403", str(waiting.exception))
+        machine_key = pool.store.add_key("m1", "lend", group)
+        machine = Client(pool.client.url, machine_key)
+        self.assertTrue(machine.pull("m1", {"gb": 4, "cores": 2, "away": True}, MACHINE))
+        machine.put_result(job + "-0", packed.name)
+        machine.done("m1", job + "-0", "ok", exit_code=0, results=600)
+        job2 = owner.submit("two", [{"cmd": "true"}])
+        machine.pull("m1", {"gb": 4, "cores": 2, "away": True}, MACHINE)
+        with self.assertRaises(OSError) as full:
+            machine.put_result(job2 + "-0", packed.name)          # 600 + 600 bytes is past this group's share
+        self.assertIn("413", str(full.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -92,21 +92,37 @@ class Piece:
     def guest(self):
         return vm.guest_of(self.info) if self.is_vm() else None
 
+    def has_results(self):
+        try:
+            return bool(os.listdir(self.results))
+        except OSError:
+            return False
+
     def pack_results(self, limit_bytes):
-        """The results folder as a tar.gz: (path, bytes), (None, 0) when it is empty, or (None, why) when too big."""
-        if not os.listdir(self.results):
+        """The results folder as a tar.gz: (path, bytes), (None, 0) when it is empty, or (None, why) when too big.
+        The size is counted before anything is packed: a piece that wrote gigabytes costs no packing."""
+        if not self.has_results():
             return None, 0
+        size = 0
+        for folder, _, files in os.walk(self.results):
+            for name in files:
+                try:
+                    size += os.lstat(os.path.join(folder, name)).st_size
+                except OSError:
+                    pass
+        if size > limit_bytes:
+            return None, "it wrote %.0f MB of results, over this Mac's limit of %.0f MB (results_mb)" % (
+                size / 2**20, limit_bytes / 2**20)
         fd, path = tempfile.mkstemp(prefix="sparepool-results-", suffix=".tar.gz")
         os.close(fd)
-        with tarfile.open(path, "w:gz") as tar:
-            for name in sorted(os.listdir(self.results)):
-                tar.add(os.path.join(self.results, name), arcname=name)
-        size = os.path.getsize(path)
-        if size > limit_bytes:
+        try:
+            with tarfile.open(path, "w:gz") as tar:
+                for name in sorted(os.listdir(self.results)):
+                    tar.add(os.path.join(self.results, name), arcname=name)
+        except BaseException:
             os.unlink(path)
-            return None, "its results were %.0f MB packed, over this Mac's limit of %.0f MB (results_mb)" % (
-                size / 2**20, limit_bytes / 2**20)
-        return path, size
+            raise
+        return path, os.path.getsize(path)
 
     # --- watching -----------------------------------------------------
 

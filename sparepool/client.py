@@ -74,6 +74,9 @@ class Client:
                 self._conn = None
 
     def submit(self, name, pieces, bundle=None, setup=None):
+        if any(p.get("vm") for p in pieces) and "vm" not in self.status().get("features", []):
+            # An older scheduler would drop the VM and run the command on the lending Mac itself.
+            raise ValueError("this scheduler is older than VM pieces: update it before sending VM work")
         return self.call("/jobs", {"name": name, "pieces": pieces, "bundle": bundle, "setup": setup})["job"]
 
     # --- project packs: each on a connection of its own ----------------------

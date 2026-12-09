@@ -28,6 +28,7 @@ import time
 from . import capacity, policy, readings, runner, vm
 
 SETUP_GB = 4.0          # what a setup is assumed to need; it is stopped well past this
+VM_REST_S = 600.0       # no VM pieces for this long after one would not start here
 SETUP_LIMIT_S = 1800
 
 
@@ -44,8 +45,10 @@ class Agent:
         self.log = log or (lambda *a: print(time.strftime("%H:%M:%S"), *a, file=sys.stderr, flush=True))
         self.workspaces = workspaces  # where shipped projects are kept; None = this agent takes none
         self.vms = vm.Inventory()     # the Tart images on this Mac, and how many VMs run (vm_slots > 0 only)
+        self._no_vms_until = 0.0      # after a VM would not start here: offer none for a while
         self.pieces = []            # runner.Piece: the work, and any setup, running on this Mac now
         self.parked = []            # pieces taken from the scheduler whose project is not ready here yet
+        self.sending = []           # finished pieces whose results are on their way (each its own thread)
         self._outbox = []           # results the scheduler has not been told yet
         self._quiet_until = 0.0     # no new work before this time: the cool-down after giving room back
         self._halt = threading.Event()
@@ -87,30 +90,48 @@ class Agent:
     def _report(self, piece, outcome, exit_code=None, note=""):
         details = {"exit_code": exit_code, "output": piece.tail(), "peak_gb": round(piece.peak_gb, 2),
                    "seconds": round(piece.ran_s(), 1)}
-        if outcome in ("ok", "failed") and not piece.info.get("setup_for"):
-            note = self._send_results(piece, details, note)
+        if outcome in ("ok", "failed") and not piece.info.get("setup_for") and piece.has_results():
+            # Results go up in a thread of their own: the loop keeps beating (the piece stays ours meanwhile)
+            # and keeps giving room back. The scheduler hears "done" only once they are there.
+            self.pieces.remove(piece)
+            job = {"piece": piece, "outcome": outcome, "details": details, "note": note}
+            job["thread"] = threading.Thread(target=self._send_results, args=(job,), daemon=True)
+            job["thread"].start()
+            self.sending.append(job)
+            return
         self._drop(piece)
         self._tell(piece.info["id"], outcome, note, **details)
 
-    def _send_results(self, piece, details, note):
-        """Send back what the piece wrote to $SPAREPOOL_OUT, before saying it is done (after that, the
-        scheduler no longer counts it as this Mac's). Returns the note, with any trouble added."""
+    def _sent(self, wait_s=0.0):
+        """Report the pieces whose results have gone up (or could not)."""
+        for job in list(self.sending):
+            job["thread"].join(wait_s)
+            if job["thread"].is_alive():
+                continue
+            self.sending.remove(job)
+            job["piece"].cleanup()
+            self._tell(job["piece"].info["id"], job["outcome"], job["note"], **job["details"])
+
+    def _send_results(self, job):
+        """In its own thread: send back what the piece wrote to $SPAREPOOL_OUT, before it is reported done
+        (after that, the scheduler no longer counts it as this Mac's). Trouble goes into the note."""
+        piece, trouble = job["piece"], ""
         try:
             path, size = piece.pack_results(policy.settings["results_mb"] * 2**20)
         except OSError as e:
             path, size = None, "its results could not be packed (%s)" % e
         if isinstance(size, str):
-            return (note + "; " if note else "") + size
-        if not path:
-            return note
-        try:
-            self.client.put_result(piece.info["id"], path)
-            details["results"] = size
-        except OSError as e:
-            note = (note + "; " if note else "") + "its results could not be sent (%s)" % e
-        finally:
-            os.unlink(path)
-        return note
+            trouble = size
+        elif path:
+            try:
+                self.client.put_result(piece.info["id"], path)
+                job["details"]["results"] = size
+            except OSError as e:
+                trouble = "its results could not be sent (%s)" % e
+            finally:
+                os.unlink(path)
+        if trouble:
+            job["note"] = (job["note"] + "; " if job["note"] else "") + trouble
 
     # --- one look at the Mac ------------------------------------------
 
@@ -121,6 +142,7 @@ class Agent:
             self.log("settings:", changed)
         reading = self.meter.read()
         usage = runner.usage(self.pieces)
+        self._sent()
         self._flush()
         self._note_minute(reading, usage)
 
@@ -262,6 +284,11 @@ class Agent:
             else:
                 return
             return self._drop(p)
+        if code is not None and p.is_vm() and p.box.setup_failed():
+            # The VM could not be made ready here (no room for another macOS VM after all, a pull that
+            # failed): not the piece's fault, so it goes back for another Mac.
+            self._no_vms_until = time.time() + VM_REST_S
+            return self._report(p, "cut_off", note="this Mac could not start its VM: " + p.box.setup_failed())
         if code is not None:
             return self._report(p, "ok" if code == 0 else "failed", exit_code=code)
         if trouble:
@@ -280,6 +307,7 @@ class Agent:
         """One heartbeat for every piece this machine holds. A piece the scheduler no longer
         counts as ours (we were silent too long, and it went elsewhere) is ended here."""
         ids = [p.info["id"] for p in self.pieces if not p.info.get("setup_for")] + [i["id"] for i in self.parked]
+        ids += [job["piece"].info["id"] for job in self.sending]
         if not ids or time.time() < self._next_beat:
             return
         try:
@@ -348,7 +376,8 @@ class Agent:
         # A macOS VM counts against Apple's limit once it runs; until then (cloning, waiting) it is held here.
         booting = sum(1 for p in self.pieces if p.is_vm() and not p.box.vm_pid() and p.guest() == "darwin")
         booting += sum(1 for i in self.parked if i.get("vm") and vm.guest_of(i, self.vms) == "darwin")
-        offer.update(self.vms.offer(policy.settings["vm_slots"], mine, booting))
+        if time.time() >= self._no_vms_until:
+            offer.update(self.vms.offer(policy.settings["vm_slots"], mine, booting))
         got = False
         while len(self.pieces) < self.max_pieces:
             try:
@@ -416,3 +445,4 @@ class Agent:
     def shutdown(self):
         """Leaving: end everything and hand the pieces back so another machine can run them."""
         self._hand_back("the agent on this machine was stopped")
+        self._sent(wait_s=30.0)                   # results on their way: a moment to arrive

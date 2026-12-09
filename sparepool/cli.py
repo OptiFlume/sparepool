@@ -35,6 +35,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -103,6 +104,8 @@ def _client(url=None):
 
 
 def serve(a):
+    if a.plain and a.host not in ("127.0.0.1", "localhost", "::1"):
+        sys.exit("--plain sends keys unencrypted: only on 127.0.0.1, behind a proxy that holds the certificate.")
     if a.at_login or a.not_at_login:
         os.makedirs(HOME, mode=0o700, exist_ok=True)
         if a.not_at_login:
@@ -111,8 +114,8 @@ def serve(a):
             return
         _token(create=True)
         door.ensure_cert(HOME)
-        args = ["--host", a.host, "--port", str(a.port)] + (["--hosted"] if a.hosted else []) + (
-            ["--plain"] if a.plain else [])
+        args = ["--host", a.host, "--port", str(a.port), "--pack-mb", str(a.pack_mb)] + (
+            ["--hosted"] if a.hosted else []) + (["--plain"] if a.plain else [])
         path = login.install_scheduler(HOME, args)
         print("The scheduler runs now and from every login on (%s); its log is %s." % (path, _path("scheduler.log")))
         if a.host not in ("127.0.0.1", "localhost", "::1"):
@@ -514,25 +517,40 @@ def fetch_results(client, job, to):
         folder = os.path.join(to, p["id"])
         os.makedirs(folder, exist_ok=True)
         packed = os.path.join(folder, ".results.tar.gz")
-        if client.get_result(p["id"], packed):
-            with tarfile.open(packed) as tar:
-                _extract(tar, folder)
-            os.unlink(packed)
-            got += 1
+        try:
+            if client.get_result(p["id"], packed):
+                with tarfile.open(packed) as tar:
+                    skipped = _extract(tar, folder)
+                if skipped:
+                    print("  %s: left out %d entries that were not plain files inside its folder" % (p["id"], skipped))
+                got += 1
+        except (tarfile.TarError, OSError) as e:
+            print("  %s: its results could not be unpacked (%s)" % (p["id"], e))
+        finally:
+            if os.path.exists(packed):
+                os.unlink(packed)
     return got
 
 
 def _extract(tar, folder):
-    """Unpack results, keeping every file inside `folder`: no absolute paths, no .., no links or devices."""
-    if hasattr(tarfile, "data_filter"):
-        tar.extractall(folder, filter="data")
-        return
-    root = os.path.realpath(folder)
+    """Unpack results, writing only plain files and folders inside `folder`: nothing absolute, no .., no links,
+    no devices, no permissions from the archive. The same on every Python. Returns how many entries were left out."""
+    root, skipped = os.path.realpath(folder), 0
     for m in tar.getmembers():
-        target = os.path.realpath(os.path.join(folder, m.name))
-        if not (m.isfile() or m.isdir()) or not (target == root or target.startswith(root + os.sep)):
+        target = os.path.realpath(os.path.join(root, m.name))
+        if not (m.isfile() or m.isdir()) or not target.startswith(root + os.sep):
+            skipped += 1 if target != root else 0
             continue
-        tar.extract(m, folder)
+        if m.isdir():
+            os.makedirs(target, exist_ok=True)
+            continue
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        if os.path.islink(target):
+            os.unlink(target)
+        source = tar.extractfile(m)
+        with source, open(target, "wb") as f:
+            shutil.copyfileobj(source, f)
+    return skipped
 
 
 def results(a):
@@ -567,10 +585,10 @@ def submit(a):
                    "vm": vm_need} for c in cmds]
     if not pieces:
         sys.exit("Nothing to run: give --cmd once per piece, or a job file.")
-    if any(p.get("vm") for p in pieces) and "vm" not in client.status().get("features", []):
-        # An older scheduler would drop the VM and run the command on the lending Mac itself.
-        sys.exit("This scheduler is older than VM pieces: update it before sending --vm work.")
-    job = client.submit(name, pieces, bundle, setup)
+    try:
+        job = client.submit(name, pieces, bundle, setup)
+    except ValueError as e:
+        sys.exit(str(e))
     print(job)
     if a.wait:
         state, _ = _wait(client, job)
@@ -589,7 +607,7 @@ def run_pytest(a):
         sys.exit("No test files (test_*.py) under %s in %s." % (", ".join(a.paths or ["tests"]), cwd))
     seconds = pytest_adapter.seconds_from_junit(a.junit, cwd) if a.junit else {}
     seconds.update(pytest_adapter.recall(HOME, cwd))             # our own runs know better than an old report
-    pieces = pytest_adapter.pieces(cwd, a.python, files, seconds, a.target_s, a.need_gb or 1.0, a.cores or 1,
+    pieces = pytest_adapter.pieces(cwd, a.python, files, seconds, a.target_s, a.need_gb, a.cores,
                                    shlex.split(a.pytest_args), a.limit_s, _os_need(a.os), a.full_speed)
     bundle = None
     if a.ship:
