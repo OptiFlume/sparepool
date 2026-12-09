@@ -17,10 +17,56 @@ the address answers with a one-line Python error that says so. When a release ch
 `SPAREPOOL_SITE_ONLINE=1`; CI runs the same, so the Site check needs GitHub
 to be reachable.
 
-To publish a change, upload the files as one Worker named `sparepool-site`
-(`worker.js` as the main module, which imports `installer.mjs`; `index.html`
-as a text module), for example with Wrangler from this folder:
+## Accounts: sign in, connect a machine, my machines
 
-    npx wrangler deploy worker.js --name sparepool-site --compatibility-date 2026-12-01
+`account.mjs` serves `/signin`, `/connect` and `/machines`. People sign in with
+a six-digit code sent by email (Cloudflare Email Service, from
+`sign-in@sparepool.dev`) or with GitHub (the `sparepool` OAuth app of the
+OptiFlume organisation). There are no passwords and no user table: the
+session is a signed cookie holding `email:ADDRESS` or `github:ID`.
 
-The Worker's custom domain is `sparepool.dev`.
+A machine runs `sparepool login`, which shows a code; its owner types that
+code on `/connect`, sees the machine's name and where it asked from, and
+clicks Allow. The Worker asks the coordinator with its own site key
+(`/site/lookup`, `/site/allow`, `/site/machines`, `/site/forget`); the
+machine's key goes from the coordinator to the machine only. The link never
+carries the code, and the page warns when the machine is on another network,
+so a code someone else sends cannot quietly put their machine in your group.
+
+The coordinator makes each sign-in code, keeps only a salted hash, and
+counts every guess and every limit under its one lock (`/site/email-code`,
+`/site/email-check`): Workers KV cannot count tries, since a burst of
+guesses would each read the same count. A code lasts 10 minutes and five
+wrong tries end it; an address gets five codes an hour, a network twenty,
+and sixty guesses. Cookies are `__Host-` and each names what it is for.
+Tests: `node --test site/*.test.mjs` and `tests/test_connect.py`.
+
+To try it on one machine: a coordinator with a site key, the Worker under
+`wrangler dev` (it simulates email and writes each message under
+`.wrangler/tmp/email/`), and `sparepool login`. Use Chrome or Firefox:
+the sign-in cookies are `Secure`, which Safari refuses on http://localhost.
+
+    echo SOME-RANDOM-TEXT > /tmp/sp/site-token      # the coordinator's home
+    SPAREPOOL_HOME=/tmp/sp SPAREPOOL_CONNECT_URL=http://localhost:8787/connect \
+      sparepool serve --hosted --plain --port 7990
+    printf 'SITE_TOKEN=SOME-RANDOM-TEXT\nSESSION_KEY=OTHER-TEXT\nCOORDINATOR=http://127.0.0.1:7990\n' > site/.dev.vars
+    (cd site && npx wrangler dev)
+    SPAREPOOL_HOME=/tmp/m sparepool login --at http://127.0.0.1:7990 --no-login
+
+## Publishing
+
+`wrangler.jsonc` holds the Worker (`sparepool-site`, custom domain
+`sparepool.dev`, no workers.dev address), its email binding and its public
+settings. Three
+secrets are set once and never kept here:
+
+    npx wrangler secret put SITE_TOKEN            # the same text as the coordinator's site-token file
+    npx wrangler secret put SESSION_KEY           # any long random text; changing it signs everyone out
+    npx wrangler secret put GITHUB_CLIENT_SECRET  # from the OAuth app's page on GitHub
+
+Then, from this folder:
+
+    npx wrangler deploy
+
+Until `SESSION_KEY` and `SITE_TOKEN` are set the account pages say accounts are not open yet;
+until `GITHUB_CLIENT_SECRET` is set only the email code is offered.

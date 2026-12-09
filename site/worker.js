@@ -1,6 +1,8 @@
 // sparepool.dev: the project's website, one page, served by a Cloudflare Worker.
-// The coordinator is elsewhere (pool.sparepool.dev); this Worker never sees a key.
+// The coordinator is elsewhere (pool.sparepool.dev); this Worker never sees a machine's key.
+// Signing in and connecting machines: account.mjs.
 import page from "./index.html";
+import { account, isAccountPath } from "./account.mjs";
 import { installer } from "./installer.mjs";
 
 const HEADERS = {
@@ -13,8 +15,11 @@ const HEADERS = {
 };
 
 export default {
-  async fetch(request) {
+  async fetch(request, env) {
     const url = new URL(request.url);
+    if (isAccountPath(url.pathname)) {
+      return account(request, env);
+    }
     if (url.pathname === "/" || url.pathname === "/index.html") {
       return new Response(request.method === "HEAD" ? null : page, { headers: HEADERS });
     }

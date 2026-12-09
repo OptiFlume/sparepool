@@ -1,5 +1,8 @@
 """The commands.
 
+Your own machines, with an account on sparepool.dev:
+    sparepool login                  sign in in the browser; this machine joins your group and lends
+
 A group on a hosted coordinator (no scheduler of your own, no account):
     sparepool create NAME [--at URL] make a group (on pool.sparepool.dev by default); this machine joins it
     sparepool invite NAME [--send]   a join code for another machine of yours
@@ -43,6 +46,7 @@ import sys
 import tarfile
 import time
 import urllib.error
+import webbrowser
 
 from . import __version__, capacity, door, login, policy, readings, selftest, ship
 from .adapters import pytest as pytest_adapter
@@ -129,7 +133,13 @@ def serve(a):
     if a.plain and a.host not in ("127.0.0.1", "localhost", "::1"):
         sys.exit("--plain sends keys unencrypted: only on 127.0.0.1, behind a proxy that holds the certificate.")
     store = Store(_path("pool.db"), bundles=_path("bundles"))
-    hosted = Hosted(behind_proxy=a.plain, pack_mb=a.pack_mb) if a.hosted else None
+    site_token = None
+    if os.path.exists(_path("site-token")):
+        with open(_path("site-token")) as f:
+            site_token = f.read().strip() or None
+    hosted = Hosted(behind_proxy=a.plain, pack_mb=a.pack_mb, site_token=site_token,
+                    connect_url=os.environ.get("SPAREPOOL_CONNECT_URL", "https://sparepool.dev/connect")) \
+        if a.hosted else None
     server = make_server(store, a.host, a.port, token, ssl_context=None if a.plain else door.server_context(HOME),
                          hosted=hosted)
     print("scheduler on %s://%s:%d  (owner's key in %s)" % ("http" if a.plain else "https", a.host, a.port,
@@ -226,8 +236,9 @@ def _this_machine():
     return name[:63]
 
 
-def _start(url, name, key, verify, no_login, group=None):
-    """Write down the pool this machine is in, say hello, and start the agent at login, watching only."""
+def _start(url, name, key, verify, no_login, group=None, lending=False):
+    """Write down the pool this machine is in, say hello, and start the agent at login, watching only
+    (with lending, _join_extras then says it lends, so nothing here says it takes no work)."""
     _write_secret(_path("key"), key)
     joined = {"scheduler": url, "name": name, "verify": verify}
     if group:
@@ -242,8 +253,9 @@ def _start(url, name, key, verify, no_login, group=None):
     if no_login:
         print("Start it with: sparepool agent")
     else:
-        print("Starts at login, watching only: %s" % login.install(HOME))
-    print("It takes no work yet. `sparepool lend` lets it; `sparepool pause` stops it; `sparepool leave` removes it.")
+        print("Starts at login%s: %s" % ("" if lending else ", watching only", login.install(HOME)))
+    if not lending:
+        print("It takes no work yet. `sparepool lend` lets it; `sparepool pause` stops it; `sparepool leave` removes it.")
 
 
 def _already_in_a_pool(replace):
@@ -262,9 +274,57 @@ def create(a):
         os.unlink(_path("scheduler.pem"))                 # a hosted coordinator has a public certificate
     print("Made the group %s at %s. Its owner's key is in %s: whoever holds it owns the group."
           % (a.name, url, _path("key")))
-    _start(url, a.name_here or _this_machine(), made["key"], "ca", a.no_login, made["group"])
+    _start(url, a.name_here or _this_machine(), made["key"], "ca", a.no_login, made["group"], getattr(a, "lend", False))
     _join_extras(a)
     print("Bring in another machine: sparepool invite NAME")
+
+
+def sign_in(a):
+    """`sparepool login`: connect this machine to your account in the browser. No code to carry."""
+    url = (a.at or os.environ.get("SPAREPOOL_COORDINATOR") or COORDINATOR).rstrip("/")
+    _already_in_a_pool(a.replace)
+    client = Client(url, "")
+    try:
+        wait = client.call("/connect", {"machine": a.name_here or _this_machine(), "os": sys.platform})
+    except urllib.error.HTTPError as e:
+        sys.exit("Cannot connect: the coordinator refused (%s)." % _why(e))
+    except OSError as e:
+        sys.exit("Cannot reach %s (%s). Is this machine online?" % (url, e))
+    print("To connect this machine, open\n\n    %s\n\nsign in, and enter this code:\n\n    %s\n\n"
+          "Only enter a code this machine shows you: never one someone sent you." % (wait["url"], wait["code"]),
+          flush=True)
+    if not a.no_browser:
+        try:
+            webbrowser.open(wait["url"])
+        except Exception:                                   # no browser here: the address above is enough
+            pass
+    deadline = time.time() + wait.get("expires_in", 600)
+    try:
+        while True:
+            time.sleep(max(1, wait.get("interval", 3)))
+            try:
+                answer = client.call("/connect/poll", {"secret": wait["secret"]})
+            except urllib.error.HTTPError as e:
+                if e.code == 410:
+                    sys.exit("The code ran out before this machine was allowed. Run `sparepool login` again.")
+                if e.code != 429 and e.code < 500:            # 5xx: the coordinator is restarting; keep waiting
+                    sys.exit("Cannot connect: %s" % _why(e))
+                answer = {"waiting": True}
+            except OSError:
+                answer = {"waiting": True}                  # a moment offline: keep waiting
+            if not answer.get("waiting"):
+                break
+            if time.time() > deadline:
+                sys.exit("The code ran out before this machine was allowed. Run `sparepool login` again.")
+    except KeyboardInterrupt:
+        sys.exit("\nStopped waiting; nothing was changed on this machine.")
+    os.makedirs(HOME, mode=0o700, exist_ok=True)
+    if os.path.exists(_path("scheduler.pem")):
+        os.unlink(_path("scheduler.pem"))                   # a hosted coordinator has a public certificate
+    print("Connected: this machine is %s, in the group of %s." % (answer["name"], answer.get("account") or "your account"))
+    a.lend = not a.watch
+    _start(url, answer["name"], answer["key"], "ca", a.no_login, answer["group"], a.lend)
+    _join_extras(a)
 
 
 def new_invite(name, send=False, url=None):
@@ -371,7 +431,7 @@ def join(a):
     elif os.path.exists(_path("scheduler.pem")):
         os.unlink(_path("scheduler.pem"))                 # a hosted coordinator: its public certificate is checked
     try:
-        _start(code["u"], code["n"], code["k"], "pin" if code["f"] else "ca", a.no_login)
+        _start(code["u"], code["n"], code["k"], "pin" if code["f"] else "ca", a.no_login, lending=getattr(a, "lend", False))
     except urllib.error.HTTPError as e:
         sys.exit("Cannot join: the coordinator refused (%s)." % _why(e))
     print("Joined %s as %s: the door and the key work." % (code["u"], code["n"]))
@@ -819,6 +879,16 @@ def main(argv=None):
     p = sub.add_parser("forget", help="take a machine out of the pool: its key and its place in the list")
     p.add_argument("name")
     p.set_defaults(run=forget)
+
+    p = sub.add_parser("login", help="connect this machine to your account: sign in in the browser, no code to carry")
+    p.add_argument("--at", help="the coordinator's address (default: $SPAREPOOL_COORDINATOR, else %s)" % COORDINATOR)
+    p.add_argument("--name-here", help="this machine's name in your group (default: its host name)")
+    p.add_argument("--replace", action="store_true", help="leave the pool this machine is in for your group")
+    p.add_argument("--no-login", action="store_true", help="do not start at login; run `sparepool agent` by hand")
+    p.add_argument("--watch", action="store_true", help="only report what it could lend; lend later with `sparepool lend`")
+    p.add_argument("--no-browser", action="store_true", help="only print the page to open")
+    p.add_argument("--vm-slots", type=int, help="let this Mac run up to N VM pieces at once (needs Tart; at most 2)")
+    p.set_defaults(run=sign_in)
 
     p = sub.add_parser("join", help="join a pool with the code its owner gave you")
     p.add_argument("code")
