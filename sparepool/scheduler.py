@@ -505,10 +505,10 @@ class Store:
                 return True
             if outcome == "cut_off":
                 outcome, note = "failed", "cut off %d times; no Mac kept room for it" % (rows[0]["cut_offs"] + 1)
+            # `results` is what the machine says it sent; the scheduler keeps its own count (kept_results).
             self._db.execute(
-                "update pieces set state=?, exit_code=?, seconds=?, peak_gb=?, output=?, note=?, results=? where id=?",
-                ("ok" if outcome == "ok" else "failed", exit_code, seconds, peak_gb, output, note,
-                 int(results) if results else None, piece_id))
+                "update pieces set state=?, exit_code=?, seconds=?, peak_gb=?, output=?, note=? where id=?",
+                ("ok" if outcome == "ok" else "failed", exit_code, seconds, peak_gb, output, note, piece_id))
             return True
 
     # --- results: what a piece wrote to $SPAREPOOL_OUT ----------------------
@@ -524,6 +524,11 @@ class Store:
         with self._lock:
             return bool(self._db.execute("select 1 from pieces where id=? and agent=? and state='running'",
                                          (piece_id, agent)).fetchone())
+
+    def kept_results(self, piece_id, size):
+        """The scheduler took this many bytes of results for a piece (its own count, not the machine's)."""
+        with self._change():
+            self._db.execute("update pieces set results=? where id=?", (int(size), piece_id))
 
     def results_bytes(self, group):
         """Bytes of results this group's pieces sent back in the last week (what the scheduler still keeps)."""
@@ -991,6 +996,7 @@ class Door:
             os.unlink(tmp.name)
             return False
         os.replace(tmp.name, target)
+        self.store.kept_results(piece, length)
         self.store.prune_results()
         await self._reply(writer, 200, {"kept": length}, keep)
         return True

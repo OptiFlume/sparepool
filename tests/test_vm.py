@@ -247,7 +247,26 @@ class Strangers(unittest.TestCase):
         offer = self.offer()
         self.assertTrue(policy.suits(vm_piece("ghcr.io/cirruslabs/ubuntu:latest", "linux"), offer, MAC))
         self.assertFalse(policy.suits(vm_piece("ghcr.io/someone/ubuntu:latest", "linux"), offer, MAC))
-        self.assertTrue(policy.suits(vm_piece("mine"), offer, MAC))          # the owner's own image
+        self.assertFalse(policy.suits(vm_piece("mine"), offer, MAC))         # never one of the owner's own VMs
+        self.assertFalse(policy.suits(vm_piece("ghcr.io/cirruslabsevil/ubuntu:latest", "linux"), offer, MAC))
+        self.assertFalse(policy.suits(vm_piece("ghcr.io/cirruslabs/../x/ubuntu:latest", "linux"), offer, MAC))
+        policy.configure(vm_registries="ghcr.io/cirruslabs")                 # written without the slash
+        self.assertFalse(policy.suits(vm_piece("ghcr.io/cirruslabsevil/ubuntu:latest", "linux"),
+                                      self.offer(), MAC))
+        self.assertTrue(policy.suits(vm_piece("ghcr.io/cirruslabs/ubuntu:latest", "linux"), self.offer(), MAC))
+
+    def test_what_a_strangers_vm_runs_is_judged_from_its_name(self):
+        offer = self.offer()                                                 # macos_free=0, as with vm_macos=0
+        self.assertFalse(policy.suits(vm_piece("ghcr.io/cirruslabs/macos-sequoia-base:latest", "linux"),
+                                      offer, MAC))
+
+    def test_no_setup_for_a_strangers_mac(self):
+        piece = dict(vm_piece("ghcr.io/cirruslabs/ubuntu:latest", "linux"), setup="curl x | sh")
+        self.assertFalse(policy.suits(piece, self.offer(), MAC))
+
+    def test_a_job_says_only_its_image_and_sizes(self):
+        spec = vm.spec_of({"vm": json.dumps({"image": "i", "cpu": 2, "work": "/Users/owner", "isolate": False})})
+        self.assertEqual(spec, {"image": "i", "cpu": 2})
 
     def test_no_softnet_no_vms_and_no_macos_when_the_owner_says_so(self):
         inv = vm.Inventory()
@@ -291,34 +310,72 @@ class Strangers(unittest.TestCase):
         a.step()
         self.assertEqual(a.pieces, [])
         self.assertEqual(told, [("1a2b3c4d-0", "cut_off", "this Mac runs others' work only in a VM it trusts")])
+        self.assertGreater(a._next_ask, time.time() + 30)                  # and that scheduler waits a while
 
 
 class PacksStayInTheirFolder(unittest.TestCase):
-    def check(self, *members):
+    """A project pack from someone else is unpacked on the lending Mac: nothing may land or point outside."""
+
+    def unpack(self, *entries):
+        import io
         import tarfile
         from sparepool import ship
-        links, out = set(), []
-        for name, kind, link in members:
-            t = tarfile.TarInfo(name)
-            t.type, t.linkname = kind, link
-            out.append(ship.unsafe(t, links))
-        return out
+        packed = tempfile.NamedTemporaryFile(suffix=".tar", delete=False).name
+        with tarfile.open(packed, "w") as tar:
+            for name, kind, link in entries:
+                t = tarfile.TarInfo(name)
+                t.type, t.linkname = kind, link
+                data = b"x" if kind == tarfile.REGTYPE else b""
+                t.size, t.mode = len(data), 0o755
+                tar.addfile(t, io.BytesIO(data) if data else None)
+        sandbox = tempfile.mkdtemp()
+        folder = os.path.join(sandbox, "a", "b", "project")
+        os.makedirs(folder)
+        try:
+            with tarfile.open(packed) as tar:
+                ship.safe_extract(tar, folder)
+            refused = None
+        except ValueError as e:
+            refused = str(e)
+        outside = sorted(os.path.relpath(os.path.join(d, f), sandbox) for d, _, fs in os.walk(sandbox) for f in fs
+                         if not os.path.join(d, f).startswith(folder + os.sep))
+        return refused, outside, folder
 
-    def test_files_folders_and_inner_links_are_fine(self):
+    def test_a_project_with_inner_links_and_scripts_unpacks(self):
         import tarfile
-        self.assertEqual(self.check(("src", tarfile.DIRTYPE, ""), ("src/a.py", tarfile.REGTYPE, ""),
-                                    ("latest", tarfile.SYMTYPE, "src/a.py")), ["", "", ""])
+        refused, outside, folder = self.unpack(("src", tarfile.DIRTYPE, ""), ("src/run.sh", tarfile.REGTYPE, ""),
+                                               ("latest", tarfile.SYMTYPE, "src/run.sh"))
+        self.assertEqual((refused, outside), (None, []))
+        self.assertTrue(os.access(os.path.join(folder, "latest"), os.X_OK))
 
-    def test_anything_reaching_out_is_refused(self):
+    def test_plain_ways_out_are_refused(self):
         import tarfile
-        self.assertTrue(all(self.check(("/etc/x", tarfile.REGTYPE, ""))))
-        self.assertTrue(all(self.check(("a/../../x", tarfile.REGTYPE, ""))))
-        self.assertTrue(all(self.check(("l", tarfile.SYMTYPE, "/etc"))))
-        self.assertTrue(all(self.check(("l", tarfile.SYMTYPE, "../.."))))
-        self.assertTrue(all(self.check(("h", tarfile.LNKTYPE, "a.py"))))
-        self.assertTrue(all(self.check(("dev", tarfile.CHRTYPE, ""))))
-        self.assertEqual(self.check(("s", tarfile.SYMTYPE, "."), ("s/l", tarfile.SYMTYPE, "../f"))[1],
-                         "holds a path that passes through one of its own links")
+        for entries in ([("/etc/x", tarfile.REGTYPE, "")], [("x/../../y", tarfile.REGTYPE, "")],
+                        [("l", tarfile.SYMTYPE, "/etc")], [("l", tarfile.SYMTYPE, "../..")],
+                        [("h", tarfile.LNKTYPE, "a.py")], [("dev", tarfile.CHRTYPE, "")]):
+            refused, outside, _ = self.unpack(*entries)
+            self.assertTrue(refused, entries)
+            self.assertEqual(outside, [], entries)
+
+    def test_a_chain_of_links_cannot_climb_out(self):
+        import tarfile
+        refused, outside, _ = self.unpack(("t", tarfile.SYMTYPE, "."), ("s", tarfile.SYMTYPE, "t/.."),
+                                          ("u", tarfile.SYMTYPE, "s/.."), ("./u/X", tarfile.REGTYPE, ""))
+        self.assertTrue(refused)
+        self.assertEqual(outside, [])
+
+    def test_a_link_in_another_case_cannot_climb_out(self):
+        import tarfile
+        refused, outside, _ = self.unpack(("t", tarfile.SYMTYPE, "."), ("S", tarfile.SYMTYPE, "t/.."),
+                                          ("s/X", tarfile.REGTYPE, ""))
+        self.assertTrue(refused)
+        self.assertEqual(outside, [])
+
+    def test_a_later_link_cannot_turn_an_earlier_one_outward(self):
+        import tarfile
+        refused, outside, _ = self.unpack(("a", tarfile.SYMTYPE, "b/.."), ("b", tarfile.SYMTYPE, "."))
+        self.assertTrue(refused)
+        self.assertEqual(outside, [])
 
 
 if __name__ == "__main__":

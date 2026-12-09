@@ -11,6 +11,7 @@ the change up within seconds. Settings belong to the Mac they are set on.
 """
 import json
 import os
+import re
 
 DEFAULTS = {
     "cache_share": 0.5,       # share of the file cache counted as lendable
@@ -254,6 +255,30 @@ def should_yield(reading, running):
 
 # --- which piece goes where (scheduler side) -----------------------------
 
+LINUX_WORDS = {"ubuntu", "debian", "fedora", "linux", "alpine", "archlinux", "rocky", "rockylinux", "almalinux"}
+
+
+def guess_guest(image):
+    """darwin or linux: what a registry image runs, from its name's whole words. Unsure means darwin,
+    the side of Apple's two-VM limit that never lets a third macOS VM start."""
+    words = set(re.split(r"[^a-z0-9]+", image.lower().rsplit("/", 1)[-1].split("@")[0]))
+    return "linux" if words & LINUX_WORDS else "darwin"
+
+
+def trusted_image(image, registries):
+    """Is this registry image under one of these places? Compared a whole segment at a time, so
+    ghcr.io/cirruslabs never matches ghcr.io/cirruslabsevil, and nothing with . or .. segments passes."""
+    segments = image.split("@")[0].split("/")
+    segments[-1] = segments[-1].split(":")[0]
+    if len(segments) < 2 or any(s in ("", ".", "..") for s in segments):
+        return False
+    for place in registries:
+        want = [s for s in place.strip().split("/") if s]
+        if want and segments[:len(want)] == want and len(segments) > len(want):
+            return True
+    return False
+
+
 def strangers_offer():
     """What this Mac adds to its offer when it lends to people it does not know: {} otherwise."""
     if not settings["only_vm"]:
@@ -269,19 +294,23 @@ def suits(piece, offer, machine):
         return False
     if piece.get("full_speed") and not offer.get("away"):
         return False
-    if offer.get("only_vm") and not piece.get("vm"):
-        return False                       # this Mac runs others' work only inside a VM
+    if offer.get("only_vm") and (not piece.get("vm") or piece.get("setup")):
+        return False                       # others' work only inside a VM, and no setup on the Mac itself
     if piece.get("vm"):
         spec = json.loads(piece["vm"]) if isinstance(piece["vm"], str) else piece["vm"]
         if offer.get("vm_slots", 0) < 1:
             return False
         image, local = spec.get("image", ""), offer.get("vm_images") or {}
-        if "/" not in image and image not in local:
-            return False                   # a local image only where it is; a registry image anywhere
-        if "/" in image and offer.get("vm_registries") is not None and not any(
-                image.startswith(r) for r in offer["vm_registries"]):
-            return False                   # a stranger's image only from the places this Mac's owner trusts
-        guest = local.get(image) or spec.get("guest") or "darwin"
+        if offer.get("only_vm"):
+            # A stranger's image: only from a registry this Mac's owner trusts, never one of the owner's own
+            # VMs, and what it runs is judged from its name, not from what the job says.
+            if not trusted_image(image, offer.get("vm_registries") or ()):
+                return False
+            guest = guess_guest(image)
+        else:
+            if "/" not in image and image not in local:
+                return False               # a local image only where it is; a registry image anywhere
+            guest = local.get(image) or spec.get("guest") or "darwin"
         if guest == "darwin" and offer.get("macos_free", 0) < 1:
             return False                   # Apple's licence: at most two macOS VMs on one Mac
     return piece["need_gb"] <= offer["gb"] and piece["need_cores"] <= offer["cores"]

@@ -78,8 +78,10 @@ class Piece:
             spec = dict(vm.spec_of(info))
             spec.setdefault("memory_gb", info.get("need_gb"))      # the VM is as big as the piece asked for
             spec.setdefault("cpu", info.get("need_cores"))
-            if info.get("isolate"):
+            if info.get("isolate"):               # others' work: off this home's network, Linux only if so set
                 spec["isolate"] = True
+                spec.pop("insecure", None)
+                spec["linux_only"] = bool(info.get("linux_only"))
             self.box = vm.make_box(need().Box)(dict(info, vm=spec), work=info.get("work"), out=self.results,
                                                agent=agent, background=background, log_to=self._out)
         else:

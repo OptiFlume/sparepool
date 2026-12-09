@@ -75,11 +75,12 @@ def _run(args, timeout=60):
 
 
 def spec_of(piece):
-    """The VM a piece asks for, as a dict, or None. The scheduler keeps it as JSON text."""
+    """The VM a piece asks for, as a dict of SPEC_KEYS only, or None. The scheduler keeps it as JSON text."""
     vm = piece.get("vm")
     if not vm:
         return None
-    return json.loads(vm) if isinstance(vm, str) else vm
+    spec = json.loads(vm) if isinstance(vm, str) else vm
+    return {k: spec[k] for k in SPEC_KEYS if k in spec}
 
 
 def is_remote(image):
@@ -87,15 +88,13 @@ def is_remote(image):
     return "/" in image
 
 
-LINUX_WORDS = {"ubuntu", "debian", "fedora", "linux", "alpine", "archlinux", "rocky", "rockylinux", "almalinux"}
 SETUP_FAILED = 97                # the driver's exit code when the VM itself could not be made ready
+SPEC_KEYS = ("image", "cpu", "memory_gb", "guest", "insecure")   # all a job may say about its VM
 
 
 def guess_guest(image):
-    """darwin or linux: what a registry image runs, from its name's whole words. Unsure means darwin,
-    the side of Apple's two-VM limit that never lets a third macOS VM start."""
-    words = set(re.split(r"[^a-z0-9]+", image.lower().rsplit("/", 1)[-1].split("@")[0]))
-    return "linux" if words & LINUX_WORDS else "darwin"
+    from .policy import guess_guest as guess
+    return guess(image)
 
 
 def guest_of(piece, inventory=None):
@@ -416,6 +415,9 @@ def drive(spec_path):
                                " the Tart Guest Agent?)" % BOOT_S)
             time.sleep(3)
         os_name = Inventory().os_of(name)
+        if spec.get("linux_only") and os_name != "linux":
+            return _failed(spec_path, "this Mac runs only Linux VMs for others' work, and %s is %s"
+                           % (spec["image"], os_name))
         shell = "/bin/bash" if os_name == "linux" else "/bin/zsh"
         script = guest_script(os_name, bool(spec.get("work")), spec.get("cwd") or "", spec["cmd"])
         _say("running")

@@ -339,13 +339,15 @@ class Agent:
 
     def _start(self, info, away):
         env = None
+        # Where the VM's project comes from, and how it is fenced in, are this Mac's to say, never the scheduler's.
+        info = {k: v for k, v in info.items() if k not in ("work", "vm_cwd", "isolate", "linux_only")}
         if info.get("bundle"):                    # run inside this Mac's copy of the project
             folder = self.workspaces.path(info["bundle"])
             if info.get("vm"):                    # the VM gets the copy, read-only, and runs in its own copy of it
                 info = dict(info, work=folder, vm_cwd=info.get("cwd") or "")
             info = dict(info, cwd=os.path.join(folder, info.get("cwd") or ""))
         if info.get("vm") and policy.settings["only_vm"]:
-            info = dict(info, isolate=True)       # cut off from this home's network
+            info = dict(info, isolate=True, linux_only=not policy.settings["vm_macos"])
         if info.get("bundle") or info.get("setup_for"):
             env = self.workspaces.env()           # pieces and setups alike are told where the lasting cache is
         self.pieces.append(runner.Piece(info, background=not (away or info.get("full_speed")), env=env,
@@ -363,6 +365,9 @@ class Agent:
             if state == "ready":
                 self.parked.remove(info)
                 self._start(info, away)
+            elif state == "fetched" and policy.settings["only_vm"]:
+                self.parked.remove(info)                        # never a setup on this Mac for others' work
+                self._tell(info["id"], "cut_off", "this Mac runs no setup for others' work")
             elif state == "fetched" and not any(p.info.get("setup_for") == project for p in self.pieces):
                 room = policy.offer(reading, self.machine, views)
                 if room["gb"] >= 1 and room["cores"] >= 1:
@@ -383,6 +388,8 @@ class Agent:
             offer.update(self.vms.offer(policy.settings["vm_slots"], mine, booting,
                                         isolate=bool(policy.settings["only_vm"]),
                                         macos=bool(policy.settings["vm_macos"])))
+            if policy.settings["only_vm"]:
+                offer.pop("vm_images", None)      # the owner's own VMs are not for strangers, nor their names
         got = False
         while len(self.pieces) < self.max_pieces:
             try:
@@ -399,9 +406,11 @@ class Agent:
             got, self._ask_wait, self._next_ask = True, 0.0, 0.0
             if offer.get("only_vm") and not policy.suits(info, dict(offer, gb=1e9, cores=10**6, away=True),
                                                          self.machine):
-                # The scheduler is not trusted to keep this Mac's rule: it is checked here again.
+                # The scheduler is not trusted to keep this Mac's rule: it is checked here again, and a
+                # scheduler that breaks it is not asked again for a while.
                 self._tell(info["id"], "cut_off", "this Mac runs others' work only in a VM it trusts")
-                continue
+                self._next_ask = time.time() + self.ask_max_s
+                return
             if info.get("bundle"):
                 if not self.workspaces:
                     self._tell(info["id"], "failed", "the agent on this Mac keeps no project copies")
