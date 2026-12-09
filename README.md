@@ -1,13 +1,31 @@
 # sparepool
 
-Run small pieces of work on the spare capacity of machines you and your
-household own, and give that capacity back the moment its owner needs it.
+The machines you already own, doing the work you pay vendors for, from first
+test to after deploy.
 
 Made by [OptiFlume](https://optiflume.ai/?utm_source=sparepool&utm_medium=readme).
 
-A computer in daily use is idle most of the minute. sparepool measures what is
-spare, sends it work that fits, and gets out of the way when its owner comes
-back. A **scheduler** holds the work. Every machine that lends room runs an
+More and more software is written with AI agents, and writing it got fast.
+Building, testing, evals, security checks and monitoring still take hours and
+vendor bills. sparepool runs that work on the spare room of the Macs and PCs
+you already have, and gives the room back the moment their owner needs it.
+
+**Recipes for each stage**, with commands that run today and what each
+replaces at the vendor's list price: [build](docs/recipes/build.md),
+[test](docs/recipes/test.md), [AI evals on local models](docs/recipes/evals.md),
+[security](docs/recipes/security.md), [launch](docs/recipes/launch.md),
+[after deploy](docs/recipes/after-deploy.md). The costs side by side:
+[docs/recipes](docs/recipes/README.md).
+
+There are two kinds of pool:
+
+- **Friends pool**: you and people you trust. It runs any work. This is
+  sparepool today.
+- **Public pool**: strangers. Coming, and it starts narrow: only a built-in
+  menu of checks (HTTP, TLS, DNS), against targets the sender has proven it
+  owns.
+
+A **scheduler** holds the work. Every machine that lends room runs an
 **agent**. A job is a list of shell commands, and each command is a
 **piece**. Machines that lend can be Macs or Windows PCs, at home or anywhere
 else.
@@ -95,12 +113,19 @@ login moves onto the new code and restarts.
 
 ## Status
 
-Early. sparepool is for **machines you trust**: your own, and machines of
-people in your household who have agreed.
+Early. Today sparepool is a **friends pool**: your own machines, and machines
+of people you trust who have agreed.
 
 - A piece is an ordinary shell command, run as the machine's user. It can read
   anything that user can. Only lend a machine whose owner has agreed, and only
   run work you wrote.
+- **The public pool is coming, not open.** It will start with built-in checks
+  only (HTTP, TLS, DNS) of targets the sender has proven it owns. A stranger's
+  machine can see everything sent to it, so your code and your secrets never
+  go there. What is built is the lending Mac's side: a stricter mode for
+  lending to senders you do not know, inside throwaway VMs (see
+  [Lending to strangers](#lending-to-strangers)), for a pool that you or
+  someone you know runs.
 - Every machine has **its own key**, and there are two kinds (see below). A
   lending machine's key cannot give the group work or see who else is in it.
 - Every connection is encrypted:
@@ -308,7 +333,10 @@ sparepool submit --vm ghcr.io/cirruslabs/macos-sequoia-base:latest --ship --cwd 
 
 A pool can hold machines and senders you do not know. A Mac that joins one with
 `--strangers` follows stricter rules, kept by the Mac itself (it checks every
-piece again, whatever the scheduler sends):
+piece again, whatever the scheduler sends). This mode is built, for a pool that
+you or someone you know runs; it is not a public pool, and none is open. When
+the public pool opens, it starts with the built-in check menu only (see
+[Status](#status)).
 
 ```sh
 sparepool join CODE --strangers --lend
@@ -489,7 +517,8 @@ runs `sparepool selftest` and the whole suite on macOS and on Windows.
   `python -m pytest ...`. `--os` keeps a piece to one system.
 - For an open pool of machines you do not know: each piece run on more than
   one machine with the results compared, and a record of which machines can be
-  trusted. (Lending to strangers safely is built: see above.)
+  trusted. (The lending Mac's side of lending to strangers is built: see
+  above. No public pool is open yet.)
 
 ## Licence
 

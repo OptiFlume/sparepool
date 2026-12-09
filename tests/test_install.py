@@ -65,5 +65,49 @@ class Installer(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(out, "escaped.txt")))
 
 
+class LatestRelease(unittest.TestCase):
+    """Which release the installer picks: a tag, and never the main branch."""
+
+    def setUp(self):
+        sys.path.insert(0, ROOT)
+        self.addCleanup(sys.path.remove, ROOT)
+        import install
+        self.install = install
+
+    def github(self, api=None, page=None):
+        """A stand-in for urlopen: `api` is the API's JSON body, `page` the URL the release page lands on;
+        None for either means that request fails."""
+        class Answer(io.BytesIO):
+            def __init__(self, body, url):
+                super().__init__(body)
+                self.url = url
+
+            def geturl(self):
+                return self.url
+
+        def open_url(url, timeout):
+            if url.startswith("https://api.github.com/") and api is not None:
+                return Answer(api.encode(), url)
+            if url.endswith("/releases/latest") and url.startswith("https://github.com/") and page is not None:
+                return Answer(b"<html>", page)
+            raise OSError("HTTP Error 403: rate limit exceeded")
+        return open_url
+
+    def test_the_api_names_the_release(self):
+        self.assertEqual(self.install.latest_release(self.github(api='{"tag_name": "v0.3.1"}')), "v0.3.1")
+
+    def test_when_the_api_refuses_the_release_page_names_it(self):
+        page = "https://github.com/OptiFlume/sparepool/releases/tag/v0.3.1"
+        self.assertEqual(self.install.latest_release(self.github(page=page)), "v0.3.1")
+        self.assertEqual(self.install.latest_release(self.github(api='{"tag_name": "main"}', page=page)), "v0.3.1")
+
+    def test_never_main_when_github_cannot_say(self):
+        for github in (self.github(), self.github(api="not json"),
+                       self.github(page="https://github.com/OptiFlume/sparepool/releases")):
+            with self.assertRaises(SystemExit) as stop:
+                self.install.latest_release(github)
+            self.assertIn("SPAREPOOL_REF=", str(stop.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
