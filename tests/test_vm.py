@@ -313,6 +313,66 @@ class Strangers(unittest.TestCase):
         self.assertGreater(a._next_ask, time.time() + 30)                  # and that scheduler waits a while
 
 
+class TheThirdReviewsFindings(unittest.TestCase):
+    def setUp(self):
+        policy.reset()
+        self.addCleanup(policy.reset)
+
+    def test_a_strangers_vm_is_told_to_stay_off_the_home_network(self):
+        """What reaches the driver keeps this Mac's own fields: they must not be filtered away again."""
+        from sparepool import runner
+        captured = {}
+
+        class FakeBox:
+            def __init__(self, info, spec, work, out, agent, background=True, log_to=None):
+                captured["spec"] = vm.driver_spec(spec, "c", info["cmd"], work, out, "", background)
+
+        real = vm.make_box
+        self.addCleanup(setattr, vm, "make_box", real)
+        vm.make_box = lambda base: FakeBox
+        info = {"id": "1a2b3c4d-0", "cmd": "true", "need_gb": 2, "need_cores": 1, "isolate": True,
+                "linux_only": True, "vm": json.dumps({"image": "ghcr.io/cirruslabs/ubuntu:latest", "work": "/x"})}
+        p = runner.Piece(info, agent="m")
+        self.addCleanup(lambda: __import__("shutil").rmtree(p.results, ignore_errors=True))
+        spec = captured["spec"]
+        self.assertTrue(spec["isolate"] and spec["linux_only"])
+        self.assertIn("--net-softnet", vm.run_args("tart", spec, "c"))
+        self.assertIsNone(spec["work"])                       # the job's own "work" never reached it
+
+    def test_a_pack_name_that_is_not_a_sha_never_becomes_a_path(self):
+        from sparepool.workspace import Workspaces
+        ws = Workspaces(tempfile.mkdtemp(), None)
+        for bad in ("../..", "../../Documents", "A" * 64, "0" * 63):
+            with self.assertRaises(ValueError):
+                ws.path(bad)
+        self.assertTrue(ws.path("0" * 64).startswith(ws.root))
+
+    def test_the_agent_refuses_a_piece_with_such_a_pack(self):
+        told = []
+
+        class LyingScheduler:
+            left = [{"id": "1a2b3c4d-0", "cmd": "true", "need_gb": 1, "need_cores": 1, "bundle": "../.."}]
+
+            def pull(self, agent, offer, machine=None, take=True, readings=None):
+                return self.left.pop() if self.left else None
+
+            def beats(self, agent, ids, readings=None):
+                return ids
+
+            def done(self, agent, piece_id, outcome, **details):
+                told.append((outcome, details.get("note")))
+                return True
+
+        from sparepool.workspace import Workspaces
+        policy.configure(cool_down_s=0)
+        a = Agent(LyingScheduler(), name="m", meter=ScriptedMeter(), machine=MACHINE, log=lambda *a: None,
+                  yield_rule=simple_rule, workspaces=Workspaces(tempfile.mkdtemp(), None))
+        self.addCleanup(a.shutdown)
+        a.step()
+        self.assertEqual((a.pieces, a.parked), ([], []))
+        self.assertEqual(told, [("failed", "its project pack is not named by a sha256")])
+
+
 class PacksStayInTheirFolder(unittest.TestCase):
     """A project pack from someone else is unpacked on the lending Mac: nothing may land or point outside."""
 

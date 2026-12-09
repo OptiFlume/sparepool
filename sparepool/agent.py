@@ -26,6 +26,7 @@ import threading
 import time
 
 from . import capacity, policy, readings, runner, vm
+from .workspace import is_sha
 
 SETUP_GB = 4.0          # what a setup is assumed to need; it is stopped well past this
 VM_REST_S = 600.0       # no VM pieces for this long after one would not start here
@@ -414,6 +415,10 @@ class Agent:
             if info.get("bundle"):
                 if not self.workspaces:
                     self._tell(info["id"], "failed", "the agent on this Mac keeps no project copies")
+                    return
+                if not is_sha(info["bundle"]):    # a pack name that is not a sha256 could lead out of the copies
+                    self._tell(info["id"], "failed", "its project pack is not named by a sha256")
+                    self._next_ask = time.time() + self.ask_max_s
                     return
                 if self.workspaces.state(info["bundle"]) != "ready":
                     self.parked.append(info)      # take no more until this project is ready here

@@ -236,15 +236,21 @@ def signal_vm(pid, sig):
 
 # --- the box: what runner.Piece holds -------------------------------------
 
+def driver_spec(spec, name, cmd, work, out, cwd, background):
+    """What the driver is told: the VM as this Mac decided it, and where everything is."""
+    return dict(spec, name=name, cmd=cmd, work=work, out=out, cwd=cwd, background=background)
+
+
 def make_box(base_box):
     """A Box class for VM pieces, built on this system's own Box (hosts/), so freezing and priority
     reach the driver and the VM alike."""
 
     class Box(base_box):
-        def __init__(self, info, work, out, agent, background=True, log_to=None, python=None):
+        def __init__(self, info, spec, work, out, agent, background=True, log_to=None, python=None):
+            """`spec` is the VM as this Mac decided it: the job's fields (spec_of) plus this Mac's own
+            (isolate, linux_only). It is written as given, never filtered again."""
             self.name = clone_name(agent, info["id"])
-            spec = dict(spec_of(info), name=self.name, cmd=info["cmd"], work=work, out=out,
-                        cwd=info.get("vm_cwd") or "", background=background)
+            spec = driver_spec(spec, self.name, info["cmd"], work, out, info.get("vm_cwd") or "", background)
             self.spec_path = os.path.join(out + ".vm.json")
             with open(self.spec_path, "w") as f:
                 json.dump(spec, f)
