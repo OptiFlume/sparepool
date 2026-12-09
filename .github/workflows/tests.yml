@@ -64,6 +64,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - run: node --test site/installer.test.mjs
+      - run: node --test site/
         env:
           SPAREPOOL_SITE_ONLINE: "1"

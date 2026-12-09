@@ -236,8 +236,9 @@ def _this_machine():
     return name[:63]
 
 
-def _start(url, name, key, verify, no_login, group=None):
-    """Write down the pool this machine is in, say hello, and start the agent at login, watching only."""
+def _start(url, name, key, verify, no_login, group=None, lending=False):
+    """Write down the pool this machine is in, say hello, and start the agent at login, watching only
+    (with lending, _join_extras then says it lends, so nothing here says it takes no work)."""
     _write_secret(_path("key"), key)
     joined = {"scheduler": url, "name": name, "verify": verify}
     if group:
@@ -252,8 +253,9 @@ def _start(url, name, key, verify, no_login, group=None):
     if no_login:
         print("Start it with: sparepool agent")
     else:
-        print("Starts at login, watching only: %s" % login.install(HOME))
-    print("It takes no work yet. `sparepool lend` lets it; `sparepool pause` stops it; `sparepool leave` removes it.")
+        print("Starts at login%s: %s" % ("" if lending else ", watching only", login.install(HOME)))
+    if not lending:
+        print("It takes no work yet. `sparepool lend` lets it; `sparepool pause` stops it; `sparepool leave` removes it.")
 
 
 def _already_in_a_pool(replace):
@@ -272,7 +274,7 @@ def create(a):
         os.unlink(_path("scheduler.pem"))                 # a hosted coordinator has a public certificate
     print("Made the group %s at %s. Its owner's key is in %s: whoever holds it owns the group."
           % (a.name, url, _path("key")))
-    _start(url, a.name_here or _this_machine(), made["key"], "ca", a.no_login, made["group"])
+    _start(url, a.name_here or _this_machine(), made["key"], "ca", a.no_login, made["group"], getattr(a, "lend", False))
     _join_extras(a)
     print("Bring in another machine: sparepool invite NAME")
 
@@ -320,8 +322,8 @@ def sign_in(a):
     if os.path.exists(_path("scheduler.pem")):
         os.unlink(_path("scheduler.pem"))                   # a hosted coordinator has a public certificate
     print("Connected: this machine is %s, in the group of %s." % (answer["name"], answer.get("account") or "your account"))
-    _start(url, answer["name"], answer["key"], "ca", a.no_login, answer["group"])
     a.lend = not a.watch
+    _start(url, answer["name"], answer["key"], "ca", a.no_login, answer["group"], a.lend)
     _join_extras(a)
 
 
@@ -429,7 +431,7 @@ def join(a):
     elif os.path.exists(_path("scheduler.pem")):
         os.unlink(_path("scheduler.pem"))                 # a hosted coordinator: its public certificate is checked
     try:
-        _start(code["u"], code["n"], code["k"], "pin" if code["f"] else "ca", a.no_login)
+        _start(code["u"], code["n"], code["k"], "pin" if code["f"] else "ca", a.no_login, lending=getattr(a, "lend", False))
     except urllib.error.HTTPError as e:
         sys.exit("Cannot join: the coordinator refused (%s)." % _why(e))
     print("Joined %s as %s: the door and the key work." % (code["u"], code["n"]))

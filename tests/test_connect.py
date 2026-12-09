@@ -180,6 +180,7 @@ class LoginCommand(unittest.TestCase):
         self.assertEqual(run.returncode, 0, said + out)
         self.assertIn("Connected: this machine is kitchen-air, in the group of @octo.", out)
         self.assertIn("Lending now", out)
+        self.assertNotIn("takes no work yet", out)                       # it does: nothing says otherwise
         joined = json.loads(read(os.path.join(home, "join.json")))
         self.assertEqual((joined["scheduler"], joined["name"], joined["verify"]), (pool.client.url, "kitchen-air", "ca"))
         self.assertEqual(read(os.path.join(home, "mode")).strip(), "lend")

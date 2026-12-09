@@ -1,0 +1,19 @@
+// sparepool.dev: deploy from this folder with `npx wrangler deploy` (see README.md).
+// Secrets, set once with `npx wrangler secret put NAME` and never kept in this repo:
+//   SITE_TOKEN            the coordinator's site key (its ~/.sparepool-coordinator/site-token)
+//   SESSION_KEY           signs the sign-in cookies; changing it signs everyone out
+//   GITHUB_CLIENT_SECRET  the "sparepool" OAuth app of the OptiFlume organisation
+{
+  "name": "sparepool-site",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "rules": [{ "type": "Text", "globs": ["**/*.html"], "fallthrough": true }],
+  "routes": [{ "pattern": "sparepool.dev", "custom_domain": true }],
+  "kv_namespaces": [{ "binding": "ACCOUNTS", "id": "0c5cc19de9bf4226b17d6fff7b8ec941" }],
+  "send_email": [{ "name": "EMAIL", "allowed_sender_addresses": ["sign-in@sparepool.dev"] }],
+  "vars": {
+    "COORDINATOR": "https://pool.sparepool.dev",
+    "GITHUB_CLIENT_ID": "Ov23ctNUrLQSNowafelO",
+    "MAIL_FROM": "sign-in@sparepool.dev"
+  }
+}
