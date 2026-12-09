@@ -236,6 +236,12 @@ def signal_vm(pid, sig):
 
 # --- the box: what runner.Piece holds -------------------------------------
 
+def cloned_mark(spec_path):
+    """Written by the driver once its own `tart clone` succeeded: only then may it, or the agent, stop
+    and delete a VM of that name."""
+    return spec_path[:-len(".vm.json")] + ".vm.cloned"
+
+
 def driver_spec(spec, name, cmd, work, out, cwd, background):
     """What the driver is told: the VM as this Mac decided it, and where everything is."""
     return dict(spec, name=name, cmd=cmd, work=work, out=out, cwd=cwd, background=background)
@@ -295,6 +301,8 @@ def make_box(base_box):
 
         def kill(self):
             super().kill()
+            if not os.path.exists(cloned_mark(self.spec_path)):
+                return                                    # this piece never made a clone: touch nothing
             if not os.path.isdir(os.path.join(tart_home(), "vms", self.name)):
                 return                                    # the driver cleaned up: nothing left to do
             pid = vm_process(self.name)                   # asked afresh: a written-down id may be reused by now
@@ -310,6 +318,10 @@ def make_box(base_box):
 
         def close(self):
             self.kill()
+            try:
+                os.unlink(cloned_mark(self.spec_path))
+            except OSError:
+                pass
             try:
                 os.unlink(self.spec_path[:-len(".vm.json")] + ".vm.failed")
             except OSError:
@@ -377,7 +389,7 @@ def drive(spec_path):
     path, name = tart(), spec["name"]
     if not path:
         return _failed(spec_path, "this Mac has no Tart; install it with `brew install cirruslabs/cli/tart`")
-    running = {"proc": None}
+    running, cloned = {"proc": None}, False
 
     def stop_everything(*_):
         raise SystemExit(143)
@@ -390,6 +402,13 @@ def drive(spec_path):
         if done.returncode != 0:
             return _failed(spec_path, "could not clone %s: %s" % (
                 spec["image"], (done.stderr or done.stdout).strip()[-500:]))
+        cloned = True                                     # from here on this clone is ours to stop and delete
+        with open(cloned_mark(spec_path), "w") as f:
+            f.write(name)
+        os_name = Inventory().os_of(name)                 # asked of Tart before the VM ever boots
+        if spec.get("linux_only") and os_name != "linux":
+            return _failed(spec_path, "this Mac runs only Linux VMs for others' work, and %s is %s"
+                           % (spec["image"], os_name))
         change = []
         if spec.get("cpu"):
             change += ["--cpu", str(int(spec["cpu"]))]
@@ -420,26 +439,21 @@ def drive(spec_path):
                 return _failed(spec_path, "the VM's guest agent did not answer in %d s (does the image have"
                                " the Tart Guest Agent?)" % BOOT_S)
             time.sleep(3)
-        os_name = Inventory().os_of(name)
-        if spec.get("linux_only") and os_name != "linux":
-            return _failed(spec_path, "this Mac runs only Linux VMs for others' work, and %s is %s"
-                           % (spec["image"], os_name))
         shell = "/bin/bash" if os_name == "linux" else "/bin/zsh"
         script = guest_script(os_name, bool(spec.get("work")), spec.get("cwd") or "", spec["cmd"])
         _say("running")
         return subprocess.call([path, "exec", name, shell, "-lc", script], stdin=subprocess.DEVNULL)
     finally:
         proc = running["proc"]
-        if not path:
-            return SETUP_FAILED
-        _run([path, "stop", "--timeout", "10", name], timeout=60)
         if proc and proc.poll() is None:
             proc.terminate()
             try:
                 proc.wait(10)
             except subprocess.TimeoutExpired:
                 proc.kill()
-        _run([path, "delete", name], timeout=120)
+        if cloned:                                        # never a VM of that name this driver did not make
+            _run([path, "stop", "--timeout", "10", name], timeout=60)
+            _run([path, "delete", name], timeout=120)
 
 
 def main(argv=None):

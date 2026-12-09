@@ -268,6 +268,10 @@ class Agent:
             return "used more memory than it asked for"
         if p.info.get("limit_s") and p.ran_s() > p.info["limit_s"]:
             return "ran past its time limit of %d s" % p.info["limit_s"]     # a hung piece must not hold its slot
+        if hasattr(p, "results_bytes") and time.time() >= getattr(p, "results_seen_at", 0):
+            p.results_seen_at = time.time() + 10      # results fill this Mac's disk while it runs: looked at often
+            if p.results_bytes() > policy.settings["results_mb"] * 2**20:
+                return "wrote more than this Mac's limit of %d MB of results" % policy.settings["results_mb"]
         return ""
 
     def _check(self, p, usage):
@@ -405,6 +409,13 @@ class Agent:
                     self._next_ask = time.time() + self._ask_wait
                 return
             got, self._ask_wait, self._next_ask = True, 0.0, 0.0
+            held = {p.info["id"] for p in self.pieces} | {i["id"] for i in self.parked}
+            if not policy.is_piece_id(info.get("id")) or info["id"] in held:
+                # An id names this piece's files and VM: one in another form, or one this Mac already runs,
+                # could reach something else. Not answered (it may not even be sayable); asked again later.
+                self.log("refused a piece with the id %r from the scheduler" % (info.get("id"),))
+                self._next_ask = time.time() + self.ask_max_s
+                return
             if offer.get("only_vm") and not policy.suits(info, dict(offer, gb=1e9, cores=10**6, away=True),
                                                          self.machine):
                 # The scheduler is not trusted to keep this Mac's rule: it is checked here again, and a

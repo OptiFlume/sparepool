@@ -375,6 +375,97 @@ class TheThirdReviewsFindings(unittest.TestCase):
         self.assertEqual(told, [("failed", "its project pack is not named by a sha256")])
 
 
+class TheFourthReviewsFindings(unittest.TestCase):
+    def setUp(self):
+        policy.reset()
+        self.addCleanup(policy.reset)
+
+    def fake_tart(self, os_name="linux", clone_ok=True):
+        """A tart that records what it is asked, so the driver can run without VMs."""
+        folder = tempfile.mkdtemp()
+        log = os.path.join(folder, "calls")
+        script = os.path.join(folder, "tart")
+        with open(script, "w") as f:
+            f.write("#!/bin/sh\necho \"$@\" >> %s\n" % log
+                    + 'case "$1" in\n'
+                    + '  clone) exit %d;;\n' % (0 if clone_ok else 1)
+                    + '  get) echo \'{"OS": "%s"}\';;\n' % os_name
+                    + '  run) sleep 30;;\n'
+                    + "esac\nexit 0\n")
+        os.chmod(script, 0o755)
+        real = vm.tart
+        self.addCleanup(setattr, vm, "tart", real)
+        vm.tart = lambda: script
+        return log
+
+    def drive(self, **spec):
+        out = tempfile.mkdtemp()
+        path = out + ".vm.json"
+        with open(path, "w") as f:
+            json.dump(dict({"name": "sparepool-m-1a2b3c4d-0", "image": "ghcr.io/cirruslabs/ubuntu:latest",
+                            "cmd": "true", "out": out}, **spec), f)
+        return vm.drive(path), path
+
+    def calls(self, log):
+        return [line.split()[0] for line in open(log)] if os.path.exists(log) else []
+
+    def test_a_clone_that_failed_touches_no_vm_of_that_name(self):
+        log = self.fake_tart(clone_ok=False)
+        code, path = self.drive()
+        self.assertEqual(code, vm.SETUP_FAILED)
+        self.assertEqual(self.calls(log), ["clone"])          # no stop, no delete of someone else's VM
+        self.assertFalse(os.path.exists(vm.cloned_mark(path)))
+
+    def test_a_macos_clone_never_boots_on_a_linux_only_mac(self):
+        log = self.fake_tart(os_name="darwin")
+        code, path = self.drive(linux_only=True)
+        self.assertEqual(code, vm.SETUP_FAILED)
+        self.assertNotIn("run", self.calls(log))              # refused before it booted
+        self.assertEqual(self.calls(log)[-2:], ["stop", "delete"])   # and its own clone is cleaned up
+        self.assertIn("only Linux", open(path[:-len(".vm.json")] + ".vm.failed").read())
+
+    def test_the_tag_does_not_say_what_an_image_runs(self):
+        self.assertEqual(policy.guess_guest("ghcr.io/cirruslabs/macos-sequoia-base:linux"), "darwin")
+        self.assertEqual(policy.guess_guest("ghcr.io/cirruslabs/ubuntu:latest"), "linux")
+
+    def test_only_scheduler_shaped_piece_ids(self):
+        for good in ("1a2b3c4d-0", "deadbeef-1234567"):
+            self.assertTrue(policy.is_piece_id(good), good)
+        for bad in ("mini-abcdef12-1", "../../Library/LaunchAgents", "1A2B3C4D-0", "1a2b3c4d-0/x", None, 7):
+            self.assertFalse(policy.is_piece_id(bad), bad)
+
+    def test_the_vm_is_as_big_as_the_mac_agreed(self):
+        from sparepool import runner
+        captured = {}
+
+        class FakeBox:
+            def __init__(self, info, spec, **kw):
+                captured.update(spec)
+
+        real = vm.make_box
+        self.addCleanup(setattr, vm, "make_box", real)
+        vm.make_box = lambda base: FakeBox
+        info = {"id": "1a2b3c4d-0", "cmd": "true", "need_gb": 1, "need_cores": 1,
+                "vm": json.dumps({"image": "i", "cpu": 64, "memory_gb": 64})}
+        p = runner.Piece(info, agent="m")
+        self.addCleanup(lambda: __import__("shutil").rmtree(p.results, ignore_errors=True))
+        self.assertEqual((captured["cpu"], captured["memory_gb"]), (1, 1))
+
+    def test_results_unpack_to_a_limit(self):
+        import io
+        import tarfile
+        from sparepool import cli
+        packed = io.BytesIO()
+        with tarfile.open(fileobj=packed, mode="w:gz") as tar:
+            data = b"\0" * (3 << 20)
+            t = tarfile.TarInfo("big")
+            t.size = len(data)
+            tar.addfile(t, io.BytesIO(data))
+        packed.seek(0)
+        with tarfile.open(fileobj=packed) as tar, self.assertRaises(OSError):
+            cli._extract(tar, tempfile.mkdtemp(), limit=1 << 20)
+
+
 class PacksStayInTheirFolder(unittest.TestCase):
     """A project pack from someone else is unpacked on the lending Mac: nothing may land or point outside."""
 

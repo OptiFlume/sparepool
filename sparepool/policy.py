@@ -261,8 +261,15 @@ LINUX_WORDS = {"ubuntu", "debian", "fedora", "linux", "alpine", "archlinux", "ro
 def guess_guest(image):
     """darwin or linux: what a registry image runs, from its name's whole words. Unsure means darwin,
     the side of Apple's two-VM limit that never lets a third macOS VM start."""
-    words = set(re.split(r"[^a-z0-9]+", image.lower().rsplit("/", 1)[-1].split("@")[0]))
+    repository = image.lower().rsplit("/", 1)[-1].split("@")[0].split(":")[0]     # the tag says nothing
+    words = set(re.split(r"[^a-z0-9]+", repository))
     return "linux" if words & LINUX_WORDS else "darwin"
+
+
+def is_piece_id(value):
+    """A piece id as the scheduler makes them: its job's 8 hex digits, a dash, its number. Anything else
+    from a scheduler is refused before it names a file, a folder or a VM."""
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{8}-[0-9]{1,7}", value) is not None
 
 
 def trusted_image(image, registries):

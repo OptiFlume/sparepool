@@ -523,6 +523,9 @@ def fetch_results(client, job, to):
     for p in job["pieces"]:
         if not p.get("results"):
             continue
+        if not policy.is_piece_id(p.get("id")):           # it names a folder here: never ../ or a path
+            print("  left out a piece with the id %r" % (p.get("id"),))
+            continue
         folder = os.path.join(to, p["id"])
         os.makedirs(folder, exist_ok=True)
         packed = os.path.join(folder, ".results.tar.gz")
@@ -541,10 +544,15 @@ def fetch_results(client, job, to):
     return got
 
 
-def _extract(tar, folder):
+RESULTS_UNPACK_MAX = 4 * 2**30        # a lender's results unpack to at most this: no gzip bombs
+
+
+def _extract(tar, folder, limit=None):
     """Unpack results, writing only plain files and folders inside `folder`: nothing absolute, no .., no links,
     no devices, no permissions from the archive. The same on every Python. Returns how many entries were left out."""
     root, skipped = os.path.realpath(folder), 0
+    limit = RESULTS_UNPACK_MAX if limit is None else limit
+    left = limit
     for m in tar.getmembers():
         target = os.path.realpath(os.path.join(root, m.name))
         if not (m.isfile() or m.isdir()) or not target.startswith(root + os.sep):
@@ -558,7 +566,14 @@ def _extract(tar, folder):
             os.unlink(target)
         source = tar.extractfile(m)
         with source, open(target, "wb") as f:
-            shutil.copyfileobj(source, f)
+            while True:
+                chunk = source.read(1 << 20)
+                if not chunk:
+                    break
+                left -= len(chunk)
+                if left < 0:
+                    raise OSError("the results unpack to more than %d MB" % (limit // 2**20))
+                f.write(chunk)
     return skipped
 
 

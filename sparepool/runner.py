@@ -76,8 +76,11 @@ class Piece:
         self.results = tempfile.mkdtemp(prefix="sparepool-results-")
         if self.is_vm():
             spec = dict(vm.spec_of(info))
-            spec.setdefault("memory_gb", info.get("need_gb"))      # the VM is as big as the piece asked for
-            spec.setdefault("cpu", info.get("need_cores"))
+            # The VM is exactly as big as what this Mac agreed to: the piece's need, never more.
+            if info.get("need_gb"):
+                spec["memory_gb"] = info["need_gb"]
+            if info.get("need_cores"):
+                spec["cpu"] = info["need_cores"]
             if info.get("isolate"):               # others' work: off this home's network, Linux only if so set
                 spec["isolate"] = True
                 spec.pop("insecure", None)
@@ -95,6 +98,17 @@ class Piece:
 
     def guest(self):
         return vm.guest_of(self.info) if self.is_vm() else None
+
+    def results_bytes(self):
+        """What the piece has written to its results folder so far."""
+        total = 0
+        for here, _, files in os.walk(self.results):
+            for name in files:
+                try:
+                    total += os.lstat(os.path.join(here, name)).st_size
+                except OSError:
+                    pass
+        return total
 
     def has_results(self):
         try:
