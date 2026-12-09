@@ -94,7 +94,9 @@ create table if not exists connects (
   hash text primary key,         -- sha256 of the secret the machine waits with; the secret is not kept
   user_code text unique,         -- what the person checks in the browser, e.g. KXQR-7JMD
   machine text, os text, created real,
-  account text, name text);      -- who allowed it, and its name in their group; null until allowed
+  address text,                  -- where the machine asked from, so the website can show it before Allow
+  account text, name text,       -- who allowed it, and its name in their group; null until allowed
+  label text);                   -- how the website shows that person: an email address or @login
 create table if not exists packs (sha text, grp text, primary key (sha, grp)) without rowid;
                                  -- which hosted group sent which pack: a group sees only its own
 """
@@ -307,12 +309,16 @@ class Store:
         if not re.fullmatch(NAME, name or ""):
             raise ValueError("a group's name is letters, digits, dots, dashes and underscores, e.g. our-macs")
         with self._change():
-            while True:
-                group = "g" + secrets.token_hex(5)
-                if not self._db.execute("select 1 from groups where id=?", (group,)).fetchone():
-                    break
-            self._db.execute("insert into groups (id, name, created) values (?,?,?)", (group, name, time.time()))
+            group = self._group_row(name)
         return group, self.add_key("owner", "send", group)
+
+    def _group_row(self, name):
+        while True:
+            group = "g" + secrets.token_hex(5)
+            if not self._db.execute("select 1 from groups where id=?", (group,)).fetchone():
+                break
+        self._db.execute("insert into groups (id, name, created) values (?,?,?)", (group, name, time.time()))
+        return group
 
     def group(self, group):
         """{"id", "name", "created", "limits"} of a hosted group, or None. The home pool has no row."""
@@ -355,9 +361,9 @@ class Store:
     # the website, checks the code and allows it (connect_allow): the machine then gets a key in that
     # person's group. The website never sees a key, and the coordinator keeps only its hash, as for any key.
 
-    def connect_start(self, machine, system=""):
+    def connect_start(self, machine, system="", address=""):
         """A new wait: (secret for the machine, short code for its owner). Both last CONNECT_S."""
-        if not re.fullmatch(NAME, machine or ""):
+        if not isinstance(machine, str) or not re.fullmatch(NAME, machine):
             raise ValueError("a machine's name is letters, digits, dots, dashes and underscores")
         secret, now = secrets.token_urlsafe(32), time.time()
         with self._change():
@@ -367,45 +373,61 @@ class Store:
                 code = code[:4] + "-" + code[4:]
                 if not self._db.execute("select 1 from connects where user_code=?", (code,)).fetchone():
                     break
-            self._db.execute("insert into connects (hash, user_code, machine, os, created) values (?,?,?,?,?)",
-                             (_hash(secret), code, machine, str(system or "")[:20], now))
+            self._db.execute("insert into connects (hash, user_code, machine, os, created, address)"
+                             " values (?,?,?,?,?,?)", (_hash(secret), code, machine, str(system or "")[:20], now,
+                                                       str(address or "")[:64]))
         return secret, code
 
     def _waiting(self, user_code):
+        """The fresh wait with this code, however it was typed: kxqr7jmd, KXQR 7JMD, KXQR-7JMD."""
+        letters = re.sub(r"[^A-Z0-9]", "", user_code.upper()) if isinstance(user_code, str) else ""
         rows = self._rows("select * from connects where user_code=? and created >= ?",
-                          (str(user_code or "").strip().upper(), time.time() - CONNECT_S))
+                          (letters[:4] + "-" + letters[4:], time.time() - CONNECT_S)) if len(letters) == 8 else []
         return rows[0] if rows else None
 
     def connect_lookup(self, user_code):
-        """{"machine", "os", "created", "allowed"} of a machine waiting with this code, or None."""
+        """{"machine", "os", "created", "address", "allowed"} of a machine waiting with this code, or None.
+        The website shows where it asked from, so a person can tell a code someone else sent them."""
         with self._lock:
             row = self._waiting(user_code)
         return row and {"machine": row["machine"], "os": row["os"], "created": row["created"],
-                        "allowed": row["account"] is not None}
+                        "address": row["address"], "allowed": row["account"] is not None}
+
+    @staticmethod
+    def _account(account):
+        if not isinstance(account, str) or not re.fullmatch(ACCOUNT, account):
+            raise ValueError("an account is email:ADDRESS or github:ID")
+        return account.lower() if account.startswith("email:") else account
 
     def account_group(self, account, make=False):
         """The group of this person's own machines; with make, made the first time they connect one."""
-        if not re.fullmatch(ACCOUNT, account or ""):
-            raise ValueError("an account is email:ADDRESS or github:ID")
+        account = self._account(account)
         with self._lock:
             row = self._db.execute("select grp from accounts where account=?", (account,)).fetchone()
             if row or not make:
                 return row[0] if row else None
-            group, _ = self.add_group("my-machines")
-            self.remove_key("owner", group)               # nobody holds it: each machine gets a key of its own
-            self._db.execute("insert into accounts (account, grp, created) values (?,?,?)", (account, group, time.time()))
+            with self._change():                           # the group and its account land together
+                group = self._group_row("my-machines")     # no owner key: each machine gets a key of its own
+                self._db.execute("insert into accounts (account, grp, created) values (?,?,?)",
+                                 (account, group, time.time()))
             return group
 
-    def connect_allow(self, user_code, account):
+    def connect_allow(self, user_code, account, label=None):
         """The person signed in as `account` allows the machine waiting with this code.
-        Returns {"group", "name"}: the name it will have in their group. Raises ValueError if no machine waits."""
+        Returns {"group", "name"}: the name it will have in their group. Raises ValueError if no machine
+        waits with that code, or Full if their group has no room for another machine."""
+        account = self._account(account)
         with self._lock:
             row = self._waiting(user_code)
             if not row or row["account"] is not None:
                 raise ValueError("no machine is waiting with that code; it may have expired")
             group = self.account_group(account, make=True)
+            promised = self._db.execute("select count(*) from connects where account=? and name is not null"
+                                        " and created >= ?", (account, time.time() - CONNECT_S)).fetchone()[0]
+            self._within(group, "machines", adding=1 + promised)
             name = self._free_name(group, row["machine"], account)
-            self._db.execute("update connects set account=?, name=? where hash=?", (account, name, row["hash"]))
+            self._db.execute("update connects set account=?, name=?, label=? where hash=?",
+                             (account, name, str(label or account)[:100], row["hash"]))
         return {"group": group, "name": name}
 
     def _free_name(self, group, wanted, account=None):
@@ -421,22 +443,38 @@ class Store:
 
     def connect_poll(self, secret):
         """For the waiting machine: None if its wait is unknown or over, {"waiting": True} until it is
-        allowed, then once {"group", "name", "key"}. The key is made here and shown only this once."""
+        allowed, then once {"group", "name", "account", "key"}: the key is made here and shown only this
+        once, and the account says whose group it joined. {"error"} if the group filled up meanwhile."""
+        if not isinstance(secret, str):
+            return None
         with self._lock:
             rows = self._rows("select * from connects where hash=? and created >= ?",
-                              (_hash(secret or ""), time.time() - CONNECT_S))
+                              (_hash(secret), time.time() - CONNECT_S))
             if not rows:
                 return None
             row = rows[0]
             if row["account"] is None:
                 return {"waiting": True}
             group = self.account_group(row["account"])
-            name = row["name"]
-            if name in {local(r[0]) for r in self._db.execute("select name from keys where grp=?", (group,))}:
-                name = self._free_name(group, name)        # another machine took the name in the meantime
-            key = self.add_key(name, "send", group)        # their own machine: it may lend, and give work too
-            self._db.execute("delete from connects where hash=?", (row["hash"],))
-        return {"group": group, "name": name, "key": key}
+            try:
+                with self._change():                       # the key and the end of the wait land together
+                    name = row["name"]
+                    if name in {local(r[0]) for r in self._db.execute("select name from keys where grp=?",
+                                                                      (group,))}:
+                        name = self._free_name(group, name)   # another machine took the name meanwhile
+                    key = self.add_key(name, "send", group)   # their own machine: it lends, and may give work
+                    self._db.execute("delete from connects where hash=?", (row["hash"],))
+            except Full as e:
+                self._db.execute("delete from connects where hash=?", (row["hash"],))
+                return {"error": str(e)}
+        return {"group": group, "name": name, "account": row["label"] or row["account"], "key": key}
+
+    def account_forget(self, account, name):
+        """The website removes one of this person's machines: as `sparepool forget` does."""
+        group = self.account_group(account)
+        if not group:
+            raise ValueError("no such machine")
+        return self.forget(_name(name), group)
 
     def account_machines(self, account):
         """{"group", "machines"} for the website's list of this person's machines; no keys."""
@@ -1114,6 +1152,8 @@ class Hosted:
 
     def may_ask(self, key_name, now):
         """One more request from this key, or False if it is asking faster than its share."""
+        if len(self._buckets) > 20000:                    # keyed by address too: drop the ones gone quiet
+            self._buckets = {k: v for k, v in self._buckets.items() if now - v[1] < 60}
         level, then = self._buckets.get(key_name, (self.burst, now))
         level = min(self.burst, level + (now - then) * self.requests_per_s)
         if level < 1:
@@ -1424,16 +1464,20 @@ class Door:
             return False
         if path == "/connect":
             try:
-                secret, code = self.store.connect_start(body.get("machine"), body.get("os"))
-            except ValueError as e:
+                secret, code = self.store.connect_start(body.get("machine"), body.get("os"), address)
+            except (ValueError, TypeError) as e:
                 await self._reply(writer, 400, {"error": str(e)}, keep)
                 return True
+            # The page does not carry the code: its owner types the one this machine shows. A link with the
+            # code in it, sent by someone else, would let that person's machine into their group.
             await self._reply(writer, 200, {"secret": secret, "code": code, "interval": 3, "expires_in": CONNECT_S,
-                                            "url": "%s?code=%s" % (self.hosted.connect_url, code)}, keep)
+                                            "url": self.hosted.connect_url}, keep)
             return True
         answer = self.store.connect_poll(body.get("secret"))
         if answer is None:
             await self._reply(writer, 410, {"error": "this wait is over: start again with `sparepool login`"}, keep)
+        elif "error" in answer:
+            await self._reply(writer, 409, answer, keep)
         else:
             await self._reply(writer, 202 if answer.get("waiting") else 200, answer, keep)
         return True
@@ -1455,13 +1499,12 @@ class Door:
                 found = self.store.connect_lookup(body.get("code"))
                 answer = found or (404, "no machine is waiting with that code; it may have expired")
             elif path == "/site/allow":
-                answer = self.store.connect_allow(body.get("code"), body.get("account"))
+                answer = self.store.connect_allow(body.get("code"), body.get("account"), body.get("label"))
             elif path == "/site/machines":
                 answer = self.store.account_machines(body.get("account"))
             else:
-                group = self.store.account_group(body.get("account"))
-                answer = self.store.forget(_name(body.get("name")), group) if group else (404, "no such machine")
-        except ValueError as e:
+                answer = self.store.account_forget(body.get("account"), body.get("name"))
+        except (ValueError, TypeError) as e:
             answer = (400, str(e))
         if isinstance(answer, tuple):
             await self._reply(writer, answer[0], {"error": answer[1]}, keep)

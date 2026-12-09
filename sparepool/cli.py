@@ -133,7 +133,10 @@ def serve(a):
     if a.plain and a.host not in ("127.0.0.1", "localhost", "::1"):
         sys.exit("--plain sends keys unencrypted: only on 127.0.0.1, behind a proxy that holds the certificate.")
     store = Store(_path("pool.db"), bundles=_path("bundles"))
-    site_token = open(_path("site-token")).read().strip() if os.path.exists(_path("site-token")) else None
+    site_token = None
+    if os.path.exists(_path("site-token")):
+        with open(_path("site-token")) as f:
+            site_token = f.read().strip() or None
     hosted = Hosted(behind_proxy=a.plain, pack_mb=a.pack_mb, site_token=site_token,
                     connect_url=os.environ.get("SPAREPOOL_CONNECT_URL", "https://sparepool.dev/connect")) \
         if a.hosted else None
@@ -285,34 +288,38 @@ def sign_in(a):
         sys.exit("Cannot connect: the coordinator refused (%s)." % _why(e))
     except OSError as e:
         sys.exit("Cannot reach %s (%s). Is this machine online?" % (url, e))
-    print("To connect this machine, open this page and sign in:\n\n    %s\n\nIt shows the code %s."
-          % (wait["url"], wait["code"]), flush=True)
+    print("To connect this machine, open\n\n    %s\n\nsign in, and enter this code:\n\n    %s\n\n"
+          "Only enter a code this machine shows you: never one someone sent you." % (wait["url"], wait["code"]),
+          flush=True)
     if not a.no_browser:
         try:
             webbrowser.open(wait["url"])
         except Exception:                                   # no browser here: the address above is enough
             pass
     deadline = time.time() + wait.get("expires_in", 600)
-    while True:
-        time.sleep(wait.get("interval", 3))
-        try:
-            answer = client.call("/connect/poll", {"secret": wait["secret"]})
-        except urllib.error.HTTPError as e:
-            if e.code == 410:
+    try:
+        while True:
+            time.sleep(max(1, wait.get("interval", 3)))
+            try:
+                answer = client.call("/connect/poll", {"secret": wait["secret"]})
+            except urllib.error.HTTPError as e:
+                if e.code == 410:
+                    sys.exit("The code ran out before this machine was allowed. Run `sparepool login` again.")
+                if e.code != 429 and e.code < 500:            # 5xx: the coordinator is restarting; keep waiting
+                    sys.exit("Cannot connect: %s" % _why(e))
+                answer = {"waiting": True}
+            except OSError:
+                answer = {"waiting": True}                  # a moment offline: keep waiting
+            if not answer.get("waiting"):
+                break
+            if time.time() > deadline:
                 sys.exit("The code ran out before this machine was allowed. Run `sparepool login` again.")
-            if e.code != 429:
-                sys.exit("Cannot connect: the coordinator refused (%s)." % _why(e))
-            answer = {"waiting": True}
-        except OSError:
-            answer = {"waiting": True}                      # a moment offline: keep waiting
-        if not answer.get("waiting"):
-            break
-        if time.time() > deadline:
-            sys.exit("The code ran out before this machine was allowed. Run `sparepool login` again.")
+    except KeyboardInterrupt:
+        sys.exit("\nStopped waiting; nothing was changed on this machine.")
     os.makedirs(HOME, mode=0o700, exist_ok=True)
     if os.path.exists(_path("scheduler.pem")):
         os.unlink(_path("scheduler.pem"))                   # a hosted coordinator has a public certificate
-    print("Connected: this machine is %s in your group." % answer["name"])
+    print("Connected: this machine is %s, in the group of %s." % (answer["name"], answer.get("account") or "your account"))
     _start(url, answer["name"], answer["key"], "ca", a.no_login, answer["group"])
     a.lend = not a.watch
     _join_extras(a)

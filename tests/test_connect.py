@@ -50,15 +50,20 @@ class Connect(unittest.TestCase):
     def test_a_machine_gets_its_key_once_its_owner_allows_it(self):
         wait = self.wait()
         self.assertRegex(wait["code"], r"^[A-Z2-9]{4}-[A-Z2-9]{4}$")
-        self.assertEqual(wait["url"], "https://site.test/connect?code=" + wait["code"])
+        self.assertEqual(wait["url"], "https://site.test/connect")      # no code in the link: its owner types it
         self.assertEqual(self.poll(wait), {"waiting": True})
-        seen = self.site.call("/site/lookup", {"code": wait["code"].lower()})   # typed in lower case: still found
-        self.assertEqual((seen["machine"], seen["os"], seen["allowed"]), ("air", "darwin", False))
-        allowed = self.allow(wait["code"])
+        for typed in (wait["code"].lower(), wait["code"].replace("-", ""), wait["code"].replace("-", " ")):
+            seen = self.site.call("/site/lookup", {"code": typed})
+            self.assertEqual((seen["machine"], seen["os"], seen["allowed"]), ("air", "darwin", False))
+        self.assertEqual(seen["address"], "127.0.0.1")                  # where it asked from, for the page to show
+        allowed = self.site.call("/site/allow", {"code": wait["code"], "account": "email:You@Example.com",
+                                                 "label": "you@example.com"})
         self.assertEqual(allowed["name"], "air")
         self.assertNotIn("key", allowed)                                  # the website never sees a key
         got = self.poll(wait)
-        self.assertEqual((got["name"], got["group"]), ("air", allowed["group"]))
+        self.assertEqual((got["name"], got["group"], got["account"]), ("air", allowed["group"], "you@example.com"))
+        self.assertEqual(self.site.call("/site/machines", {"account": "email:you@example.com"})["group"],
+                         allowed["group"])                               # one account, however the address is cased
         own = Client(self.url, got["key"])
         self.assertEqual(own.status()["group"]["id"], allowed["group"])   # the key works, in their group
         self.refused(lambda: self.poll(wait), 410)                        # handed out once only
@@ -106,6 +111,24 @@ class Connect(unittest.TestCase):
     def test_bad_requests(self):
         self.refused(lambda: self.machine.call("/connect", {"machine": "../etc"}), 400)
         self.refused(lambda: self.site.call("/site/nothing", {}), 404)
+        self.refused(lambda: self.machine.call("/connect", {"machine": 5}), 400)        # answered, not dropped
+        self.refused(lambda: self.machine.call("/connect/poll", {"secret": 5}), 410)
+        for path, body in (("/site/machines", {"account": 5}), ("/site/allow", {"code": 5, "account": 5}),
+                           ("/site/forget", {"account": ["x"], "name": 5}), ("/site/lookup", {"code": 5})):
+            self.refused(lambda: self.site.call(path, body), 404 if path == "/site/lookup" else 400)
+
+    def test_a_full_group_is_refused_at_allow_and_said_at_poll(self):
+        first = self.wait("one")
+        group = self.allow(first["code"])["group"]
+        self.pool.store.set_limits(group, machines=2)
+        second, third = self.wait("two"), self.wait("three")
+        self.allow(second["code"])                                       # one key promised, one more promised
+        self.assertIn("at most 2", str(self.refused(lambda: self.allow(third["code"]), 400).read()))
+        self.pool.store.set_limits(group, machines=1)                    # it fills up before the machines poll
+        self.poll(first)
+        refused = self.refused(lambda: self.poll(second), 409)
+        self.assertIn("at most 1", refused.read().decode())
+        self.refused(lambda: self.poll(second), 410)                     # and its wait is over
 
 
 class NoWebsite(unittest.TestCase):
@@ -128,6 +151,7 @@ class Limits(Connect):
     # the other tests start more waits than this limit allows
     test_one_account_one_group_and_two_machines_with_one_name = None
     test_a_code_is_allowed_once_and_runs_out = None
+    test_a_full_group_is_refused_at_allow_and_said_at_poll = None
 
 
 class LoginCommand(unittest.TestCase):
@@ -147,13 +171,14 @@ class LoginCommand(unittest.TestCase):
             line = run.stdout.readline()
             self.assertTrue(line, "login ended early: " + said)
             said += line
-            found = re.search(r"code ([A-Z2-9]{4}-[A-Z2-9]{4})", line)
+            found = re.fullmatch(r"\s+([A-Z2-9]{4}-[A-Z2-9]{4})\s*", line)
             code = found and found.group(1)
-        self.assertIn("https://site.test/connect?code=" + code, said)
-        Client(pool.client.url, SITE).call("/site/allow", {"code": code, "account": "github:99"})
+        self.assertIn("https://site.test/connect", said)
+        self.assertNotIn("?code=", said)
+        Client(pool.client.url, SITE).call("/site/allow", {"code": code, "account": "github:99", "label": "@octo"})
         out, _ = run.communicate(timeout=60)
         self.assertEqual(run.returncode, 0, said + out)
-        self.assertIn("Connected: this machine is kitchen-air", out)
+        self.assertIn("Connected: this machine is kitchen-air, in the group of @octo.", out)
         self.assertIn("Lending now", out)
         joined = json.loads(read(os.path.join(home, "join.json")))
         self.assertEqual((joined["scheduler"], joined["name"], joined["verify"]), (pool.client.url, "kitchen-air", "ca"))
