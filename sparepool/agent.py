@@ -343,9 +343,9 @@ class Agent:
             folder = self.workspaces.path(info["bundle"])
             if info.get("vm"):                    # the VM gets the copy, read-only, and runs in its own copy of it
                 info = dict(info, work=folder, vm_cwd=info.get("cwd") or "")
+            info = dict(info, cwd=os.path.join(folder, info.get("cwd") or ""))
         if info.get("vm") and policy.settings["only_vm"]:
             info = dict(info, isolate=True)       # cut off from this home's network
-            info = dict(info, cwd=os.path.join(folder, info.get("cwd") or ""))
         if info.get("bundle") or info.get("setup_for"):
             env = self.workspaces.env()           # pieces and setups alike are told where the lasting cache is
         self.pieces.append(runner.Piece(info, background=not (away or info.get("full_speed")), env=env,
