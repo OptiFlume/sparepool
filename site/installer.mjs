@@ -5,15 +5,14 @@
 // and only if its bytes hash to the value below, so a moved tag or a new push
 // cannot change the script this address hands out. What the script then
 // installs is not pinned: it downloads sparepool's latest release (or the one
-// named by SPAREPOOL_REF). The v0.2.0 script falls back to the main branch when
-// GitHub's API refuses it; later scripts stop with a message instead.
-// To move to a new release, change all three lines together:
+// named by SPAREPOOL_REF); if GitHub's API and its release page both fail, the script stops with a message.
+// To move to a new release, change all three lines together (release, url, sha256):
 //   git rev-list -n1 vX.Y.Z
 //   git show vX.Y.Z:install.py | shasum -a 256
 export const INSTALLER = {
-  release: "v0.2.0",
-  url: "https://raw.githubusercontent.com/OptiFlume/sparepool/7ae48faada91a0b64713328c298b2bff870244ff/install.py",
-  sha256: "c5d1850656fef389cde4bd1c18ec44dbc372edbb81ba9363b7eedaf157174ea9",
+  release: "v0.4.0",
+  url: "https://raw.githubusercontent.com/OptiFlume/sparepool/d1e447de61be9c15f70e3fbf2083da51d5c4b433/install.py",
+  sha256: "12e4dbc80dfcbe02d5299a62136ba3bce17967967f3291d75d6e8a6e1d2fdc63",
 };
 
 const TEXT = {

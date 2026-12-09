@@ -9,9 +9,8 @@ The project's website: one page (`index.html`) served by a Cloudflare Worker
 (`installer.mjs`): `install.py` from one release on GitHub, pinned by commit
 and SHA-256, so a moved tag or a new push cannot change the script that
 address hands out. What the script installs is not pinned: it downloads
-sparepool's latest release, or the one named by `SPAREPOOL_REF`. (The v0.2.0
-script falls back to the main branch when GitHub's API refuses it; scripts
-after it stop with a message instead.) If GitHub fails or sends other bytes,
+sparepool's latest release, or the one named by `SPAREPOOL_REF`; if GitHub's
+API and its release page both fail, the script stops with a message. If GitHub fails or sends other bytes,
 the address answers with a one-line Python error that says so. When a release changes `install.py`, move the pin (the commands are in
 `installer.mjs`) and run `node --test site/installer.test.mjs` with
 `SPAREPOOL_SITE_ONLINE=1`; CI runs the same, so the Site check needs GitHub
