@@ -21,7 +21,9 @@ sparepool submit --retries 2 --cmd ...   # the default for other jobs is 0
 
 A job file can say `"retries": 2`. The most is 5. Each new run goes to a
 machine the piece has not failed on, unless no other machine here could take
-it. A piece that fails and then passes is reported as **flaky**, not ok. The
+it: one big enough (all its memory but the owner's reserve), of the right
+system, and for `--full-speed` work, with its owner away. If no other machine
+has taken it after 5 minutes, the machine it failed on may run it again. A piece that fails and then passes is reported as **flaky**, not ok. The
 job's summary shows every run and the machine it ran on:
 
 ```
@@ -37,6 +39,7 @@ you can fix it.
 A machine is not to blame for a piece that fails everywhere. So it rests only
 when three different pieces in a row failed on it **and** another machine
 passed a piece in that time. A pass on that machine starts the count again.
+The last machine here that can take work never rests.
 While it rests, `sparepool status` shows a line like:
 
 ```
@@ -55,7 +58,10 @@ What a piece is expected to take:
 A piece gets a second run once it has run more than twice its expected time,
 and at least a minute past it. This only happens when its job has nothing left waiting,
 so a second run never holds back work that has not started. Each piece gets
-one second run at a time. Only the winning run's results and output are kept.
+one second run at a time. The first run to pass wins. A run that fails while the
+other is still going only drops out (it counts as a failure, so a later pass is
+flaky); the other run decides. Only the winning run's results and output are
+kept, and a second run's cut-offs never use up the piece's own.
 
 ## A machine that cannot set a project up
 

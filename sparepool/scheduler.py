@@ -204,7 +204,7 @@ class Store:
     """Everything the scheduler knows, in one SQLite file."""
 
     def __init__(self, path=":memory:", lease_s=60, max_cut_offs=20, bundles=None, results=None,
-                 bad_streak=3, rest_s=900, slow_factor=2.0, slow_min_s=60, min_done=3):
+                 bad_streak=3, rest_s=900, slow_factor=2.0, slow_min_s=60, min_done=3, avoid_wait_s=300):
         self.lease_s, self.max_cut_offs = lease_s, max_cut_offs
         # A machine whose last `bad_streak` pieces all failed, while others passed theirs, rests for rest_s.
         self.bad_streak, self.rest_s = bad_streak, rest_s
@@ -212,6 +212,8 @@ class Store:
         # gets a second run on an idle machine once its job has nothing left waiting. Without a measured
         # time, it is expected to take the median of its job's pieces, once min_done of them have passed.
         self.slow_factor, self.slow_min_s, self.min_done = slow_factor, slow_min_s, min_done
+        # A piece held back from the machines it failed or went silent on goes to them anyway after this long.
+        self.avoid_wait_s = avoid_wait_s
         self.bundles = bundles                     # folder where project packs are kept; None = no shipping
         # Folder where pieces' results are kept; by default beside the packs. None = results are not kept.
         self.results = results or (os.path.join(os.path.dirname(os.path.abspath(bundles)), "results")
@@ -503,10 +505,12 @@ class Store:
         for p in self._rows("select * from pieces where state='running' and copy_agent is not null"
                             " and copy_lease < ?", (now,)):
             self._attempt(p, p["copy_agent"], "lost", now, copy=True, seconds=now - (p["copy_started"] or now))
+            self._drop_results(p["id"], p["copy_agent"])
             self._db.execute("update pieces set copy_agent=null, copy_lease=null, copy_started=null, lost=lost+1,"
                              " avoid=? where id=?", (self._avoiding(p, p["copy_agent"]), p["id"]))
         for p in self._rows("select rowid, * from pieces where state='running' and lease_until < ?", (now,)):
             self._attempt(p, p["agent"], "lost", now, seconds=now - (p["started"] or now))
+            self._drop_results(p["id"], p["agent"])
             avoid = self._avoiding(p, p["agent"])
             if p["copy_agent"]:
                 self._promote(p["id"], ", lost=lost+1, avoid=?", (avoid,))
@@ -526,26 +530,32 @@ class Store:
             (group, now - 2 * self.lease_s))
 
     @staticmethod
-    def _could_take(piece, machine_row):
-        """Could this machine run this piece once it has room? Its system and the kind of offer it makes say."""
+    def _could_take(piece, machine_row, later=False):
+        """Could this machine run this piece once its own work is done? Its system, its size (all of its memory
+        but the owner's reserve, all its cores but the spare one) and the kind of offer it makes say. Work
+        that needs the owner away counts only if they are away now, or with later=True, ever."""
         offer = json.loads(machine_row["offer"] or "null") or {}
-        if offer.get("held"):
-            return False                                  # watching or paused: it takes nothing
-        some = dict(offer, gb=1e9, cores=10**6, away=True)
+        machine = json.loads(machine_row["machine"] or "null") or {}
+        if offer.get("held") or not machine.get("memory_gb") or not machine.get("cores"):
+            return False                                  # watching or paused, or it never said how big it is
+        total = float(machine["memory_gb"])
+        rules = policy.DEFAULTS
+        some = dict(offer, gb=total - max(rules["reserve_min_gb"], rules["reserve_share"] * total),
+                    cores=int(machine["cores"]) - rules["spare_cores"], away=later or bool(offer.get("away")))
         if "vm_slots" in offer:                           # it lends VMs, even if all its slots are busy now
             some.update(vm_slots=max(1, offer["vm_slots"]), macos_free=max(1, offer.get("macos_free", 0)))
-        return policy.suits(piece, some, json.loads(machine_row["machine"] or "null") or {})
+        return policy.suits(piece, some, machine)
 
     def _others(self, piece, but, now, live=None, resting=False):
-        """Is there a machine here, other than those in `but`, that could run this piece? A resting machine
-        counts only with resting=True (it could, later). Call inside a change."""
+        """Is there a machine here, other than those in `but`, that could run this piece? With resting=True,
+        also one that could later: a resting machine, or one whose owner is not away now. Call inside a change."""
         for other in live if live is not None else self._live(piece["grp"] or HOME, now):
             if other["name"] in but or (not resting and (other["rest_until"] or 0) > now):
                 continue
             if self._db.execute("select 1 from unsuitable where agent=? and job=?",
                                 (other["name"], piece["job"])).fetchone():
                 continue
-            if self._could_take(piece, other):
+            if self._could_take(piece, other, later=resting):
                 return True
         return False
 
@@ -557,6 +567,9 @@ class Store:
         avoid = json.loads(piece["avoid"])
         if agent not in avoid:
             return False
+        back = self._db.execute("select max(ended) from attempts where piece=?", (piece["id"],)).fetchone()[0]
+        if back is not None and now - back > self.avoid_wait_s:
+            return False                                  # nobody else took it in time: this machine may
         if "live" not in cache:
             cache["live"] = self._live(piece["grp"] or HOME, now)
         return self._others(piece, set(avoid), now, cache["live"])
@@ -691,7 +704,10 @@ class Store:
         since = rows[0]["failing_since"] or began
         if len(failing) >= self.bad_streak and self._db.execute(
                 "select 1 from attempts a join pieces p on p.id = a.piece where a.ended >= ? and a.outcome='ok'"
-                " and a.agent != ? and p.grp=? limit 1", (since, agent, group)).fetchone():
+                " and a.agent != ? and p.grp=? limit 1", (since, agent, group)).fetchone() and any(
+                o["name"] != agent and (o["rest_until"] or 0) <= now
+                and not (json.loads(o["offer"] or "null") or {}).get("held") for o in self._live(group, now)):
+            # Others passed meanwhile, and another machine is here to take the work: never the last one.
             why = "%d pieces in a row failed here (%s) while other machines passed theirs" % (
                 len(failing), ", ".join(failing[-self.bad_streak:]))
             self._db.execute("update agents set rest_until=?, rest_why=?, failing=null, failing_since=null"
@@ -741,10 +757,12 @@ class Store:
                     final, note = "failed", "cut off %d times; no Mac kept room for it" % (p["cut_offs"] + 1)
             elif outcome == "failed":
                 failures, avoid = failures + 1, self._avoiding(p, agent)
-                again = failures <= p["retries"]
+                again = bool(other) or failures <= p["retries"]   # with another run going, that one decides
             else:
                 again = False
-            cut = 1 if outcome == "cut_off" else 0
+            cut = 1 if outcome == "cut_off" and not copy else 0   # a second run's cut-offs are not the piece's
+            if outcome == "cut_off" and copy:
+                avoid = self._avoiding(p, agent)                  # and that machine gets no second run again soon
             self._attempt(p, agent, outcome, now, copy, exit_code, seconds, note, output if again else None)
             if again:
                 self._drop_results(piece_id, agent)
@@ -825,11 +843,19 @@ class Store:
         return row[0] if row and not row[1] else None
 
     def results_bytes(self, group):
-        """Bytes of results this group's pieces sent back in the last week (what the scheduler still keeps)."""
+        """Bytes of results this group's pieces sent back in the last week (what the scheduler still keeps),
+        those still waiting for their run to end the piece included."""
         with self._lock:
             row = self._db.execute("select coalesce(sum(p.results), 0) from pieces p join jobs j on j.id = p.job"
                                    " where p.grp=? and j.created > ?", (group, time.time() - 7 * 86400)).fetchone()
-        return row[0]
+            running = self._rows("select id, agent, copy_agent from pieces where grp=? and state='running'", (group,))
+        waiting = 0
+        for r in running:
+            for agent in (r["agent"], r["copy_agent"]):
+                path = self.pending_result_path(r["id"], agent)
+                if path and os.path.exists(path):
+                    waiting += os.path.getsize(path)
+        return row[0] + waiting
 
     def running(self, piece_id):
         with self._lock:
@@ -1334,6 +1360,10 @@ class Door:
         if left:
             os.unlink(tmp.name)
             return False
+        if not self.store.runs(agent, piece):            # the piece ended while its results came in
+            os.unlink(tmp.name)
+            await self._reply(writer, 403, {"error": "the piece ended before its results arrived"}, keep)
+            return True
         os.replace(tmp.name, target)
         self.store.prune_results()
         await self._reply(writer, 200, {"kept": length}, keep)

@@ -20,7 +20,7 @@ from sparepool.workspace import Workspaces
 from .helpers import MACHINE, Pool, ScriptedMeter, py, simple_rule
 
 BIG = {"gb": 8, "cores": 8, "away": True}
-MAC = {"os": "darwin"}
+MAC = {"os": "darwin", "memory_gb": 16, "cores": 8}
 
 
 def runs(store, job, index=0):
@@ -283,6 +283,161 @@ class SetupFailureHandsWorkOn(unittest.TestCase):
         s.add_job("j", [{"cmd": "a"}])
         with self.assertRaises(ValueError):
             s.finish("mac1", s.pull("mac1", BIG, MAC)["id"], "great")
+
+
+class TheReviewsFindings(unittest.TestCase):
+    def test_a_machine_too_small_for_a_retried_piece_does_not_keep_it_from_the_only_one_that_fits(self):
+        s = Store()
+        job = s.add_job("j", [{"cmd": "a", "need_gb": 16}], retries=1)
+        big, small = {"os": "darwin", "memory_gb": 32, "cores": 8}, {"os": "darwin", "memory_gb": 4, "cores": 8}
+        piece = s.pull("big", {"gb": 20, "cores": 4, "away": True}, big)
+        s.pull("small", {"gb": 3, "cores": 4, "away": True}, small)
+        s.finish("big", piece["id"], "failed", exit_code=1)
+        self.assertEqual(s.pull("big", {"gb": 20, "cores": 4, "away": True}, big)["id"], piece["id"])
+
+    def test_a_job_no_machine_left_can_fit_fails_when_the_only_one_that_fits_cannot_set_it_up(self):
+        s = Store()
+        job = s.add_job("j", [{"cmd": "a", "need_gb": 16}])
+        s.pull("small", {"gb": 3, "cores": 4, "away": True}, {"os": "darwin", "memory_gb": 4, "cores": 8})
+        piece = s.pull("big", {"gb": 20, "cores": 4, "away": True}, {"os": "darwin", "memory_gb": 32, "cores": 8})
+        s.finish("big", piece["id"], "unsuitable", note="no compiler")
+        self.assertEqual(s.job(job)["counts"], {"failed": 1})
+
+    def test_a_held_back_piece_goes_to_the_avoided_machine_after_a_while(self):
+        s = Store(avoid_wait_s=0.2)
+        job = s.add_job("j", [{"cmd": "a"}], retries=1)
+        piece = s.pull("mac1", BIG, MAC)
+        s.pull("mac2", dict(BIG, gb=0, cores=0), MAC)                   # it could, but it is busy all along
+        s.finish("mac1", piece["id"], "failed")
+        self.assertIsNone(s.pull("mac1", BIG, MAC))
+        time.sleep(0.25)
+        self.assertEqual(s.pull("mac1", BIG, MAC)["id"], piece["id"])   # nobody took it in time: back to mac1
+        self.assertEqual(s.job(job)["pieces"][0]["agent"], "mac1")
+
+    def test_full_speed_work_is_not_held_for_a_machine_whose_owner_is_at_it(self):
+        s = Store()
+        s.add_job("j", [{"cmd": "a", "full_speed": True}], retries=1)
+        piece = s.pull("mac1", BIG, MAC)
+        s.pull("mac2", dict(BIG, away=False), MAC)
+        s.finish("mac1", piece["id"], "failed")
+        self.assertEqual(s.pull("mac1", BIG, MAC)["id"], piece["id"])
+
+    def test_a_failing_second_run_drops_out_and_the_first_run_decides(self):
+        s = Store(slow_min_s=0)
+        job = s.add_job("j", [{"cmd": "a", "est_s": 1, "timed": True}])      # no retries: submit's default
+        piece = s.pull("mac1", BIG, MAC)
+        started_ago(s, piece["id"], 10)
+        s.pull("mac2", BIG, MAC)
+        s.finish("mac2", piece["id"], "failed", exit_code=1)
+        self.assertTrue(s.beat("mac1", piece["id"]))                    # mac1 keeps running it
+        self.assertTrue(s.finish("mac1", piece["id"], "ok", exit_code=0))
+        p = s.job(job)["pieces"][0]
+        self.assertEqual((p["state"], p["agent"]), ("flaky", "mac1"))
+        self.assertEqual(runs(s, job), [("mac2", "failed"), ("mac1", "ok")])
+
+    def test_a_failing_first_run_drops_out_while_its_second_run_goes_on(self):
+        s = Store(slow_min_s=0)
+        job = s.add_job("j", [{"cmd": "a", "est_s": 1, "timed": True}])
+        piece = s.pull("mac1", BIG, MAC)
+        started_ago(s, piece["id"], 10)
+        s.pull("mac2", BIG, MAC)
+        s.finish("mac1", piece["id"], "failed", exit_code=1)
+        s.finish("mac2", piece["id"], "failed", exit_code=1)            # both failed: now it fails
+        self.assertEqual(s.job(job)["pieces"][0]["state"], "failed")
+
+    def test_a_second_runs_cut_offs_do_not_use_up_the_pieces(self):
+        s = Store(slow_min_s=0, max_cut_offs=1)
+        job = s.add_job("j", [{"cmd": "a", "est_s": 1, "timed": True}])
+        piece = s.pull("mac1", BIG, MAC)
+        for name in ("mac2", "mac3"):
+            started_ago(s, piece["id"], 10)
+            self.assertTrue(s.pull(name, BIG, MAC)["copy"])
+            s.finish(name, piece["id"], "cut_off")
+        s.finish("mac1", piece["id"], "cut_off")                       # its own first cut-off
+        p = s.job(job)["pieces"][0]
+        self.assertEqual((p["state"], p["cut_offs"]), ("waiting", 1))
+        self.assertEqual(p["avoid"], ["mac2", "mac3"])                  # where its second runs were cut off
+
+    def test_the_last_machine_that_can_take_the_work_never_rests(self):
+        s = Store(bad_streak=3)
+        job = s.add_job("j", [{"cmd": "x"} for _ in range(8)])
+        p1, p2 = s.pull("bad1", BIG, MAC), s.pull("bad2", BIG, MAC)
+        s.finish("good", s.pull("good", BIG, MAC)["id"], "ok")
+        s._db.execute("update agents set seen=0 where name='good'")     # and then it left
+        s.finish("bad1", p1["id"], "failed")
+        for _ in range(2):
+            s.finish("bad1", s.pull("bad1", BIG, MAC)["id"], "failed")
+        s.finish("bad2", p2["id"], "failed")
+        for _ in range(2):
+            s.finish("bad2", s.pull("bad2", BIG, MAC)["id"], "failed")
+        rest = {a["name"]: a["resting"] for a in s.status()["agents"]}
+        self.assertIsNotNone(rest["bad1"])
+        self.assertIsNone(rest["bad2"])                                 # bad1 rests, so bad2 is all there is
+        self.assertIsNotNone(s.pull("bad2", BIG, MAC))
+
+    def results_pool(self, **more):
+        pool = Pool(slow_min_s=0, **more)
+        self.addCleanup(pool.close)
+        return pool
+
+    def parts(self, pool):
+        return [n for n in os.listdir(pool.store.results) if n.endswith(".part")] if os.path.isdir(
+            pool.store.results) else []
+
+    def test_results_that_arrive_after_the_piece_ended_are_not_left_behind(self):
+        import http.client
+        pool = self.results_pool()
+        c = pool.client
+        c.submit("j", [{"cmd": "a"}])
+        piece = c.pull("mac1", BIG, MAC)
+        conn = http.client.HTTPConnection("127.0.0.1", pool.server.server_address[1], timeout=10)
+        self.addCleanup(conn.close)
+        conn.putrequest("PUT", "/results/%s?agent=mac1" % piece["id"])
+        conn.putheader("Authorization", "Bearer test-token")
+        conn.putheader("Content-Length", "100")
+        conn.endheaders()
+        time.sleep(0.3)                                                 # the door has checked, and waits for the body
+        self.assertTrue(c.done("mac1", piece["id"], "ok", exit_code=0))
+        conn.send(b"x" * 100)
+        self.assertEqual(conn.getresponse().status, 403)
+        self.assertEqual(self.parts(pool), [])
+        self.assertIsNone(c.job(piece["job"])["pieces"][0]["results"])
+
+    def test_a_lost_first_runs_results_go_when_its_second_run_takes_over(self):
+        pool = Pool(slow_min_s=0, lease_s=0.3)
+        self.addCleanup(pool.close)
+        c = pool.client
+        c.submit("j", [{"cmd": "a", "est_s": 0.01, "timed": True}])
+        piece = c.pull("mac1", BIG, MAC)
+        sent = tempfile.NamedTemporaryFile(delete=False)
+        sent.write(b"partial")
+        sent.close()
+        c.put_result(piece["id"], sent.name, agent="mac1")
+        started_ago(pool.store, piece["id"], 10)
+        c.pull("mac2", BIG, MAC)
+        for _ in range(4):
+            time.sleep(0.1)
+            c.beats("mac2", [piece["id"]])
+        pool.store.status()                                             # mac1 lost; mac2 carries on
+        self.assertEqual(self.parts(pool), [])
+
+    def test_results_still_waiting_count_toward_a_groups_share(self):
+        from sparepool.client import Client
+        from sparepool.scheduler import Hosted
+        pool = Pool(hosted=Hosted(results_mb=0.001))
+        self.addCleanup(pool.close)
+        group, owner_key = pool.store.add_group("g")
+        owner = Client(pool.client.url, owner_key)
+        owner.submit("two", [{"cmd": "a"}, {"cmd": "b"}])
+        machine = Client(pool.client.url, pool.store.add_key("m1", "lend", group))
+        pieces = [machine.pull("m1", BIG, MAC) for _ in range(2)]
+        packed = tempfile.NamedTemporaryFile(delete=False)
+        packed.write(b"x" * 600)
+        packed.close()
+        machine.put_result(pieces[0]["id"], packed.name)                # waiting: its piece has not ended
+        with self.assertRaises(urllib.error.HTTPError) as full:
+            machine.put_result(pieces[1]["id"], packed.name)
+        self.assertEqual(full.exception.code, 413)
 
 
 OLD_SCHEMA = """
