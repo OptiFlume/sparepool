@@ -14,10 +14,17 @@ import os
 import socket
 import sys
 import time
+import urllib.parse
 import urllib.request
 
 MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:0.5b")
-OLLAMA = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
+OLLAMA = os.environ.get("OLLAMA_HOST") or "127.0.0.1:11434"
+if "://" not in OLLAMA:                               # Ollama's own setting is often just host:port
+    OLLAMA = "http://" + OLLAMA
+_where = urllib.parse.urlsplit(OLLAMA)
+if _where.hostname in ("0.0.0.0", "::"):              # where Ollama listens, not where to ask it
+    OLLAMA = "%s://127.0.0.1:%s" % (_where.scheme, _where.port or 11434)
+OLLAMA = OLLAMA.rstrip("/")
 
 
 def ask(prompt):

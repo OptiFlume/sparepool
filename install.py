@@ -42,12 +42,35 @@ def places():
     return os.path.join(data, "sparepool", "code"), os.path.expanduser("~/.local/bin")
 
 
-def latest_release():
+def latest_release(open_url=urllib.request.urlopen):
+    """The latest release's tag. Never a branch: unreleased code is installed only when asked for by name.
+
+    GitHub's API first; it allows 60 unauthenticated requests an hour from one address, so when it
+    refuses, the release page's redirect (github.com/.../releases/latest -> .../releases/tag/vX.Y.Z).
+    """
     try:
-        with urllib.request.urlopen("https://api.github.com/repos/%s/releases/latest" % REPO, timeout=30) as r:
-            return json.load(r)["tag_name"]
-    except (OSError, ValueError, KeyError):
-        return "main"
+        with open_url("https://api.github.com/repos/%s/releases/latest" % REPO, timeout=30) as r:
+            tag = json.load(r)["tag_name"]
+        if is_tag(tag):
+            return tag
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        with open_url("https://github.com/%s/releases/latest" % REPO, timeout=30) as r:
+            tag = r.geturl().rstrip("/").rsplit("/releases/tag/", 1)[-1]
+        if is_tag(tag):
+            return tag
+    except (OSError, ValueError):
+        pass
+    raise SystemExit("Could not find sparepool's latest release on GitHub (no network, or GitHub refused). "
+                     "Try again later, or name one: SPAREPOOL_REF=v0.2.0 (see "
+                     "https://github.com/%s/releases)." % REPO)
+
+
+def is_tag(name):
+    """A release tag such as v0.2.0: never a branch name, a path or a URL."""
+    return isinstance(name, str) and len(name) < 40 and name.startswith("v") and \
+        name[1:2].isdigit() and all(c.isalnum() or c in ".-" for c in name)
 
 
 def fetch(ref, into):

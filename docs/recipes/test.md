@@ -44,7 +44,7 @@ job 2fbb026b pytest app: 3 ok
 One piece per browser. A Mac runs real WebKit, the engine of Safari.
 
 ```sh
-P='export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH";'
+P='export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH";'
 sparepool submit --ship --cwd . --os darwin --name e2e --need-gb 2 --cores 2 \
   --setup "$P npm ci && npx playwright install chromium firefox webkit" \
   --cmd "$P PLAYWRIGHT_JUNIT_OUTPUT_NAME=\"\$SPAREPOOL_OUT/chromium.xml\" npx playwright test --project=chromium --reporter=junit" \

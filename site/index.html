@@ -70,7 +70,7 @@ footer a { color: inherit; }
     <div class="grid">
       <div><h3>Build</h3><p>Docker images, Swift and Xcode builds, Python wheels, on a spare Mac instead of a paid build minute. <a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/build.md">Recipe</a></p></div>
       <div><h3>Test</h3><p>A test suite cut into pieces by how long each file takes; Playwright in Chromium, Firefox and WebKit; a matrix across macOS versions in throwaway VMs. <a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/test.md">Recipe</a></p></div>
-      <div><h3>AI evals on local models</h3><p>Batches of prompts through Ollama or MLX on idle Apple Silicon. Prompts and answers stay on your machines. <a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/evals.md">Recipe</a></p></div>
+      <div><h3>AI evals on local models</h3><p>Batches of prompts through Ollama or MLX on idle Apple Silicon. Prompts and answers go only to your pool's machines and the scheduler you use; run your own scheduler to keep them all at home. <a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/evals.md">Recipe</a></p></div>
       <div><h3>Security</h3><p>pip-audit, npm audit and osv-scanner across every repository, and a fuzzer on the idle hours. <a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/security.md">Recipe</a></p></div>
       <div><h3>Launch</h3><p>A load test of your own site from several of your machines before it goes live. <a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/launch.md">Recipe</a></p></div>
       <div><h3>After deploy</h3><p>Uptime, TLS and DNS checks of your own endpoints from your machines, on a schedule. <a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/after-deploy.md">Recipe</a></p></div>
@@ -104,7 +104,7 @@ sparepool join &lt;code&gt;</pre></div>
     <h2>Two kinds of pool</h2>
     <div class="grid">
       <div><h3>Friends pool</h3><p>You and people you trust, with their agreement. It runs any work. This is sparepool today.</p></div>
-      <div><h3>Public pool, coming</h3><p>Strangers' machines, and only a built-in menu of checks (HTTP, TLS, DNS) of targets the sender has proven it owns. A stranger's machine can see what is sent to it, so your code and secrets never go there.</p></div>
+      <div><h3>Public pool, coming</h3><p>Strangers' machines. It starts with only a built-in menu of checks (HTTP, TLS, DNS) of targets the sender has proven it owns. A stranger's machine can see what is sent to it, so your code and secrets never go there.</p></div>
     </div>
     <div class="note" style="margin-top:1.5rem"><p>A piece runs as the machine's user and can read what that user can, so run only work you wrote, on machines whose owners agreed. Every machine has its own key, every connection is encrypted, and groups never see each other.</p></div>
     <div class="grid" style="margin-top:1.5rem">

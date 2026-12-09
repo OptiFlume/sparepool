@@ -1,7 +1,14 @@
 # AI evals on local models
 
 Run an eval set through open models on the Apple Silicon Macs you already have,
-in slices, while they sit idle. Prompts and answers stay on your machines.
+in slices, while they sit idle.
+
+**Where prompts and answers go.** No model vendor sees them. They go to the
+machines in your pool and through the scheduler you use: `--ship` uploads the
+project (the prompts included) to the scheduler, and results come back through
+it, which keeps both for a while. On the hosted coordinator
+(`pool.sparepool.dev`) that means its operator could read them. To keep
+everything in your house, [run your own scheduler](../../README.md#run-your-own-scheduler).
 
 Replaces: hosted inference for open models, priced per token (Together AI,
 Qwen3.5 9B: $0.17 per million input tokens, $0.25 per million output). Prices
@@ -9,7 +16,7 @@ and sources: [README](README.md#what-it-replaces-and-what-that-costs).
 
 A local model is not a hosted frontier model. Use this for open models you
 would run anyway, for regression evals between versions, and for evals whose
-prompts should not leave your machines.
+prompts should not go to a model vendor.
 
 ## Ollama
 

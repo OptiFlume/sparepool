@@ -45,7 +45,7 @@ on each machine, so `from` says where each check ran.
 From the machine that sends work, every 5 minutes. With cron (`crontab -e`):
 
 ```
-*/5 * * * * cd ~/checks && ~/.local/bin/sparepool submit --ship --cwd . --name checks --need-gb 0.25 --limit-s 120 --cmd 'python3 check.py https://your-site.example' --cmd 'python3 check.py https://your-site.example' --wait --results ~/checks/out >> ~/checks/log.txt 2>&1 || osascript -e 'display notification "A check failed" with title "sparepool"'
+*/5 * * * * cd ~/checks && ~/.local/bin/sparepool submit --ship --cwd . --name checks --need-gb 0.25 --limit-s 120 --cmd 'python3 check.py https://your-site.example' --cmd 'python3 check.py https://your-site.example' --wait --results ~/checks/out >> ~/checks/log.txt 2>&1 || curl -fsS -d "sparepool: a check failed" https://your-alert-webhook.example
 ```
 
 Or with launchd, in `~/Library/LaunchAgents/dev.you.checks.plist`, then
@@ -70,7 +70,9 @@ Or with launchd, in `~/Library/LaunchAgents/dev.you.checks.plist`, then
 ```
 
 - `--wait` returns non-zero when a piece failed; that is where to hook your
-  own alert (the `osascript` notification above, a mail, a chat webhook).
+  own alert (above, a POST to a chat or alert webhook of yours). A macOS
+  notification (`osascript -e 'display notification ...'`) from cron usually
+  does not show, because cron runs outside your login session.
 - `--limit-s 120` ends a check that hangs, so runs do not pile up.
 - If no machine has room for a while, checks wait. For checks that must run
   every few minutes, keep one machine lending at all times.

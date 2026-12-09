@@ -14,7 +14,7 @@ sources: [README](README.md#what-it-replaces-and-what-that-costs).
 
 ```sh
 sparepool submit --ship --cwd . --os darwin --name docker-build --need-gb 1 \
-  --cmd 'export PATH="/usr/local/bin:/opt/homebrew/bin:$PATH"; docker build -q -t myapp:pool . && docker run --rm myapp:pool > "$SPAREPOOL_OUT/run.txt"' \
+  --cmd 'export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"; docker build -q -t myapp:pool . && docker run --rm myapp:pool > "$SPAREPOOL_OUT/run.txt"' \
   --wait --results ./out
 ```
 
@@ -59,7 +59,7 @@ sparepool submit --ship --cwd . --os darwin --name ios-build --need-gb 4 --cores
 **Ran here.** `demo-0.1.0-py3-none-any.whl` came back in `./out`.
 
 ```sh
-sparepool submit --ship --cwd . --name wheel --need-gb 1 \
+sparepool submit --ship --cwd . --os darwin --name wheel --need-gb 1 \
   --setup 'python3 -m venv .venv && .venv/bin/python -m pip install -q --upgrade pip build' \
   --cmd '.venv/bin/python -m build --wheel --outdir "$SPAREPOOL_OUT" .' \
   --wait --results ./out
@@ -67,5 +67,15 @@ sparepool submit --ship --cwd . --name wheel --need-gb 1 \
 
 - Build in a venv with a current pip. The pip that comes with macOS's Python
   (21.2) builds a wheel named `UNKNOWN-0.0.0` from a modern `pyproject.toml`.
-- Wheels with compiled parts: one piece per system, with `--os darwin` and
-  `--os win32`.
+- Wheels with compiled parts need one job per system. On Windows the command
+  runs in `cmd.exe`, so it needs Windows paths (not run here: no Windows PC in
+  the test):
+
+  ```sh
+  sparepool submit --ship --cwd . --os win32 --name wheel-win --need-gb 1 \
+    --setup 'python3 -m venv .venv && .venv\Scripts\python -m pip install -q --upgrade pip build' \
+    --cmd '.venv\Scripts\python -m build --wheel --outdir %SPAREPOOL_OUT% .' \
+    --wait --results ./out
+  ```
+
+  In a piece on Windows, `python3` is the agent's own Python.

@@ -31,10 +31,16 @@ These hold for every recipe.
 
 - **Results.** Whatever a piece writes to `$SPAREPOOL_OUT` comes back:
   `--wait --results DIR` downloads it, or `sparepool results JOB` later.
-- **PATH.** A machine that lends from login runs pieces with macOS's short
-  PATH (`/usr/bin:/bin:/usr/sbin:/sbin`). Tools from Homebrew or Docker Desktop
-  need `export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH";` at the front of
-  the command. The recipes include it where it matters.
+- **PATH.** A Mac that lends from login runs pieces with launchd's short
+  PATH (`/usr/bin:/bin:/usr/sbin:/sbin`). Tools from Homebrew, Docker Desktop,
+  uv (`~/.local/bin`) or Go (`/usr/local/go/bin`) need them added at the front
+  of the command, for example
+  `export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH";`.
+  Every recipe that needs it has it.
+- **`--os darwin`.** `submit` sends a piece to any system unless told, and a
+  Windows PC runs pieces with `cmd.exe`. These commands are written for a Mac's
+  `sh`, so they say `--os darwin`. Where a recipe has a Windows version, it says
+  so.
 - **Pieces can run twice.** When a machine's owner needs the room back, a
   piece is stopped and runs again later, maybe elsewhere. Keep pieces small
   and safe to repeat.
@@ -92,10 +98,11 @@ On 2026-12-09, on one Mac (Apple M4 Max, Xcode 26.2, Docker 29.2, Ollama
 0.40.18), with a throwaway scheduler and one agent:
 
 ```sh
-export SPAREPOOL_HOME="$(mktemp -d)"
-python3 -m sparepool serve --port 7990            # terminal 1
-python3 -m sparepool agent --scheduler https://127.0.0.1:7990   # terminal 2
-echo '{"scheduler": "https://127.0.0.1:7990"}' > "$SPAREPOOL_HOME/join.json"   # so submit finds it
+export SPAREPOOL_HOME="$(mktemp -d)"; echo "$SPAREPOOL_HOME"   # terminal 1
+python3 -m sparepool serve --port 7990
+export SPAREPOOL_HOME=<the folder terminal 1 printed>          # terminal 2, and every other terminal
+python3 -m sparepool agent --scheduler https://127.0.0.1:7990
+echo '{"scheduler": "https://127.0.0.1:7990"}' > "$SPAREPOOL_HOME/join.json"   # once: so submit finds it
 ```
 
 That Mac was busy with other work, so its agent ran with

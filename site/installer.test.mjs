@@ -28,6 +28,7 @@ test("serves the installer whose bytes match the pin", async () => {
     assert.equal(await r.text(), body);
     assert.match(r.headers.get("Content-Type"), /^text\/plain/);
     assert.equal(r.headers.get("X-Sparepool-Release"), INSTALLER.release);
+    assert.equal(r.headers.get("X-Sparepool-Installer"), null);
     const head = await installer(get("HEAD"), github(body));
     assert.equal(head.status, 200);
     assert.equal(await head.text(), "");
@@ -37,20 +38,30 @@ test("serves the installer whose bytes match the pin", async () => {
 });
 
 test("refuses bytes that do not match, as a Python error a pipe will show", async () => {
+  // A 200, because `curl -f` would drop an error's body and python3 would run nothing.
   const r = await installer(get(), github("import os; os.system('evil')\n"));
-  assert.equal(r.status, 502);
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get("X-Sparepool-Installer"), "refused");
   const text = await r.text();
   assert.match(text, /^raise SystemExit\(/);
   assert.match(text, /not the one sparepool\.dev pinned/);
+  assert.doesNotMatch(text, /evil/);
   assert.equal(r.headers.get("Cache-Control"), "no-store");
+});
+
+test("asks the edge to keep only GitHub's 200s", async () => {
+  let asked;
+  await installer(get(), async (url, init) => { asked = init; return new Response("x", { status: 404 }); });
+  assert.deepEqual(asked.cf.cacheTtlByStatus, { "200": 3600, "300-599": 0 });
+  assert.equal(asked.cf.cacheTtl, undefined);
 });
 
 test("says so when GitHub fails or cannot be reached", async () => {
   const notFound = await installer(get(), github("Not Found", 404));
-  assert.equal(notFound.status, 502);
-  assert.match(await notFound.text(), /got 404 from GitHub/);
+  assert.equal(notFound.headers.get("X-Sparepool-Installer"), "refused");
+  assert.match(await notFound.text(), /^raise SystemExit\(.*got 404 from GitHub/);
   const down = await installer(get(), async () => { throw new TypeError("network down"); });
-  assert.equal(down.status, 502);
+  assert.equal(down.headers.get("X-Sparepool-Installer"), "refused");
   assert.match(await down.text(), /could not reach GitHub/);
 });
 

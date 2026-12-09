@@ -1,9 +1,13 @@
 // https://sparepool.dev/install.py: the one-line installer,
 //   curl -fsSL https://sparepool.dev/install.py | python3 -
 //
-// Served from GitHub, pinned to the commit of one release, and only if its bytes
-// hash to the value below: a moved tag or a new push cannot change what this
-// address runs. To move to a new release, change all three lines together:
+// The script itself is pinned: served from GitHub at the commit of one release,
+// and only if its bytes hash to the value below, so a moved tag or a new push
+// cannot change the script this address hands out. What the script then
+// installs is not pinned: it downloads sparepool's latest release (or the one
+// named by SPAREPOOL_REF). The v0.2.0 script falls back to the main branch when
+// GitHub's API refuses it; later scripts stop with a message instead.
+// To move to a new release, change all three lines together:
 //   git rev-list -n1 vX.Y.Z
 //   git show vX.Y.Z:install.py | shasum -a 256
 export const INSTALLER = {
@@ -22,10 +26,11 @@ function hex(buffer) {
   return [...new Uint8Array(buffer)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-function refuse(status, why) {
-  // A shell pipes this into python3: make the failure a Python error that says what happened.
+function refuse(why) {
+  // `curl -fsSL ... | python3 -` drops the body of an error status and python3 runs an empty
+  // program, so a failure is a 200 whose body is a Python error that says what happened.
   const text = `raise SystemExit(${JSON.stringify(why + " Install from GitHub instead: curl -fsSL " + INSTALLER.url + " | python3 -")})\n`;
-  return new Response(text, { status, headers: { ...TEXT, "Cache-Control": "no-store" } });
+  return new Response(text, { headers: { ...TEXT, "Cache-Control": "no-store", "X-Sparepool-Installer": "refused" } });
 }
 
 export async function installer(request, fetcher = fetch) {
@@ -34,16 +39,17 @@ export async function installer(request, fetcher = fetch) {
   }
   let upstream;
   try {
-    upstream = await fetcher(INSTALLER.url, { cf: { cacheTtl: 3600, cacheEverything: true } });
+    // Cache GitHub's answer at the edge only when it is the file: an error is asked again next time.
+    upstream = await fetcher(INSTALLER.url, { cf: { cacheEverything: true, cacheTtlByStatus: { "200": 3600, "300-599": 0 } } });
   } catch (e) {
-    return refuse(502, "sparepool.dev could not reach GitHub for the installer.");
+    return refuse("sparepool.dev could not reach GitHub for the installer.");
   }
   if (!upstream.ok) {
-    return refuse(502, `sparepool.dev got ${upstream.status} from GitHub for the installer.`);
+    return refuse(`sparepool.dev got ${upstream.status} from GitHub for the installer.`);
   }
   const body = await upstream.arrayBuffer();
   if (hex(await crypto.subtle.digest("SHA-256", body)) !== INSTALLER.sha256) {
-    return refuse(502, "The installer GitHub sent is not the one sparepool.dev pinned.");
+    return refuse("The installer GitHub sent is not the one sparepool.dev pinned.");
   }
   return new Response(request.method === "HEAD" ? null : body, {
     headers: { ...TEXT, "Cache-Control": "public, max-age=300", "X-Sparepool-Release": INSTALLER.release },
