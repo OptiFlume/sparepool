@@ -58,6 +58,7 @@ class Pool:
 
     def __init__(self, hosted=None, **store_args):
         store_args.setdefault("bundles", tempfile.mkdtemp())
+        store_args.setdefault("results", tempfile.mkdtemp())
         self.store = Store(**store_args)
         self.server = make_server(self.store, "127.0.0.1", 0, "test-token", hosted=hosted)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)

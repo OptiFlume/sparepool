@@ -2,15 +2,19 @@
 
 The box (hosts/) is a group of processes. It keeps a piece from getting in the
 owner's way; it does not keep a piece from reading the owner's files. That is
-fine for work you wrote, on machines you own, and for nothing else. A stronger
-box (a separate user, a virtual machine) would replace the box and nothing
-around it: the agent only uses the methods of Piece.
+fine for work you wrote, on machines you own, and for nothing else. A piece
+that names a VM image runs in a throwaway virtual machine instead (vm.py):
+its box replaces this one and nothing around it changes.
 """
 import os
+import shutil
+import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 
+from . import vm
 from .hosts import need
 
 
@@ -40,14 +44,27 @@ def piece_env(env=None, system=None, folder=None):
 
 
 def usage(pieces):
-    """{piece's box: (process ids, memory in GB)}. One look serves all the pieces an agent runs."""
-    return need().usage([p.box for p in pieces])
+    """{piece's box: (process ids, memory in GB)}. One look serves all the pieces an agent runs.
+
+    A VM piece's memory is mostly its VM's, which runs in a process of its own (see vm.py): it is added in.
+    """
+    out = need().usage([p.box for p in pieces])
+    vms = {p.box: p.box.vm_pid() for p in pieces if p.is_vm()}
+    vms = {box: pid for box, pid in vms.items() if pid}
+    if vms:
+        listing = subprocess.run(["ps", "-o", "pid=,rss=", "-p", ",".join(str(pid) for pid in vms.values())],
+                                 capture_output=True, text=True).stdout
+        rss = {int(a): int(b) / 2**20 for a, b in (line.split() for line in listing.splitlines() if line.strip())}
+        for box, pid in vms.items():
+            pids, gb = out.get(box, ([], 0.0))
+            out[box] = (pids, gb + rss.get(pid, 0.0))
+    return out
 
 
 class Piece:
     """One piece of work, running as its own group of processes."""
 
-    def __init__(self, info, background=True, env=None):
+    def __init__(self, info, background=True, env=None, agent="agent"):
         self.info = info                      # what the scheduler sent: id, cmd, need_gb, need_cores, ...
         self.background = background
         self.paused = False
@@ -55,9 +72,41 @@ class Piece:
         self.peak_gb = 0.0                    # the most memory it was seen holding
         self._paused_at = None
         self._out = tempfile.NamedTemporaryFile(prefix="sparepool-", suffix=".out", delete=False)
-        self.box = need().Box(info["cmd"], cwd=info.get("cwd"), env=piece_env(env),
-                              background=background, out=self._out)
+        # What the piece writes here goes back to whoever sent the job (`sparepool results JOB`).
+        self.results = tempfile.mkdtemp(prefix="sparepool-results-")
+        if self.is_vm():
+            spec = dict(vm.spec_of(info))
+            spec.setdefault("memory_gb", info.get("need_gb"))      # the VM is as big as the piece asked for
+            spec.setdefault("cpu", info.get("need_cores"))
+            self.box = vm.make_box(need().Box)(dict(info, vm=spec), work=info.get("work"), out=self.results,
+                                               agent=agent, background=background, log_to=self._out)
+        else:
+            self.box = need().Box(info["cmd"], cwd=info.get("cwd"),
+                                  env=piece_env(dict(env or {}, SPAREPOOL_OUT=self.results)),
+                                  background=background, out=self._out)
         self.started = time.time()
+
+    def is_vm(self):
+        return bool(self.info.get("vm"))
+
+    def guest(self):
+        return vm.guest_of(self.info) if self.is_vm() else None
+
+    def pack_results(self, limit_bytes):
+        """The results folder as a tar.gz: (path, bytes), (None, 0) when it is empty, or (None, why) when too big."""
+        if not os.listdir(self.results):
+            return None, 0
+        fd, path = tempfile.mkstemp(prefix="sparepool-results-", suffix=".tar.gz")
+        os.close(fd)
+        with tarfile.open(path, "w:gz") as tar:
+            for name in sorted(os.listdir(self.results)):
+                tar.add(os.path.join(self.results, name), arcname=name)
+        size = os.path.getsize(path)
+        if size > limit_bytes:
+            os.unlink(path)
+            return None, "its results were %.0f MB packed, over this Mac's limit of %.0f MB (results_mb)" % (
+                size / 2**20, limit_bytes / 2**20)
+        return path, size
 
     # --- watching -----------------------------------------------------
 
@@ -136,3 +185,4 @@ class Piece:
             os.unlink(self._out.name)
         except OSError:
             pass
+        shutil.rmtree(self.results, ignore_errors=True)

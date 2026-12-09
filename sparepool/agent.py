@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 
-from . import capacity, policy, readings, runner
+from . import capacity, policy, readings, runner, vm
 
 SETUP_GB = 4.0          # what a setup is assumed to need; it is stopped well past this
 SETUP_LIMIT_S = 1800
@@ -43,6 +43,7 @@ class Agent:
         self.yield_rule = yield_rule or policy.should_yield
         self.log = log or (lambda *a: print(time.strftime("%H:%M:%S"), *a, file=sys.stderr, flush=True))
         self.workspaces = workspaces  # where shipped projects are kept; None = this agent takes none
+        self.vms = vm.Inventory()     # the Tart images on this Mac, and how many VMs run (vm_slots > 0 only)
         self.pieces = []            # runner.Piece: the work, and any setup, running on this Mac now
         self.parked = []            # pieces taken from the scheduler whose project is not ready here yet
         self._outbox = []           # results the scheduler has not been told yet
@@ -86,8 +87,30 @@ class Agent:
     def _report(self, piece, outcome, exit_code=None, note=""):
         details = {"exit_code": exit_code, "output": piece.tail(), "peak_gb": round(piece.peak_gb, 2),
                    "seconds": round(piece.ran_s(), 1)}
+        if outcome in ("ok", "failed") and not piece.info.get("setup_for"):
+            note = self._send_results(piece, details, note)
         self._drop(piece)
         self._tell(piece.info["id"], outcome, note, **details)
+
+    def _send_results(self, piece, details, note):
+        """Send back what the piece wrote to $SPAREPOOL_OUT, before saying it is done (after that, the
+        scheduler no longer counts it as this Mac's). Returns the note, with any trouble added."""
+        try:
+            path, size = piece.pack_results(policy.settings["results_mb"] * 2**20)
+        except OSError as e:
+            path, size = None, "its results could not be packed (%s)" % e
+        if isinstance(size, str):
+            return (note + "; " if note else "") + size
+        if not path:
+            return note
+        try:
+            self.client.put_result(piece.info["id"], path)
+            details["results"] = size
+        except OSError as e:
+            note = (note + "; " if note else "") + "its results could not be sent (%s)" % e
+        finally:
+            os.unlink(path)
+        return note
 
     # --- one look at the Mac ------------------------------------------
 
@@ -290,10 +313,13 @@ class Agent:
         env = None
         if info.get("bundle"):                    # run inside this Mac's copy of the project
             folder = self.workspaces.path(info["bundle"])
+            if info.get("vm"):                    # the VM gets the copy, read-only, and runs in its own copy of it
+                info = dict(info, work=folder, vm_cwd=info.get("cwd") or "")
             info = dict(info, cwd=os.path.join(folder, info.get("cwd") or ""))
         if info.get("bundle") or info.get("setup_for"):
             env = self.workspaces.env()           # pieces and setups alike are told where the lasting cache is
-        self.pieces.append(runner.Piece(info, background=not (away or info.get("full_speed")), env=env))
+        self.pieces.append(runner.Piece(info, background=not (away or info.get("full_speed")), env=env,
+                                        agent=self.name))
         self.log(info["id"], "started", "(%s GB, %s cores)" % (info["need_gb"], info["need_cores"]))
 
     def _start_parked(self, reading, views, away):
@@ -318,6 +344,11 @@ class Agent:
         if time.time() < self._next_ask:
             return
         offer = policy.offer(reading, self.machine, views)
+        mine = sum(1 for p in self.pieces if p.is_vm()) + sum(1 for i in self.parked if i.get("vm"))
+        # A macOS VM counts against Apple's limit once it runs; until then (cloning, waiting) it is held here.
+        booting = sum(1 for p in self.pieces if p.is_vm() and not p.box.vm_pid() and p.guest() == "darwin")
+        booting += sum(1 for i in self.parked if i.get("vm") and vm.guest_of(i, self.vms) == "darwin")
+        offer.update(self.vms.offer(policy.settings["vm_slots"], mine, booting))
         got = False
         while len(self.pieces) < self.max_pieces:
             try:
@@ -345,12 +376,17 @@ class Agent:
             self._next_beat = min(self._next_beat, time.time() + self.beat_every_s)
             # What this piece was promised is no longer on offer.
             offer = dict(offer, gb=round(offer["gb"] - info["need_gb"], 2), cores=offer["cores"] - info["need_cores"])
+            if info.get("vm"):
+                offer["vm_slots"] = offer.get("vm_slots", 1) - 1
+                if vm.guest_of(info, self.vms) == "darwin":
+                    offer["macos_free"] = offer.get("macos_free", 1) - 1
             if offer["gb"] <= 0 or offer["cores"] <= 0:
                 return
 
     # --- running until told to stop -----------------------------------
 
     def run(self):
+        vm.sweep(self.name, self.log)             # VMs an earlier run left behind (a crash, a power cut)
         self.log("agent %s: %s, %s GB, %s cores%s" % (
             self.name, self.machine["model"], self.machine["memory_gb"], self.machine["cores"],
             "" if self.mode() == "lend" else ", %s (takes no work)" % self.mode()))

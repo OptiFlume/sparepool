@@ -78,12 +78,12 @@ class Client:
 
     # --- project packs: each on a connection of its own ----------------------
 
-    def _pack(self, method, sha, timeout, body=None, size=None):
+    def _pack(self, method, sha, timeout, body=None, size=None, where="/bundles/"):
         conn = self._connect(timeout)
         headers = {"Authorization": "Bearer " + self.token}
         if size is not None:
             headers["Content-Length"] = str(size)
-        conn.request(method, "/bundles/" + sha, body=body, headers=headers)
+        conn.request(method, where + sha, body=body, headers=headers)
         return conn, conn.getresponse()
 
     def has_bundle(self, sha):
@@ -116,6 +116,35 @@ class Client:
                 raise self._refused("/bundles/" + sha, response, response.read())
             with open(dest, "wb") as f:
                 shutil.copyfileobj(response, f)
+        finally:
+            conn.close()
+
+    # --- what a piece wrote to $SPAREPOOL_OUT ---------------------------------
+
+    def put_result(self, piece_id, path):
+        """Send back a piece's results (a tar.gz), while this machine runs that piece."""
+        with open(path, "rb") as f:
+            conn, response = self._pack("PUT", piece_id, 600, body=f, size=os.path.getsize(path), where="/results/")
+        try:
+            payload = response.read()
+            if response.status >= 400:
+                raise self._refused("/results/" + piece_id, response, payload)
+            return json.loads(payload)
+        finally:
+            conn.close()
+
+    def get_result(self, piece_id, dest):
+        """Download a piece's results to `dest`. False if the piece sent none back."""
+        conn, response = self._pack("GET", piece_id, 600, where="/results/")
+        try:
+            if response.status == 404:
+                response.read()
+                return False
+            if response.status >= 400:
+                raise self._refused("/results/" + piece_id, response, response.read())
+            with open(dest, "wb") as f:
+                shutil.copyfileobj(response, f)
+            return True
         finally:
             conn.close()
 

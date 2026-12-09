@@ -61,6 +61,15 @@ there. A
 new machine only **watches** at first: it reports what it could lend and runs
 nothing. It starts lending only when its own owner runs `sparepool lend`.
 
+On your own machines, install, join and lend in one line (add `--vm-slots 1` to
+let it run VM pieces):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/OptiFlume/sparepool/main/install.py | python3 - join CODE --lend
+```
+
+Leaving is one line too: `sparepool leave`.
+
 **4. Run your checks** on the group:
 
 ```sh
@@ -131,7 +140,7 @@ On the Mac that runs the scheduler, start it open to the home network and make
 a key for the new machine:
 
 ```sh
-python3 -m sparepool serve --host 0.0.0.0
+python3 -m sparepool serve --host 0.0.0.0             # or --at-login: keep it running from every login on
 python3 -m sparepool key add kitchen-air          # its join code goes on your clipboard
 ```
 
@@ -261,6 +270,39 @@ python3 -m sparepool pytest --cwd . --full-speed       # only where the owner is
   tight timings. It goes only to a machine whose owner is away, runs in front
   rather than behind, and is handed back to run elsewhere if the owner
   returns.
+
+## Run each piece in a throwaway VM
+
+A piece can run inside a fresh [Tart](https://tart.run) virtual machine on the
+Mac that takes it, instead of on the Mac itself:
+
+```sh
+sparepool submit --vm ghcr.io/cirruslabs/macos-sequoia-base:latest --ship --cwd ~/code/app \
+    --cmd "./run-ui-tests.sh" --need-gb 8 --cores 4 --wait --results ./out
+```
+
+- **On the lending Mac:** the image is cloned (seconds; a registry image is
+  pulled once and kept), the clone boots with no window, the project is copied
+  in, the command runs through Tart's guest agent, and the clone is stopped and
+  deleted whatever happened. Nothing it does reaches the Mac's own files.
+- **Which Macs:** only those whose owner turned VMs on
+  (`sparepool config vm_slots=1`, or `sparepool join CODE --vm-slots 1`), that
+  have Tart (`brew install cirruslabs/cli/tart`), and that have the image: a
+  registry image (`ghcr.io/...`) can be pulled anywhere, a local VM's name only
+  goes to the Macs that have it.
+- **Size:** `--need-gb` and `--cores` are the VM's memory and cores (4 GB and 2
+  by default with `--vm`). The VM is frozen, slowed and stopped like any other
+  piece when the owner needs the room.
+- **Apple's licence** lets a Mac run at most two macOS VMs at once, for
+  development and testing, on a Mac its owner owns or controls. sparepool
+  never starts a macOS VM past two on a Mac, counting the ones other tools
+  started. Linux images (`ghcr.io/cirruslabs/ubuntu:latest`) are not limited.
+- **The image** needs the Tart Guest Agent (Cirrus Labs' images have it).
+  `--setup` runs inside each fresh VM before the command.
+- **Results:** whatever a piece writes to `$SPAREPOOL_OUT` comes back. That
+  works for every piece, VM or not: `--results DIR` with `--wait`, or
+  `sparepool results JOB` later. Each Mac sends at most `results_mb` (200 MB)
+  per piece; the scheduler keeps results for a week.
 
 ## How it is laid out
 
@@ -398,12 +440,11 @@ runs `sparepool selftest` and the whole suite on macOS and on Windows.
 - **Proof on a Windows PC in use.** `sparepool selftest` passes on GitHub's
   Windows machines on every pull request, but no Windows PC has yet lent while
   its owner worked on it.
-- **A stronger box.** A piece runs as the machine's user and can read their
-  files. A separate user account per machine, then a virtual machine, before
-  anyone's machine but your household's.
+- **A stronger box for every piece.** A piece without `--vm` runs as the
+  machine's user and can read their files. VM pieces are the stronger box,
+  for Macs with Tart; a separate user account for the rest.
 - A machine that cannot set a project up still takes its pieces and fails them,
   where it should leave them for another machine.
-- Results larger than the last few thousand characters a piece printed.
 - Pieces ask for more memory than they use (1 GB asked, 0.14 GB typical in
   a real Python test suite); the scheduler could learn it.
 - The one-minute cool-down after giving room back is too short when the owner's

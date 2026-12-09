@@ -12,11 +12,14 @@ On the machine that runs the scheduler:
     sparepool key list | remove NAME the keys, and taking one away
     sparepool submit --cmd "..."     give the pool a job (one --cmd per piece)
     sparepool pytest --cwd DIR       give the pool a test suite, cut into pieces
+    sparepool submit --vm IMAGE ...  each piece in a throwaway Tart VM on a lending Mac
+    sparepool results JOB            download what the pieces wrote to $SPAREPOOL_OUT
     sparepool status [JOB]           what the pool, or one job, is doing
 
 On a machine that lends (its owner's commands):
     sparepool selftest               prove this machine's layer works
     sparepool join CODE              join the pool; starts at login, watching only
+    sparepool join CODE --lend --vm-slots 1   join and lend at once, VMs included
     sparepool lend | watch | pause   lend, only report, or hand everything back
     sparepool leave                  stop, and no longer start at login
     sparepool capacity               what this machine could lend right now
@@ -36,6 +39,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tarfile
 import time
 import urllib.error
 
@@ -99,6 +103,21 @@ def _client(url=None):
 
 
 def serve(a):
+    if a.at_login or a.not_at_login:
+        os.makedirs(HOME, mode=0o700, exist_ok=True)
+        if a.not_at_login:
+            gone = login.remove_scheduler(HOME)
+            print("The scheduler no longer starts at login%s." % (" (%s removed)" % gone if gone else ""))
+            return
+        _token(create=True)
+        door.ensure_cert(HOME)
+        args = ["--host", a.host, "--port", str(a.port)] + (["--hosted"] if a.hosted else []) + (
+            ["--plain"] if a.plain else [])
+        path = login.install_scheduler(HOME, args)
+        print("The scheduler runs now and from every login on (%s); its log is %s." % (path, _path("scheduler.log")))
+        if a.host not in ("127.0.0.1", "localhost", "::1"):
+            print("Bring in a Mac: sparepool key add NAME  (then on that Mac: sparepool join CODE --lend)")
+        return
     token = _token(create=True)
     os.makedirs(HOME, mode=0o700, exist_ok=True)
     if a.plain and a.host not in ("127.0.0.1", "localhost", "::1"):
@@ -238,6 +257,7 @@ def create(a):
     print("Made the group %s at %s. Its owner's key is in %s: whoever holds it owns the group."
           % (a.name, url, _path("key")))
     _start(url, a.name_here or _this_machine(), made["key"], "ca", a.no_login, made["group"])
+    _join_extras(a)
     print("Bring in another machine: sparepool invite NAME")
 
 
@@ -349,6 +369,17 @@ def join(a):
     except urllib.error.HTTPError as e:
         sys.exit("Cannot join: the coordinator refused (%s)." % _why(e))
     print("Joined %s as %s: the door and the key work." % (code["u"], code["n"]))
+    _join_extras(a)
+
+
+def _join_extras(a):
+    """join and create: --vm-slots and --lend, so a Mac is ready in one command."""
+    if getattr(a, "vm_slots", None) is not None:
+        policy.save(_path("config.json"), {"vm_slots": a.vm_slots})
+        print("VMs: up to %d at once here (`sparepool config vm_slots=N` changes it)." % a.vm_slots)
+    if getattr(a, "lend", False):
+        write_mode("lend")
+        print("Lending now: work runs when this machine has room. `sparepool pause` stops it.")
 
 
 MODES = ("lend", "watch", "pause")
@@ -458,25 +489,95 @@ def _ship(client, cwd):
     return sha, inside
 
 
+def _vm_need(a):
+    """--vm IMAGE: the VM a piece runs in, sized by --need-gb and --cores. None without --vm."""
+    if not getattr(a, "vm", None):
+        return None
+    from .vm import guess_guest
+    return {"image": a.vm, "insecure": bool(getattr(a, "vm_insecure", False)),
+            "guest": getattr(a, "vm_guest", None) or guess_guest(a.vm)}
+
+
+def _sizes(a, vm_need):
+    """--need-gb and --cores, or their defaults: a VM needs more room than a command."""
+    gb = a.need_gb if a.need_gb is not None else (4.0 if vm_need else 1.0)
+    cores = a.cores if a.cores is not None else (2 if vm_need else 1)
+    return gb, cores
+
+
+def fetch_results(client, job, to):
+    """Download every piece's results into TO/<piece>/. Returns how many pieces sent some back."""
+    got = 0
+    for p in job["pieces"]:
+        if not p.get("results"):
+            continue
+        folder = os.path.join(to, p["id"])
+        os.makedirs(folder, exist_ok=True)
+        packed = os.path.join(folder, ".results.tar.gz")
+        if client.get_result(p["id"], packed):
+            with tarfile.open(packed) as tar:
+                _extract(tar, folder)
+            os.unlink(packed)
+            got += 1
+    return got
+
+
+def _extract(tar, folder):
+    """Unpack results, keeping every file inside `folder`: no absolute paths, no .., no links or devices."""
+    if hasattr(tarfile, "data_filter"):
+        tar.extractall(folder, filter="data")
+        return
+    root = os.path.realpath(folder)
+    for m in tar.getmembers():
+        target = os.path.realpath(os.path.join(folder, m.name))
+        if not (m.isfile() or m.isdir()) or not (target == root or target.startswith(root + os.sep)):
+            continue
+        tar.extract(m, folder)
+
+
+def results(a):
+    client = _client(a.scheduler)
+    job = client.job(a.job)
+    to = os.path.abspath(a.to or os.path.join("sparepool-results", a.job))
+    got = fetch_results(client, job, to)
+    print("%d of %d pieces sent results back%s" % (got, len(job["pieces"]), "; in " + to if got else ""))
+
+
 def submit(a):
     client = _client(a.scheduler)
-    bundle = None
+    bundle, setup = None, None
     if a.file:
         spec = json.load(open(a.file))
         name, pieces = spec.get("name", a.name), spec["pieces"]
     else:
         name, cwd = a.name, a.cwd
+        vm_need = _vm_need(a)
         if a.ship:
             bundle, cwd = _ship(client, os.path.abspath(a.cwd or "."))
-        pieces = [{"cmd": c, "cwd": cwd, "need_gb": a.need_gb, "need_cores": a.cores, "est_s": a.est_s,
-                   "limit_s": a.limit_s, "os": _os_need(a.os), "full_speed": a.full_speed} for c in a.cmd]
+        elif vm_need and cwd:
+            sys.exit("--cwd with --vm: the VM sees only a shipped project. Add --ship.")
+        gb, cores = _sizes(a, vm_need)
+        cmds = a.cmd
+        if vm_need and a.setup:
+            cmds = ["(%s) && (%s)" % (a.setup, c) for c in cmds]   # set up inside each fresh VM, not on the Mac
+        elif bundle:
+            setup = a.setup
+        pieces = [{"cmd": c, "cwd": cwd, "need_gb": gb, "need_cores": cores, "est_s": a.est_s,
+                   "limit_s": a.limit_s, "os": "darwin" if vm_need else _os_need(a.os), "full_speed": a.full_speed,
+                   "vm": vm_need} for c in cmds]
     if not pieces:
         sys.exit("Nothing to run: give --cmd once per piece, or a job file.")
-    job = client.submit(name, pieces, bundle, a.setup if bundle else None)
+    if any(p.get("vm") for p in pieces) and "vm" not in client.status().get("features", []):
+        # An older scheduler would drop the VM and run the command on the lending Mac itself.
+        sys.exit("This scheduler is older than VM pieces: update it before sending --vm work.")
+    job = client.submit(name, pieces, bundle, setup)
     print(job)
     if a.wait:
         state, _ = _wait(client, job)
         _print_job(state)
+        if a.results:
+            got = fetch_results(client, state, os.path.abspath(a.results))
+            print("results from %d pieces in %s" % (got, os.path.abspath(a.results)))
         return 0 if state["counts"].get("failed", 0) == 0 else 1
 
 
@@ -488,7 +589,7 @@ def run_pytest(a):
         sys.exit("No test files (test_*.py) under %s in %s." % (", ".join(a.paths or ["tests"]), cwd))
     seconds = pytest_adapter.seconds_from_junit(a.junit, cwd) if a.junit else {}
     seconds.update(pytest_adapter.recall(HOME, cwd))             # our own runs know better than an old report
-    pieces = pytest_adapter.pieces(cwd, a.python, files, seconds, a.target_s, a.need_gb, a.cores,
+    pieces = pytest_adapter.pieces(cwd, a.python, files, seconds, a.target_s, a.need_gb or 1.0, a.cores or 1,
                                    shlex.split(a.pytest_args), a.limit_s, _os_need(a.os), a.full_speed)
     bundle = None
     if a.ship:
@@ -501,6 +602,9 @@ def run_pytest(a):
     if a.wait:
         state, wall_s = _wait(client, job)
         _print_summary(state, wall_s)
+        if a.results:
+            print("  results from %d pieces in %s" % (fetch_results(client, state, os.path.abspath(a.results)),
+                                                     os.path.abspath(a.results)))
         print("  remembered how long %d files took" % pytest_adapter.remember(HOME, cwd, state))
         return 0 if state["counts"].get("failed", 0) == 0 else 1
 
@@ -582,6 +686,8 @@ def main(argv=None):
     p = sub.add_parser("serve", help="run the scheduler on this machine")
     p.add_argument("--host", default="127.0.0.1", help="0.0.0.0 lets other machines on the network reach it")
     p.add_argument("--port", type=int, default=7878)
+    p.add_argument("--at-login", action="store_true", help="keep it running: now, and from every login on (macOS)")
+    p.add_argument("--not-at-login", action="store_true", help="stop it and no longer start it at login")
     p.add_argument("--hosted", action="store_true", help="a coordinator anyone may start a group on, within limits")
     p.add_argument("--plain", action="store_true",
                    help="no encryption here: a proxy in front (e.g. Caddy) holds the public certificate")
@@ -600,6 +706,8 @@ def main(argv=None):
     p.add_argument("--name-here", help="this machine's name in the group (default: its host name)")
     p.add_argument("--replace", action="store_true", help="leave the pool this machine is in for the new group")
     p.add_argument("--no-login", action="store_true", help="do not start at login; run `sparepool agent` by hand")
+    p.add_argument("--lend", action="store_true", help="lend at once, instead of only watching first")
+    p.add_argument("--vm-slots", type=int, help="let this Mac run up to N VM pieces at once (needs Tart; at most 2)")
     p.set_defaults(run=create)
 
     p = sub.add_parser("invite", help="a join code for another machine of the group")
@@ -635,6 +743,8 @@ def main(argv=None):
     p.add_argument("code")
     p.add_argument("--replace", action="store_true", help="leave the pool this machine is in for this one")
     p.add_argument("--no-login", action="store_true", help="do not start at login; run `sparepool agent` by hand")
+    p.add_argument("--lend", action="store_true", help="lend at once, instead of only watching first")
+    p.add_argument("--vm-slots", type=int, help="let this Mac run up to N VM pieces at once (needs Tart; at most 2)")
     p.set_defaults(run=join)
 
     for mode, text in (("lend", "lend this machine's spare room"), ("watch", "take no work, only report"),
@@ -659,9 +769,15 @@ def main(argv=None):
     p.add_argument("--name", default="job")
     p.add_argument("--cmd", action="append", default=[], help="one piece of work; repeat for more")
     p.add_argument("--cwd", help="folder to run in (must exist on the Mac that runs it)")
-    p.add_argument("--need-gb", type=float, default=1.0)
-    p.add_argument("--cores", type=int, default=1)
+    p.add_argument("--need-gb", type=float, help="memory one piece needs (default 1; with --vm 4, the VM's size)")
+    p.add_argument("--cores", type=int, help="cores one piece needs (default 1; with --vm 2, the VM's size)")
     p.add_argument("--est-s", type=float, default=60, help="roughly how long one piece takes")
+    p.add_argument("--vm", metavar="IMAGE", help="run each piece in a throwaway Tart VM of this image, e.g. "
+                   "ghcr.io/cirruslabs/macos-sequoia-base:latest or a local VM's name")
+    p.add_argument("--vm-insecure", action="store_true", help="pull --vm over plain HTTP (a registry on your LAN)")
+    p.add_argument("--vm-guest", choices=["darwin", "linux"],
+                   help="what the --vm image runs (default: guessed from its name; macOS VMs are limited to 2 a Mac)")
+    p.add_argument("--results", metavar="DIR", help="with --wait: download what pieces wrote to $SPAREPOOL_OUT")
     p.add_argument("--limit-s", type=float, default=0, help="stop a piece as failed after this long (0: no limit)")
     p.add_argument("--ship", action="store_true",
                    help="send the project at --cwd (its git-tracked files, as they are now) so any Mac can run it")
@@ -687,12 +803,19 @@ def main(argv=None):
     p.add_argument("--setup", help="with --ship: a command each Mac runs once in its copy before any piece")
     p.add_argument("--need-gb", type=float, default=1.0)
     p.add_argument("--cores", type=int, default=1)
+    p.add_argument("--results", metavar="DIR", help="with --wait: download what pieces wrote to $SPAREPOOL_OUT")
     p.add_argument("--os", default="here", help="the system it must run on: here (default), any, darwin, win32, linux")
     p.add_argument("--full-speed", action="store_true", help="only where the owner is away, never behind them")
     p.add_argument("--scheduler")
     p.add_argument("--name")
     p.add_argument("--wait", action="store_true", help="wait for the job and print how it went")
     p.set_defaults(run=run_pytest)
+
+    p = sub.add_parser("results", help="download what a job's pieces wrote to $SPAREPOOL_OUT")
+    p.add_argument("job")
+    p.add_argument("--to", help="folder to put them in (default: sparepool-results/JOB)")
+    p.add_argument("--scheduler")
+    p.set_defaults(run=results)
 
     p = sub.add_parser("status", help="what the pool, or one job, is doing")
     p.add_argument("job", nargs="?")

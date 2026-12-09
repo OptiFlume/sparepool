@@ -24,6 +24,8 @@ DEFAULTS = {
     "cool_down_s": 60.0,      # after giving room back, wait this long before asking for more work
     "lend_on_battery": 0,     # 1: a laptop lends on battery too; 0: only on mains power
     "max_heat": 1,            # lend up to this heat (0 nominal, 1 fair, 2 serious); above it, work freezes
+    "vm_slots": 0,            # VM pieces this Mac may run at once (0: none; at most 2 macOS VMs run on a Mac)
+    "results_mb": 200,        # the most a piece may send back from $SPAREPOOL_OUT, packed
 }
 settings = dict(DEFAULTS)
 _source = {"path": None, "stamp": None}
@@ -246,11 +248,22 @@ def should_yield(reading, running):
 # --- which piece goes where (scheduler side) -----------------------------
 
 def suits(piece, offer, machine):
-    """Can this machine run this piece now? Its system must match, and full-speed work needs the owner away."""
+    """Can this machine run this piece now? Its system must match, full-speed work needs the owner away,
+    and a VM piece needs a free VM slot and its image (or an image in a registry, which it can pull)."""
     if piece.get("os") and piece["os"] != machine.get("os"):
         return False
     if piece.get("full_speed") and not offer.get("away"):
         return False
+    if piece.get("vm"):
+        spec = json.loads(piece["vm"]) if isinstance(piece["vm"], str) else piece["vm"]
+        if offer.get("vm_slots", 0) < 1:
+            return False
+        image, local = spec.get("image", ""), offer.get("vm_images") or {}
+        if "/" not in image and image not in local:
+            return False                   # a local image only where it is; a registry image anywhere
+        guest = local.get(image) or spec.get("guest") or "darwin"
+        if guest == "darwin" and offer.get("macos_free", 0) < 1:
+            return False                   # Apple's licence: at most two macOS VMs on one Mac
     return piece["need_gb"] <= offer["gb"] and piece["need_cores"] <= offer["cores"]
 
 
@@ -267,7 +280,7 @@ def choose(waiting, offer, machine=None):
 # --- keys -----------------------------------------------------------------
 
 KEY_ACTIONS = ("status", "job", "readings", "submit", "put_pack", "get_pack", "pull", "beat", "done",
-               "keys", "invite", "forget")
+               "keys", "invite", "forget", "put_result", "get_result")
 
 
 def key_may(kind, action, holds_pack=False):
@@ -287,6 +300,9 @@ def key_may(kind, action, holds_pack=False):
       keys       list the group's keys
       invite     make a key for another machine
       forget     take a machine out of the group
+      put_result send back what a piece wrote to $SPAREPOOL_OUT; `holds_pack`
+                 here says whether this machine is running that piece now
+      get_result download a piece's results
 
     A send key belongs to someone who gives the pool work. Work is commands
     that run on every machine, so a send key is already trusted with
@@ -304,6 +320,8 @@ def key_may(kind, action, holds_pack=False):
         return True                     # the machine's own work, and nothing else
     if action == "get_pack":
         return holds_pack               # a project's files only while it runs a piece of that project
+    if action == "put_result":
+        return holds_pack               # results only for the piece it is running, never another's
     # Not "status" (who else is in the pool and what they offer), not "job"
     # (other people's commands and output), not "submit" or "put_pack"
     # (giving work to every machine). A stolen lend key gets one machine's

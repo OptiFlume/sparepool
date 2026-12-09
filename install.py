@@ -14,6 +14,11 @@ command's folder on this user's PATH. Run it again to update; a machine that
 already starts sparepool at login is moved onto the new code and restarted.
 
 SPAREPOOL_REF=v0.2.0 picks a release or branch (default: the latest release).
+
+Anything after `python3 -` is a sparepool command run once it is installed, so
+one line brings a Mac into a pool and lends it:
+
+    curl -fsSL .../install.py | python3 - join CODE --lend
 """
 import json
 import os
@@ -150,6 +155,21 @@ def move_login_item(code):
     return done.stdout.strip() or None
 
 
+def move_scheduler(code):
+    """A Mac that runs the scheduler at login: start it again on the new code, with the same arguments."""
+    home = os.path.expanduser(os.environ.get("SPAREPOOL_HOME", "~/.sparepool"))
+    script = ("import plistlib, sys, os; from sparepool import login\n"
+              "path, _ = login.scheduler_plan(sys.argv[1], [])\n"
+              "if os.path.exists(path):\n"
+              "    args = plistlib.load(open(path, 'rb'))['ProgramArguments']\n"
+              "    print(login.install_scheduler(sys.argv[1], args[args.index('serve') + 1:]))")
+    if sys.platform != "darwin" or os.environ.get("SPAREPOOL_NO_LOGIN"):
+        return None
+    done = subprocess.run([sys.executable, "-c", script, home], env=dict(os.environ, PYTHONPATH=code),
+                          capture_output=True, text=True)
+    return done.stdout.strip() or None
+
+
 def main():
     if sys.version_info < (3, 9):
         raise SystemExit("sparepool needs Python 3.9 or later; this is %s." % sys.version.split()[0])
@@ -175,10 +195,15 @@ def main():
     moved = move_login_item(code)
     if moved:
         print("The agent that starts at login now runs this copy, and was restarted (%s)." % moved)
-    else:
+    if move_scheduler(code):
+        print("The scheduler that starts at login now runs this copy, and was restarted.")
+    if sys.argv[1:]:                                       # `python3 - join CODE --lend`: do it now
+        print("$ sparepool " + " ".join(sys.argv[1:]), flush=True)
+        return subprocess.call([command] + sys.argv[1:])
+    if not moved:
         print("Next: `sparepool create our-macs` for a group of your own machines, "
               "or `sparepool join CODE` with a code you were given.")
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

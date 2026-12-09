@@ -48,11 +48,13 @@ create table if not exists pieces (
   limit_s real,                  -- stopped as failed after running this long; null = no limit
   os text,                       -- the system it must run on (darwin, win32, linux); null = any
   full_speed integer default 0,  -- 1: only on a machine whose owner is away, never behind the owner
+  vm text,                       -- JSON {"image", "cpu", "memory_gb"}: run inside a throwaway VM of this image; null = no VM
   state text,                    -- waiting, running, ok, failed
   agent text, lease_until real,
   cut_offs integer default 0,    -- times a Mac took its room back mid-run
   lost integer default 0,        -- times a Mac went silent mid-run
-  exit_code integer, seconds real, peak_gb real, output text, note text);
+  exit_code integer, seconds real, peak_gb real, output text, note text,
+  results integer);              -- bytes of results the machine sent back from $SPAREPOOL_OUT, or null
 create table if not exists agents (name text primary key, seen real, offer text, machine text);
 create table if not exists readings (agent text, t real, line text, primary key (agent, t)) without rowid;
 create index if not exists pieces_by_state on pieces (state, lease_until);
@@ -105,11 +107,11 @@ class ReadyQueue:
     """The waiting pieces, in memory: {shape: heap of (-est_s, rowid, id)}.
 
     A shape is what decides whether a piece suits a machine: (os, full_speed,
-    need_gb, need_cores). Every piece of one shape suits the same machines, so
+    need_gb, need_cores, vm). Every piece of one shape suits the same machines, so
     only the longest of each shape (the top of its heap) needs to be shown to
     the placement rule.
     """
-    COLUMNS = "rowid, id, os, full_speed, need_gb, need_cores, est_s, grp"
+    COLUMNS = "rowid, id, os, full_speed, need_gb, need_cores, est_s, grp, vm"
 
     def __init__(self, rows=(), group=""):
         self.shapes, self.size, self.group = {}, 0, group
@@ -118,7 +120,8 @@ class ReadyQueue:
 
     @staticmethod
     def shape(row):
-        return (row["os"], int(row["full_speed"] or 0), row["need_gb"], row["need_cores"])
+        return (row["os"], int(row["full_speed"] or 0), row["need_gb"], row["need_cores"],
+                row["vm"] if "vm" in row.keys() else None)
 
     def add(self, row):
         heapq.heappush(self.shapes.setdefault(self.shape(row), []), (-row["est_s"], row["rowid"], row["id"]))
@@ -127,10 +130,11 @@ class ReadyQueue:
     def tops(self):
         """The longest waiting piece of each shape, oldest first, as the placement rule reads pieces."""
         out = []
-        for (os_name, full_speed, need_gb, need_cores), heap in self.shapes.items():
+        for (os_name, full_speed, need_gb, need_cores, vm), heap in self.shapes.items():
             neg_est, rowid, piece_id = heap[0]
             out.append({"id": piece_id, "est_s": -neg_est, "os": os_name, "full_speed": full_speed,
-                        "need_gb": need_gb, "need_cores": need_cores, "rowid": rowid, "grp": self.group})
+                        "need_gb": need_gb, "need_cores": need_cores, "rowid": rowid, "grp": self.group,
+                        "vm": vm})
         return sorted(out, key=lambda p: p["rowid"])      # ties between equal lengths go to the older piece
 
     def take(self, piece):
@@ -178,9 +182,12 @@ class Queues:
 class Store:
     """Everything the scheduler knows, in one SQLite file."""
 
-    def __init__(self, path=":memory:", lease_s=60, max_cut_offs=20, bundles=None):
+    def __init__(self, path=":memory:", lease_s=60, max_cut_offs=20, bundles=None, results=None):
         self.lease_s, self.max_cut_offs = lease_s, max_cut_offs
         self.bundles = bundles                     # folder where project packs are kept; None = no shipping
+        # Folder where pieces' results are kept; by default beside the packs. None = results are not kept.
+        self.results = results or (os.path.join(os.path.dirname(os.path.abspath(bundles)), "results")
+                                   if bundles else None)
         self._lock = threading.RLock()
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self._db.row_factory = sqlite3.Row
@@ -192,7 +199,8 @@ class Store:
         self._pruned = 0.0                                 # when readings past readings.KEEP_S were last dropped
         self._db.executescript(SCHEMA)
         have = {row[1] for row in self._db.execute("pragma table_info(pieces)")}
-        for column, kind in (("limit_s", "real"), ("os", "text"), ("full_speed", "integer default 0")):
+        for column, kind in (("limit_s", "real"), ("os", "text"), ("full_speed", "integer default 0"),
+                             ("vm", "text"), ("results", "integer")):
             if column not in have:
                 self._db.execute("alter table pieces add column %s %s" % (column, kind))   # an older pool file
         have = {row[1] for row in self._db.execute("pragma table_info(jobs)")}
@@ -400,7 +408,8 @@ class Store:
         rows = [("%s-%d" % (job, i), job, i, p["cmd"], p.get("cwd"),
                  float(p.get("need_gb", 1)), int(p.get("need_cores", 1)), float(p.get("est_s", 60)),
                  float(p["limit_s"]) if p.get("limit_s") else None,
-                 p.get("os") or None, 1 if p.get("full_speed") else 0, group) for i, p in enumerate(pieces)]
+                 p.get("os") or None, 1 if p.get("full_speed") else 0, _vm_text(p.get("vm")), group)
+                for i, p in enumerate(pieces)]
         with self._change():
             ready = self.ready()
             self._within(group, "jobs_per_hour")
@@ -409,7 +418,7 @@ class Store:
                              (job, name, time.time(), bundle, setup, group))
             self._db.executemany(
                 "insert into pieces (id, job, idx, cmd, cwd, need_gb, need_cores, est_s, limit_s, os,"
-                " full_speed, grp, state) values (?,?,?,?,?,?,?,?,?,?,?,?, 'waiting')", rows)
+                " full_speed, vm, grp, state) values (?,?,?,?,?,?,?,?,?,?,?,?,?, 'waiting')", rows)
             added = self._rows("select %s from pieces where job=? order by rowid" % ReadyQueue.COLUMNS, (job,))
         for row in added:
             ready.add(row)
@@ -478,7 +487,8 @@ class Store:
                               [agent] + piece_ids)
         return [r["id"] for r in mine]
 
-    def finish(self, agent, piece_id, outcome, exit_code=None, seconds=None, output="", note="", peak_gb=None):
+    def finish(self, agent, piece_id, outcome, exit_code=None, seconds=None, output="", note="", peak_gb=None,
+               results=None):
         """outcome: "ok", "failed", or "cut_off" (the Mac took its room back; run it again)."""
         with self._change():
             rows = self._rows("select rowid, * from pieces where id=? and agent=? and state='running'",
@@ -494,9 +504,45 @@ class Store:
             if outcome == "cut_off":
                 outcome, note = "failed", "cut off %d times; no Mac kept room for it" % (rows[0]["cut_offs"] + 1)
             self._db.execute(
-                "update pieces set state=?, exit_code=?, seconds=?, peak_gb=?, output=?, note=? where id=?",
-                ("ok" if outcome == "ok" else "failed", exit_code, seconds, peak_gb, output, note, piece_id))
+                "update pieces set state=?, exit_code=?, seconds=?, peak_gb=?, output=?, note=?, results=? where id=?",
+                ("ok" if outcome == "ok" else "failed", exit_code, seconds, peak_gb, output, note,
+                 int(results) if results else None, piece_id))
             return True
+
+    # --- results: what a piece wrote to $SPAREPOOL_OUT ----------------------
+
+    def result_path(self, piece_id):
+        """Where a piece's results are kept, or None if results are not kept or the id is not one."""
+        if not self.results or not re.fullmatch(r"[0-9a-f]{8}-[0-9]{1,7}", piece_id or ""):
+            return None
+        return os.path.join(self.results, piece_id + ".tar.gz")
+
+    def runs(self, agent, piece_id):
+        """Is this machine running this piece now? Only then may it send the piece's results."""
+        with self._lock:
+            return bool(self._db.execute("select 1 from pieces where id=? and agent=? and state='running'",
+                                         (piece_id, agent)).fetchone())
+
+    def piece_group(self, piece_id):
+        """The group a piece belongs to, or None if there is no such piece."""
+        with self._lock:
+            row = self._db.execute("select grp from pieces where id=?", (piece_id,)).fetchone()
+        return (row[0] or HOME) if row else None
+
+    def prune_results(self, keep_s=7 * 86400):
+        """Results older than a week are deleted: fetch them with `sparepool results JOB` before then."""
+        if not self.results or not os.path.isdir(self.results):
+            return 0
+        gone, now = 0, time.time()
+        for name in os.listdir(self.results):
+            path = os.path.join(self.results, name)
+            try:
+                if now - os.path.getmtime(path) > keep_s:
+                    os.unlink(path)
+                    gone += 1
+            except OSError:
+                pass
+        return gone
 
     def job(self, job_id, group=HOME):
         """One job of this group, with its pieces; None if there is none (or it is another group's)."""
@@ -531,6 +577,7 @@ class Store:
             del a["grp"]
         found = self.group(group)
         return {"agents": agents, "pieces": {c["state"]: c["n"] for c in counts}, "jobs": jobs, "now": time.time(),
+                "features": FEATURES,
                 "group": {"id": group, "name": found["name"], "limits": found["limits"]} if found else None}
 
 
@@ -606,6 +653,8 @@ ACTIONS = {("GET", "/status"): "status", ("POST", "/jobs"): "submit", ("POST", "
 MAX_HEADERS = 16 * 1024          # a request's first line and headers together
 MAX_JSON = 64 * 2**20            # a request's JSON body (a job of many pieces)
 IDLE_S = 120                     # a kept connection with nothing said for this long is closed
+FEATURES = ["vm", "results"]     # what this scheduler understands; a client checks before relying on one
+RESULT_MAX = 2 * 2**30           # the most a piece may send back from $SPAREPOOL_OUT, on your own scheduler
 
 
 class Door:
@@ -722,7 +771,17 @@ class Door:
             return None, (401, "wrong or missing key")
         if self.hosted and key["group"] != HOME and not self.hosted.may_ask(key["name"], time.time()):
             return None, (429, "too many requests from this key; slow down")
-        sha = None
+        sha = piece = None
+        if path.startswith("/results/") and method in ("GET", "PUT"):
+            action, piece = ("put_result" if method == "PUT" else "get_result"), path[len("/results/"):]
+            if not self.store.result_path(piece) or self.store.piece_group(piece) != key["group"]:
+                return None, (404, "no such piece")
+            holds = method == "PUT" and key["name"] is not None and self.store.runs(key["name"], piece)
+            if key["kind"] == "send" and method == "PUT":
+                holds = True                 # a send key may do anything in its own group
+            if not self.may(key["kind"], action, holds):
+                return None, (403, "a %s key may not do this" % key["kind"])
+            return key, None
         if path.startswith("/bundles/") and method in ("HEAD", "GET", "PUT"):
             action, sha = ("put_pack" if method == "PUT" else "get_pack"), path[len("/bundles/"):]
         elif method == "GET" and path.startswith("/jobs/"):
@@ -761,6 +820,8 @@ class Door:
             await self._reply(writer, refused[0], {"error": refused[1]}, keep=False)
             return False
         group = key["group"]
+        if path.startswith("/results/"):
+            return await self._result(method, path[len("/results/"):], length, reader, writer, keep)
         if method == "PUT":
             if self.hosted and group != HOME and length > self.hosted.pack_bytes:
                 await self._reply(writer, 413, {"error": "a project pack may be at most %d MB here"
@@ -823,7 +884,8 @@ class Door:
                 else:
                     answer = {"taken": store.finish(
                         agent, data["piece"], data["outcome"], data.get("exit_code"), data.get("seconds"),
-                        data.get("output", ""), data.get("note", ""), data.get("peak_gb"))}
+                        data.get("output", ""), data.get("note", ""), data.get("peak_gb"),
+                        data.get("results"))}
         except Full as e:
             await self._reply(writer, 429, {"error": str(e)}, keep)
             return True
@@ -881,6 +943,35 @@ class Door:
                 await writer.drain()
         return True
 
+    async def _result(self, method, piece, length, reader, writer, keep):
+        """PUT: a machine sends back what its piece wrote to $SPAREPOOL_OUT (a tar.gz). GET: fetch it."""
+        target = self.store.result_path(piece)
+        if method == "GET":
+            if not os.path.exists(target):
+                await self._reply(writer, 404, {"error": "this piece sent back no results"}, keep)
+                return True
+            return await self._send_pack(target, writer, keep)
+        limit = self.hosted.pack_bytes if self.hosted else RESULT_MAX
+        if length > limit:
+            await self._reply(writer, 413, {"error": "results may be at most %d MB" % (limit // 2**20)}, keep=False)
+            return False
+        os.makedirs(self.store.results, mode=0o700, exist_ok=True)
+        left = length
+        with tempfile.NamedTemporaryFile(dir=self.store.results, delete=False) as tmp:
+            while left > 0:
+                block = await reader.read(min(left, 1 << 20))
+                if not block:
+                    break
+                tmp.write(block)
+                left -= len(block)
+        if left:
+            os.unlink(tmp.name)
+            return False
+        os.replace(tmp.name, target)
+        self.store.prune_results()
+        await self._reply(writer, 200, {"kept": length}, keep)
+        return True
+
     async def _put(self, path, length, reader, writer, keep, group=HOME):
         """Take a project pack. It is kept only if its contents match the sha256 in its name."""
         target = self.store.bundle_path(path[len("/bundles/"):])
@@ -902,6 +993,26 @@ class Door:
         self.store.keep_pack(os.path.basename(target)[:64], group)
         await self._reply(writer, 200, {"kept": True}, keep)
         return True
+
+
+def _vm_text(vm):
+    """A piece's VM need as the JSON text the scheduler keeps, or None. Only an image name, a CPU count and
+    a memory size: nothing else from a job reaches the lending Mac's Tart."""
+    if not vm:
+        return None
+    spec = json.loads(vm) if isinstance(vm, str) else vm
+    image = spec.get("image")
+    if not isinstance(image, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,250}", image):
+        raise ValueError("a VM image is a Tart name or a registry reference, e.g. ghcr.io/cirruslabs/macos-sequoia-base:latest")
+    out = {"image": image}
+    for field, kind in (("cpu", int), ("memory_gb", float)):
+        if spec.get(field):
+            out[field] = kind(spec[field])
+    if spec.get("insecure"):
+        out["insecure"] = True
+    if spec.get("guest") in ("darwin", "linux"):
+        out["guest"] = spec["guest"]
+    return json.dumps(out, sort_keys=True)
 
 
 def _name(name):
