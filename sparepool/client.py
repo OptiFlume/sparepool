@@ -9,7 +9,6 @@ import io
 import json
 import os
 import shutil
-import ssl
 import threading
 import urllib.error
 import urllib.parse
@@ -26,7 +25,7 @@ class Client:
         self._host, self._port = parts.hostname, parts.port or (443 if self._https else 80)
         self._ctx = None
         if self._https:
-            self._ctx = door.client_context(cafile) if cafile else ssl.create_default_context()
+            self._ctx = door.client_context(cafile) if cafile else door.public_context()
         self._conn = None
         self._lock = threading.Lock()
 

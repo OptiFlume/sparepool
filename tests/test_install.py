@@ -2,11 +2,13 @@
 import io
 import os
 import shutil
+import ssl
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+import urllib.error
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -20,9 +22,9 @@ class Installer(unittest.TestCase):
                         SPAREPOOL_NO_PATH="1", SPAREPOOL_FROM=ROOT)
         self.env.pop("PYTHONPATH", None)
 
-    def install(self, **env):
+    def install(self, cwd=None, **env):
         done = subprocess.run([sys.executable, os.path.join(ROOT, "install.py")], env=dict(self.env, **env),
-                              capture_output=True, text=True, timeout=120, cwd=self.home)
+                              capture_output=True, text=True, timeout=120, cwd=cwd or self.home)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         return done.stdout
 
@@ -42,6 +44,28 @@ class Installer(unittest.TestCase):
         base = os.path.join(self.home, "local" if sys.platform == "win32" else os.path.join("data"), "sparepool")
         self.assertIn("code", os.listdir(base))
         self.assertFalse([n for n in os.listdir(base) if n.endswith((".new", ".old"))])   # nothing left half-done
+
+    def test_started_inside_another_copy_of_sparepool(self):
+        """A folder that holds a `sparepool` package (a clone of the source, an old copy) where the
+        installer or the command is started: the installed code runs, never that one."""
+        clone = os.path.join(self.home, "clone")
+        os.makedirs(os.path.join(clone, "sparepool"))
+        for name, body in (("__init__.py", ""), ("__main__.py", "print('THE OTHER COPY')\n"),
+                           ("cli.py", "def main():\n    print('THE OTHER COPY')\n")):
+            with open(os.path.join(clone, "sparepool", name), "w") as f:
+                f.write(body)
+        said = self.install(cwd=clone)
+        self.assertIn("Installed sparepool ", said)
+        self.assertNotIn("THE OTHER COPY", said)
+        run = subprocess.run(self.command() + ["--version"], env=self.env, capture_output=True, text=True, cwd=clone)
+        self.assertTrue(run.stdout.startswith("sparepool "), run.stdout + run.stderr)
+
+    def test_a_machine_in_no_pool_is_told_to_join(self):
+        run = subprocess.run([sys.executable, "-m", "sparepool", "status"], env=self.env, capture_output=True,
+                             text=True, cwd=ROOT, timeout=60)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("in no pool yet", run.stderr)
+        self.assertNotIn("sparepool serve", run.stderr)
 
     def test_a_pack_cannot_write_outside_its_folder(self):
         sys.path.insert(0, ROOT)
@@ -101,12 +125,47 @@ class LatestRelease(unittest.TestCase):
         self.assertEqual(self.install.latest_release(self.github(page=page)), "v0.3.1")
         self.assertEqual(self.install.latest_release(self.github(api='{"tag_name": "main"}', page=page)), "v0.3.1")
 
+    def test_a_python_without_certificates_is_named(self):
+        def open_url(url, timeout):
+            raise urllib.error.URLError(ssl.SSLCertVerificationError(
+                1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: unable to get local issuer certificate"))
+        with self.assertRaises(SystemExit) as stop:
+            self.install.latest_release(open_url)
+        said = str(stop.exception)
+        self.assertIn("cannot check GitHub's certificate", said)
+        self.assertIn(sys.executable, said)
+
+    def test_another_failure_is_named_too(self):
+        with self.assertRaises(SystemExit) as stop:
+            self.install.latest_release(self.github())
+        self.assertIn("rate limit exceeded", str(stop.exception))
+
     def test_never_main_when_github_cannot_say(self):
         for github in (self.github(), self.github(api="not json"),
                        self.github(page="https://github.com/OptiFlume/sparepool/releases")):
             with self.assertRaises(SystemExit) as stop:
                 self.install.latest_release(github)
             self.assertIn("SPAREPOOL_REF=", str(stop.exception))
+
+
+
+@unittest.skipUnless(sys.platform == "darwin", "the Mac's own certificates are a macOS fallback")
+class NoCertificates(unittest.TestCase):
+    """Python from python.org comes with no certificate authorities until "Install Certificates" is run:
+    the installer and the agent then use the Mac's own."""
+
+    def test_both_fall_back_to_the_macs_certificates(self):
+        probe = ("import ssl, install; from sparepool import door\n"
+                 "print(ssl.create_default_context().cert_store_stats()['x509_ca'],"
+                 " install.web_context().cert_store_stats()['x509_ca'],"
+                 " door.public_context().cert_store_stats()['x509_ca'])")
+        env = dict(os.environ, SSL_CERT_FILE=os.path.join(ROOT, "no-such-file"), SSL_CERT_DIR=os.path.join(ROOT, "no-such-dir"))
+        run = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, cwd=ROOT, timeout=60)
+        plain, installer, agent = (int(n) for n in run.stdout.split())
+        if plain:
+            self.skipTest("this Python always loads the Mac's certificates (Apple's own Python does)")
+        self.assertGreater(installer, 0)
+        self.assertGreater(agent, 0)
 
 
 if __name__ == "__main__":

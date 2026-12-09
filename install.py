@@ -23,6 +23,7 @@ one line brings a Mac into a pool and lends it:
 import json
 import os
 import shutil
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -31,6 +32,18 @@ import urllib.request
 
 REPO = "OptiFlume/sparepool"
 MARK = "# added by sparepool's installer"
+MAC_CERTS = "/etc/ssl/cert.pem"
+LAUNCHER = "run_sparepool.py"
+
+
+def web_context():
+    """Python's own store of certificate authorities, or the Mac's when Python came with none
+    (Python from python.org, until its "Install Certificates" step is run)."""
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    if sys.platform == "darwin" and not ctx.cert_store_stats()["x509_ca"] and os.path.exists(MAC_CERTS):
+        ctx.load_verify_locations(MAC_CERTS)
+    return ctx
 
 
 def places():
@@ -48,23 +61,28 @@ def latest_release(open_url=urllib.request.urlopen):
     GitHub's API first; it allows 60 unauthenticated requests an hour from one address, so when it
     refuses, the release page's redirect (github.com/.../releases/latest -> .../releases/tag/vX.Y.Z).
     """
+    why = None
     try:
         with open_url("https://api.github.com/repos/%s/releases/latest" % REPO, timeout=30) as r:
             tag = json.load(r)["tag_name"]
         if is_tag(tag):
             return tag
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        why = e
     try:
         with open_url("https://github.com/%s/releases/latest" % REPO, timeout=30) as r:
             tag = r.geturl().rstrip("/").rsplit("/releases/tag/", 1)[-1]
         if is_tag(tag):
             return tag
-    except (OSError, ValueError):
-        pass
-    raise SystemExit("Could not find sparepool's latest release on GitHub (no network, or GitHub refused). "
-                     "Try again later, or name one: SPAREPOOL_REF=v0.2.0 (see "
-                     "https://github.com/%s/releases)." % REPO)
+    except (OSError, ValueError) as e:
+        why = e
+    if "CERTIFICATE_VERIFY_FAILED" in str(why):
+        raise SystemExit("This Python (%s) cannot check GitHub's certificate: it has no certificate "
+                         "authorities. Run its \"Install Certificates\" step, or use another Python, "
+                         "e.g. /usr/bin/python3 on a Mac. (%s)" % (sys.executable, why))
+    raise SystemExit("Could not find sparepool's latest release on GitHub (%s). Try again later, or name one: "
+                     "SPAREPOOL_REF=v0.3.0 (see https://github.com/%s/releases)."
+                     % (why or "it named no release", REPO))
 
 
 def is_tag(name):
@@ -118,13 +136,18 @@ def put_in_place(package, code):
 
 
 def write_command(code, bin_dir):
+    """The `sparepool` command. It runs a small file inside the code folder, not `python -m sparepool`:
+    `-m` looks in the folder it is started from first, so in a copy of sparepool's source it would run that."""
+    with open(os.path.join(code, LAUNCHER), "w") as f:
+        f.write("import sys\n\nfrom sparepool.cli import main\n\nsys.exit(main())\n")
+    launcher = os.path.join(code, LAUNCHER)
     os.makedirs(bin_dir, exist_ok=True)
     if sys.platform == "win32":
         path = os.path.join(bin_dir, "sparepool.cmd")
-        body = '@echo off\r\nsetlocal\r\nset "PYTHONPATH=%s"\r\n"%s" -m sparepool %%*\r\n' % (code, sys.executable)
+        body = '@echo off\r\n"%s" "%s" %%*\r\n' % (sys.executable, launcher)
     else:
         path = os.path.join(bin_dir, "sparepool")
-        body = '#!/bin/sh\nPYTHONPATH="%s" exec "%s" -m sparepool "$@"\n' % (code, sys.executable)
+        body = '#!/bin/sh\nexec "%s" "%s" "$@"\n' % (sys.executable, launcher)
     with open(path, "w", newline="") as f:
         f.write(body)
     os.chmod(path, 0o755)
@@ -174,7 +197,7 @@ def move_login_item(code):
     script = ("import sys; from sparepool import login; path, _ = login.plan(sys.argv[1]); import os\n"
               "if os.path.exists(path): login.remove(sys.argv[1]); print(login.install(sys.argv[1]))")
     done = subprocess.run([sys.executable, "-c", script, home], env=dict(os.environ, PYTHONPATH=code),
-                          capture_output=True, text=True)
+                          capture_output=True, text=True, cwd=code)
     return done.stdout.strip() or None
 
 
@@ -189,7 +212,7 @@ def move_scheduler(code):
     if sys.platform != "darwin" or os.environ.get("SPAREPOOL_NO_LOGIN"):
         return None
     done = subprocess.run([sys.executable, "-c", script, home], env=dict(os.environ, PYTHONPATH=code),
-                          capture_output=True, text=True)
+                          capture_output=True, text=True, cwd=code)
     return done.stdout.strip() or None
 
 
@@ -197,6 +220,7 @@ def main():
     if sys.version_info < (3, 9):
         raise SystemExit("sparepool needs Python 3.9 or later; this is %s." % sys.version.split()[0])
     code, bin_dir = places()
+    urllib.request.install_opener(urllib.request.build_opener(urllib.request.HTTPSHandler(context=web_context())))
     with tempfile.TemporaryDirectory() as tmp:
         source = os.environ.get("SPAREPOOL_FROM")            # a checkout or a pack on disk, for tests
         if source and os.path.isdir(source):
@@ -209,8 +233,7 @@ def main():
             package = fetch(ref, tmp)
         put_in_place(package, code)
     command = write_command(code, bin_dir)
-    version = subprocess.run([sys.executable, "-m", "sparepool", "--version"], env=dict(os.environ, PYTHONPATH=code),
-                             capture_output=True, text=True).stdout.strip()
+    version = subprocess.run([command, "--version"], capture_output=True, text=True).stdout.strip()
     print("Installed %s: %s" % (version or "sparepool", command))
     changed = on_path(bin_dir)
     if changed:

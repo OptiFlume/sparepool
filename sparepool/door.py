@@ -13,6 +13,7 @@ import os
 import shutil
 import ssl
 import subprocess
+import sys
 import urllib.parse
 
 CODE_PREFIX = "spj1."
@@ -67,6 +68,20 @@ def server_context(home):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(cert, key)
+    return ctx
+
+
+MAC_CERTS = "/etc/ssl/cert.pem"
+
+
+def public_context():
+    """For a coordinator with a public certificate (pool.sparepool.dev): Python's own store of
+    certificate authorities, or the Mac's when Python came with none. Python from python.org
+    has none until its "Install Certificates" step is run, and every check then fails."""
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    if sys.platform == "darwin" and not ctx.cert_store_stats()["x509_ca"] and os.path.exists(MAC_CERTS):
+        ctx.load_verify_locations(MAC_CERTS)
     return ctx
 
 
