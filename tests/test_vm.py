@@ -154,8 +154,10 @@ class TheReviewsFindings(unittest.TestCase):
         self.assertFalse(vm.is_my_clone("sparepool-mac-something-else", "mac"))
 
     def test_a_tart_that_cannot_answer_offers_no_macos_room(self):
+        real_tart = vm.tart
+        self.addCleanup(setattr, vm, "tart", real_tart)
+        vm.tart = lambda: "/bin/false"                         # Tart is there, but `tart list` fails
         inv = vm.Inventory()
-        inv._list, inv._at = None, time.time() + 3600        # as if `tart list` had just failed
         self.assertEqual(inv.running_macos(), vm.MACOS_LIMIT)
 
     def test_results_unpack_only_plain_files_inside_the_folder(self):
