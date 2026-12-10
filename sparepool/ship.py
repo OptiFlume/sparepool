@@ -74,7 +74,8 @@ def _as_git_keeps_them(top):
     """{name: (mode, whether git gives it Windows's line endings here)}. A checkout on Windows has no run bits, its
     links may be plain files, and its text may end lines in a way no Mac or Linux shell reads: git knows how they
     were. Line endings are left alone where git would leave them: a file marked -text or eol=crlf, for one."""
-    always = _git(top, "config", "--default", "", "--get", "core.autocrlf").strip().lower() in ("true", "input")
+    always = _git(top, "config", "--default", "", "--get", "core.autocrlf").strip().lower() in (
+        "true", "yes", "on", "1", "input")
     out = {}
     for line in _git(top, "ls-files", "-s", "--eol", "-z").split("\0"):
         about, _, name = line.rpartition("\t")                          # MODE SHA STAGE i/lf w/crlf attr/text=auto
@@ -82,7 +83,7 @@ def _as_git_keeps_them(top):
             words = about.split()
             marks = [w[5:] if w.startswith("attr/") else w for w in words[5:]]
             text = "-text" not in marks and "eol=crlf" not in marks and (always or any(marks))
-            out[name] = (words[0], text and "i/lf" in words and ("w/crlf" in words or "w/mixed" in words))
+            out[name] = (words[0], text and ("i/lf" in words or "i/none" in words) and ("w/crlf" in words or "w/mixed" in words))
     return out
 
 
@@ -194,14 +195,18 @@ def extract_results(tar, folder, limit=None):
         if not (m.isfile() or m.isdir()) or not target.startswith(root + os.sep):
             skipped += 1 if target != root else 0
             continue
-        if m.isdir():
-            os.makedirs(target, exist_ok=True)
+        try:
+            os.makedirs(target if m.isdir() else os.path.dirname(target), exist_ok=True)
+            if m.isdir():
+                continue
+            if os.path.islink(target):
+                os.unlink(target)
+            f = open(target, "wb")
+        except OSError:                    # too long a name for this machine, or one that differs only by its case
+            skipped += 1
             continue
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        if os.path.islink(target):
-            os.unlink(target)
         source = tar.extractfile(m)
-        with source, open(target, "wb") as f:
+        with source, f:
             while True:
                 chunk = source.read(1 << 20)
                 if not chunk:

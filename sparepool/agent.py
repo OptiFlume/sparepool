@@ -307,7 +307,7 @@ class Agent:
         """Pieces waiting for their project: keep them ours, and give up on a project this Mac cannot prepare.
         That says nothing against the pieces: they go to other machines, and this one gets no more of the job."""
         for info in list(self.parked):
-            state = self.workspaces.state(info["bundle"])
+            state = self._copies(info).state(info["bundle"])
             if isinstance(state, tuple):
                 self.parked.remove(info)
                 self._tell(info["id"], "unsuitable", "this Mac could not prepare the project: " + state[1])

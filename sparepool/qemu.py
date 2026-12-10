@@ -239,8 +239,9 @@ as bash -c 'exec 6> >(exec cat >&5); reader=$!
   exit $code' >/dev/null 2>&1
 code=$?
 if [ -n "$(ls -A $home/sparepool-out 2>/dev/null)" ]; then
-  if (set -o pipefail; tar -C $home/sparepool-out -cf - . | dd of=$results bs=64K iflag=fullblock conv=notrunc,fsync status=none)
-  then echo results >&4; else echo "results lost" >&4; fi
+  tar -C $home/sparepool-out -cf - . | dd of=$results bs=64K iflag=fullblock conv=notrunc,fsync status=none
+  ended=("${PIPESTATUS[@]}")    # tar says 1 when a file changed as it was read: something still writes to it
+  if [ ${ended[0]} -le 1 ] && [ ${ended[1]} = 0 ]; then echo results >&4; else echo "results lost" >&4; fi
 fi
 echo "exit $code" >&4
 poweroff -f
@@ -525,18 +526,21 @@ def drive(spec_path):
     if problem:
         vm._say(problem)
         return 1
+    too_big = "its results did not fit in %d MB (results_mb)" % spec["results_mb"]
     if "results lost" in said:
-        vm._say("its results did not fit in %d MB (results_mb)" % spec["results_mb"])
+        vm._say(too_big)
         return code or 1
     if "results" in said:
         try:
             with tarfile.open(results, "r:") as tar:
-                for _ in tar:
-                    pass
+                size = sum(m.size for m in tar)           # unpacked: an archive can say little and hold much
                 end = tar.offset
+            if size > spec["results_mb"] * 2**20:
+                vm._say(too_big)
+                return code or 1
             os.truncate(results, end)                     # the rest of the disk is empty
             shutil.move(results, os.path.join(spec["out"], RESULTS))
-        except (tarfile.TarError, OSError) as e:
+        except (tarfile.TarError, OSError, ValueError) as e:
             vm._say("its results could not be read: %s" % e)
             return code or 1
     return code

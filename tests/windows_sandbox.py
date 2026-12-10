@@ -125,7 +125,13 @@ def a_pool():
         print(sparepool(me, "create", "trial", "--at", URL, "--name-here", "this-pc", "--no-login").returncode)
         print(sparepool(me, "lend").stdout)
         running.append(background(me, log, "agent"))
-        seen = []
+        before, seen = set(windows_seen()), []
+        control = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"],
+                                   creationflags=subprocess.CREATE_NEW_CONSOLE)       # one that is meant to be seen
+        visible = until(lambda: set(windows_seen()) - before, 15)
+        control.kill()
+        control.wait()
+        until(lambda: not set(windows_seen()) - before, 15)
         watching = threading.Thread(target=lambda: until(lambda: seen.extend(windows_seen()) or over.is_set(), 600))
         over = threading.Event()
         watching.start()
@@ -133,8 +139,11 @@ def a_pool():
         over.set()
         watching.join()
         print(done.stdout)
-        opened = sorted({t for t in seen if "qemu" in t.lower() or "python" in t.lower()})
-        check("no window opens on the owner's screen", not opened, str(opened))
+        opened = sorted(set(seen) - before)
+        if visible:
+            check("no window opens on the owner's screen", not opened, str(opened))
+        else:
+            print("SKIP  no window opens on the owner's screen  (this machine shows none at all)")
         check("a run goes in a Linux VM on this PC", done.returncode == 0 and "on Linux as ubuntu" in done.stdout)
         done = sparepool(me, "run", "curl -sI https://example.com | head -1; sudo -n true && echo may; exit 9", cwd=project)
         print(done.stdout)
@@ -153,7 +162,7 @@ def a_pool():
             f.write("def test_bad():\n    assert 1 == 2\n")
         git("add", "-A")
         done = sparepool(me, "test", cwd=project)
-        check("and a failing one fails", done.returncode == 1, str(done.returncode))
+        check("and a failing one fails", done.returncode == 1 and "test_bad" in done.stdout, done.stdout.strip()[-300:])
         left = os.path.join(qemu.home(), "run")
         check("no VM is left", until(lambda: not os.listdir(left), 30), str(os.listdir(left)))
         sparepool(me, "config", "act_as_mac=1")

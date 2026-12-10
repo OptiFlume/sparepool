@@ -893,7 +893,7 @@ def fetch_results(client, job, to):
                     print("  %s: left out %d entries that were not plain files inside its folder, or whose names this "
                           "machine cannot hold" % (p["id"], skipped))
                 got += 1
-        except (tarfile.TarError, OSError) as e:
+        except (tarfile.TarError, OSError, ValueError) as e:     # ValueError: a name no system can hold
             print("  %s: its results could not be unpacked (%s)" % (p["id"], e))
         finally:
             if os.path.exists(packed):

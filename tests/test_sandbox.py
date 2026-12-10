@@ -296,6 +296,9 @@ class ChangedTheirMind(RealRule):
         super().setUp()
         policy.reset()
         self.addCleanup(policy.reset)
+        patch = mock.patch.object(vm, "here", lambda: vm)          # a Mac, on Windows too
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def parked(self, info, state="fetched"):
         """An agent with this piece waiting for its project, which has just arrived."""

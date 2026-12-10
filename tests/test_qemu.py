@@ -144,6 +144,18 @@ class TheDriver(unittest.TestCase):
         self.assertEqual((code, os.listdir(out)), (1, []))
         self.assertIn("could not be read", said)
 
+    def test_results_that_unpack_to_more_than_the_limit_fail_the_run(self):
+        """A sparse file takes no room in an archive."""
+        code, said, out, _ = self.drive("""
+say('started')
+with tarfile.open(disk['out'], 'w') as tar:
+    e = tarfile.TarInfo('big'); e.pax_headers = {'GNU.sparse.major': '0', 'GNU.sparse.minor': '0',
+        'GNU.sparse.map': '0,0', 'GNU.sparse.size': str(2**30)}
+    tar.addfile(e)
+say('results'); say('exit 0')""")
+        self.assertEqual((code, os.listdir(out)), (1, []))
+        self.assertIn("did not fit", said)
+
     def test_trouble_before_the_vm_starts_is_this_machines_whatever_it_is(self):
         with mock.patch.object(qemu, "Guest", side_effect=ValueError("odd")):
             code, _, _, failed = self.drive("")
@@ -330,12 +342,30 @@ class WhoTakesWhat(unittest.TestCase):
             copies = agent._copies(self.piece())
             self.assertIs(agent._copies(self.piece()), copies)               # or it would forget what it is fetching
             self.assertIs(agent._copies({"cmd": "true"}), agent.workspaces)  # a direct piece needs the files
-        self.assertIs(agent._copies(self.piece()), agent.workspaces)         # and so does a Mac's VM
+        with mock.patch.object(vm, "here", lambda: vm):
+            self.assertIs(agent._copies(self.piece()), agent.workspaces)     # and so does a Mac's VM
         copies.fetch(sha)
         while copies.state(sha) == "fetching":
             time.sleep(0.02)
         self.assertEqual((copies.state(sha), os.listdir(copies.path(sha))), ("fetched", [PACK]))
         self.assertEqual(agent.workspaces.state(sha), "missing")
+
+    def test_a_project_a_pc_cannot_fetch_goes_to_another_machine(self):
+        """Else the piece waits here for good, and the PC takes nothing more."""
+        told = []
+        agent = Agent(mock.Mock(**{"get_bundle.side_effect": OSError("cut off")}), name="pc", meter=ScriptedMeter(),
+                      machine=dict(MACHINE, os="win32"), log=lambda *a: None, yield_rule=simple_rule)
+        self.addCleanup(agent.shutdown)
+        agent.workspaces = Workspaces(tempfile.mkdtemp(), agent.client)
+        agent._tell = lambda *a, **k: told.append(a[:2])
+        agent.parked = [self.piece(id="1a2b3c4d-0", bundle="a" * 64)]
+        with mock.patch.object(vm, "here", lambda: qemu):
+            copies = agent._copies(agent.parked[0])
+            copies.fetch("a" * 64)
+            while copies.state("a" * 64) == "fetching":
+                time.sleep(0.02)
+            agent._check_parked()
+        self.assertEqual((told, agent.parked), ([("1a2b3c4d-0", "unsuitable")], []))
 
     def test_the_pc_itself_refuses_another_image(self):
         agent = Agent(None, name="pc", meter=ScriptedMeter(), machine=dict(MACHINE, os="win32"), log=lambda *a: None,
@@ -428,6 +458,12 @@ class FromAWindowsCheckout(unittest.TestCase):
                 return {n: tar.extractfile(n).read() for n in ("go.bat", "data.csv", "plain.txt", "mixed.sh")}
         lf, crlf = b"a\nb\n", b"a\r\nb\r\n"
         self.assertEqual(sent(), {"go.bat": crlf, "data.csv": crlf, "plain.txt": lf, "mixed.sh": lf})
+        put("new.sh", b"a\r\nb\r\n")
+        git("add", "-N", "new.sh")                                           # git knows of it, not yet what is in it
+        with mock.patch.object(ship, "WINDOWS", True):
+            _, path, _ = ship.pack(repo)
+        with tarfile.open(path) as tar:
+            self.assertEqual(tar.extractfile("new.sh").read(), lf)
         git("config", "core.autocrlf", "false")                              # then git would commit it as it is
         self.assertEqual(sent()["plain.txt"], crlf)
 
@@ -466,6 +502,17 @@ class NamesOnWindows(unittest.TestCase):
                     mock.patch.object(os.path, "realpath", side_effect=[folder, AssertionError("asked")]):
                 self.assertEqual(ship.extract_results(tar, folder), 1)
             self.assertEqual(os.listdir(folder), [])
+
+    def test_results_with_a_name_taken_by_another_lose_only_that_one(self):
+        """a/b and a: two names in Linux, and the same trouble as A/b and a on a machine that ignores case."""
+        held, folder = io.BytesIO(), tempfile.mkdtemp()
+        with tarfile.open(fileobj=held, mode="w") as tar:
+            for name in ("a", "a/b", "c"):
+                tar.addfile(tarfile.TarInfo(name))
+        held.seek(0)
+        with tarfile.open(fileobj=held) as tar:
+            self.assertEqual(ship.extract_results(tar, folder), 1)
+        self.assertEqual(sorted(os.listdir(folder)), ["a", "c"])
 
 
 if __name__ == "__main__":
