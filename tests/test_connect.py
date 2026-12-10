@@ -86,6 +86,18 @@ class Connect(unittest.TestCase):
         self.assertNotEqual(self.allow(other["code"], "github:4242")["group"], group)
         self.assertEqual(self.site.call("/site/machines", {"account": "github:7"}), {"group": None, "machines": []})
 
+    def test_the_website_hears_what_each_machine_is_doing(self):
+        wait = self.wait()
+        self.allow(wait["code"])
+        own = Client(self.url, self.poll(wait)["key"])
+        machine = lambda: self.site.call("/site/machines", {"account": "email:you@example.com"})["machines"][0]
+        self.assertEqual((machine()["held"], machine()["working"]), ("", 0))      # it has not called yet
+        own.pull("air", {"gb": 0, "cores": 0, "held": "paused"}, {}, take=False)
+        self.assertEqual(machine()["held"], "paused")
+        own.submit("j", [{"cmd": "true", "direct": True}])
+        own.pull("air", {"gb": 4, "cores": 4, "away": True, "direct": True}, {})
+        self.assertEqual((machine()["held"], machine()["working"]), ("", 1))
+
     def test_the_website_forgets_a_machine(self):
         wait = self.wait()
         self.allow(wait["code"])

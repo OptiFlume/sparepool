@@ -32,102 +32,87 @@ else.
 
 ## Get started
 
-Your Mac, a second Mac in your home, and a Windows PC somewhere else can all
-run your tests as one group, with no account. The fastest way is a group on a
-hosted **coordinator**, a scheduler that many groups share. You can also run
-your own scheduler; see [Run your own scheduler](#run-your-own-scheduler).
-
-**1. Install** on each machine (you need nothing but Python 3.9 or later; macOS
-has it):
+**1. Add a machine.** On a Mac, [download sparepool](https://sparepool.dev/sparepool.pkg)
+and open it, or paste this into Terminal:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/OptiFlume/sparepool/main/install.py | python3 -
+curl -fsSL https://sparepool.dev/install.py | python3 -
 ```
 
 On Windows, in PowerShell, with Python from python.org:
 
 ```powershell
-irm https://raw.githubusercontent.com/OptiFlume/sparepool/main/install.py | py -
+irm https://sparepool.dev/install.py | py -
 ```
 
-On a machine that is in no pool yet, the installer then runs `sparepool login`:
-your browser opens, you sign in and press **Allow**. That machine is now one of
-yours and lends. Your first machine can also send work; every later one only
-runs it, until you switch sending on at
-[sparepool.dev/machines](https://sparepool.dev/machines). Over SSH, or with no
-browser, `sparepool login --no-browser` prints a code to type instead. If you
-would rather not have an account, press Ctrl-C and make a group yourself, as
-below.
+**2. Press Allow.** Your browser opens: sign in, and the machine is yours. Do
+the same on every machine you own. Your first one can send work; the others only
+run it, until you say otherwise at
+[sparepool.dev/machines](https://sparepool.dev/machines).
 
-**2. Without an account: make your group** on the machine you give work from:
+**3. Run something**, in a project folder:
+
+```sh
+sparepool test                  # this project's tests (pytest)
+sparepool run "npm test"        # any command
+```
+
+Each run gets a fresh Linux VM on one of your Macs, with your project's
+git-tracked files in it, and the VM is deleted when it ends. A Mac needs Apple
+silicon and `sparepool sandbox`, once (signing in offers it).
+
+**That is all.** The rest, when you want it:
+
+| Command | What it does |
+| --- | --- |
+| `sparepool` | how this machine stands, and what to do next |
+| `sparepool ui` | your runs, machines and schedule, on a page in your browser |
+| `sparepool schedule 10pm-7am` | lend only at night (or `away`: only while nobody is using it; or `any-time`) |
+| `sparepool pause`, `sparepool lend` | stop lending now, and start again |
+| `sparepool leave` | take this machine out |
+
+Paste the install line again to update.
+
+### Over SSH, or with no browser
+
+`sparepool login --no-browser` shows a code to type at
+[sparepool.dev/connect](https://sparepool.dev/connect) instead.
+
+### Without an account
+
+One machine makes a group; it then holds the group's owner key in
+`~/.sparepool/key`, and whoever holds that key owns the group.
 
 ```sh
 sparepool create our-macs
-```
-
-This makes the group on `pool.sparepool.dev`, the coordinator OptiFlume runs at no
-cost. It runs on one Mac, so it can be down for a while; your machines wait
-and carry on when it is back. A project sent with `--ship` can be at most
-95 MB there. To use another coordinator, add `--at https://...`.
-
-That machine is now in the group, and it holds the group's owner key in
-`~/.sparepool/key`. Whoever holds that key owns the group: keep it like a
-password.
-
-**3. Invite your other machines**, one code each:
-
-```sh
 sparepool invite wifes-air          # its join code goes on your clipboard
-sparepool invite studio-pc
 ```
 
-Each join code goes on your clipboard and into a file only you can read
-(`~/.sparepool/invites/NAME.txt`), never onto the screen: it holds that
-machine's key. Send it to that machine, and run `sparepool join <the code>`
-there. A
-new machine only **watches** at first: it reports what it could lend and runs
-nothing. It starts lending only when its own owner runs `sparepool lend`.
-
-On your own machines, install, join and lend in one line, then run `sparepool
-sandbox` there so it can run work in a sandbox:
+A join code holds that machine's key, so it goes on your clipboard and into a
+file only you can read (`~/.sparepool/invites/NAME.txt`), never onto the screen.
+Send it to that machine like a password, and there:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/OptiFlume/sparepool/main/install.py | python3 - join CODE --lend
+curl -fsSL https://sparepool.dev/install.py | python3 - join CODE --lend
 ```
 
-Leaving is one line too: `sparepool leave`.
+Without `--lend` the machine only **watches**: it reports what it could lend
+and runs nothing until its owner runs `sparepool lend`.
 
-**4. Run your checks** on the group:
-
-```sh
-cd ~/code/myproject
-sparepool pytest --wait                                       # each piece in a throwaway Linux VM
-sparepool submit --ship --wait --cmd "python3 -m unittest"    # the same, for any command
-sparepool status                    # your machines, and what each is doing
-```
-
-`--ship` sends the project's git-tracked files with the job, so a machine needs
-nothing but sparepool. On Windows, `python3` in a piece runs the agent's own
-Python, so the same command works there.
-
-**5. Or use the page.** `sparepool ui` opens a page in your browser for this
-machine and its pool: Lend, Watch and Pause buttons, what this machine could
-lend over the last hour, every machine in the group, the jobs and their output,
-and inviting or forgetting a machine. The page is served by this machine on
-`127.0.0.1` and only while the command runs; it uses this machine's key, which
-never reaches the browser. A machine that only lends sees itself, not the pool.
-
-Run the installer again to update. A machine that already starts sparepool at
-login moves onto the new code and restarts.
+Accounts and groups meet at `pool.sparepool.dev`, the coordinator OptiFlume runs
+at no cost. It runs on one Mac, so it can be down for a while; your machines
+wait and carry on when it is back. A project sent there can be at most 95 MB.
+To use another coordinator, add `--at https://...`.
 
 ## Status
 
 Early. Today sparepool is a **friends pool**: your own machines, and machines
 of people you trust who have agreed.
 
-- A piece is an ordinary shell command, run as the machine's user. It can read
-  anything that user can. Only lend a machine whose owner has agreed, and only
-  run work you wrote.
+- A piece is a shell command, run in a throwaway Linux VM. With `--direct`, on a
+  machine whose owner allows that, it runs as that machine's user and can read
+  anything that user can. Either way it can reach the machine's network, so run
+  only work you wrote.
 - **The public pool is coming, not open.** It will start with built-in checks
   only (HTTP, TLS, DNS) of targets the sender has proven it owns. A stranger's
   machine can see everything sent to it, so your code and your secrets never
@@ -458,6 +443,17 @@ python3 -m sparepool config give_back=patient    # switch the give-back rule
 python3 -m sparepool config pause_limit_s=300 reserve_share=0.2
 python3 -m sparepool config --reset              # back to the defaults
 ```
+
+**When it lends** has a command of its own, and a page in `sparepool ui`:
+
+```sh
+sparepool schedule                   # when this machine lends, in words
+sparepool schedule away              # only while nobody is using it
+sparepool schedule 10pm-7am          # only between those hours, its own time
+sparepool schedule any-time          # whenever it has room (the default)
+```
+
+When its time ends, work still running there is handed back for another machine.
 
 Two give-back rules ship today (on Windows, "macOS says" means Windows's memory
 load: a warning from 90% in use, critical from 96%):
