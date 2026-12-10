@@ -123,7 +123,7 @@ class Page(PageTest):
     def test_a_machine_in_no_pool_says_so(self):
         status, s, _ = self.ask("GET", "/api/state")
         self.assertEqual(status, 200)
-        self.assertIn("not connected yet. Run `sparepool login`", s["error"])
+        self.assertIn("not connected yet. Run `sparepool start`", s["error"])
 
     def test_a_job_and_its_output(self):
         made = self.join_group()

@@ -46,6 +46,9 @@ own address on, so the limits per address keep working. Start both at login
 (a LaunchAgent on a Mac), and keep the Mac awake: `caffeinate -s` in front of
 the coordinator's command does that while it is plugged in.
 
+`--closed` takes no new groups: those it has carry on, and may add machines.
+`pool.sparepool.dev` is closed.
+
 ## Limits
 
 Each group has its own limits, so one group cannot take over the coordinator:

@@ -1,7 +1,8 @@
 """The everyday commands:
 
     sparepool                        how this machine stands, and what to do next
-    sparepool login                  connect this machine: sign in in your browser
+    sparepool start                  your own pool, kept on this Mac; or join one with a code
+    sparepool invite NAME            on that Mac: a join code for another machine
     sparepool test                   run this project's tests (pytest) on your machines
     sparepool run "COMMAND"          run any command on your machines, with this folder
     sparepool schedule               when this machine lends: any time, away, or 10pm-7am
@@ -10,11 +11,11 @@
 
 Everything else.
 
-Your own machines, with an account on sparepool.dev:
+With an account on sparepool.dev (no new ones for now):
     sparepool login                  sign in in the browser; this machine joins your group and lends
 
-A group on a hosted coordinator (no scheduler of your own, no account):
-    sparepool create NAME [--at URL] make a group (on pool.sparepool.dev by default); this machine joins it
+A group on a coordinator someone hosts for many:
+    sparepool create NAME --at URL   make a group; this machine joins it
     sparepool invite NAME [--send]   a join code for another machine of yours
     sparepool forget NAME            take a machine out of the group
 
@@ -45,6 +46,7 @@ On any machine:
     sparepool ui                     a page in your browser: this machine, its pool, the jobs
 """
 import argparse
+import getpass
 import json
 import os
 import platform
@@ -59,6 +61,7 @@ import sys
 import tarfile
 import time
 import urllib.error
+import urllib.parse
 import webbrowser
 
 from . import __version__, capacity, door, login, policy, readings, sandbox, selftest, ship, signin, vm
@@ -112,8 +115,8 @@ def _client(url=None):
     elif os.path.exists(_path("key")):
         key = open(_path("key")).read().strip()            # a joined machine's own key
     elif not joined and not os.path.exists(_path("token")):
-        sys.exit("This machine is not connected yet. Run `sparepool login` to connect it to your account "
-                 "(or `sparepool join CODE`, with a code you were given).")
+        sys.exit("This machine is not connected yet. Run `sparepool start` to keep a pool of your own on this Mac, "
+                 "or `sparepool join CODE` with a join code.")
     else:
         key = _token()                                    # the scheduler's machine: the owner's key
     if joined.get("verify") == "ca" and url == joined.get("scheduler"):
@@ -135,7 +138,7 @@ def serve(a):
         _token(create=True)
         door.ensure_cert(HOME)
         args = ["--host", a.host, "--port", str(a.port), "--pack-mb", str(a.pack_mb)] + (
-            ["--hosted"] if a.hosted else []) + (["--plain"] if a.plain else [])
+            ["--hosted"] if a.hosted else []) + (["--closed"] if a.closed else []) + (["--plain"] if a.plain else [])
         path = login.install_scheduler(HOME, args)
         print("The scheduler runs now and from every login on (%s); its log is %s." % (path, _path("scheduler.log")))
         if a.host not in ("127.0.0.1", "localhost", "::1"):
@@ -150,7 +153,7 @@ def serve(a):
     if os.path.exists(_path("site-token")):
         with open(_path("site-token")) as f:
             site_token = f.read().strip() or None
-    hosted = Hosted(behind_proxy=a.plain, pack_mb=a.pack_mb, site_token=site_token,
+    hosted = Hosted(behind_proxy=a.plain, pack_mb=a.pack_mb, site_token=site_token, closed=a.closed,
                     connect_url=os.environ.get("SPAREPOOL_CONNECT_URL", "https://sparepool.dev/connect")) \
         if a.hosted else None
     server = make_server(store, a.host, a.port, token, ssl_context=None if a.plain else door.server_context(HOME),
@@ -158,7 +161,9 @@ def serve(a):
     print("scheduler on %s://%s:%d  (owner's key in %s)" % ("http" if a.plain else "https", a.host, a.port,
                                                            _path("token")), flush=True)
     if hosted:
-        print("hosting groups: anyone may start one (`sparepool create NAME --at URL`), within its limits", flush=True)
+        print("hosting groups: %s" % ("no new ones" if a.closed else
+                                      "anyone may start one (`sparepool create NAME --at URL`), within its limits"),
+              flush=True)
     elif a.host not in ("127.0.0.1", "localhost"):
         print("open to other machines: each needs its own key (`sparepool key add NAME`)", flush=True)
     try:
@@ -190,10 +195,17 @@ def agent(a):
 
 # --- keys and joining ------------------------------------------------------
 
-def _default_url():
+def _default_url(port=7878):
     """This machine's address on the home network, as other machines will see it."""
     name = socket.gethostname().split(".")[0]
-    return "https://%s.local:7878" % name
+    if sys.platform == "darwin":                          # its name on the network, which its host name need not be
+        try:
+            said = subprocess.run(["/usr/sbin/scutil", "--get", "LocalHostName"], capture_output=True, text=True,
+                                  timeout=10)
+            name = said.stdout.strip() if said.returncode == 0 and said.stdout.strip() else name
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return "https://%s.local:%d" % (name, port)
 
 
 def key(a):
@@ -249,21 +261,24 @@ def _this_machine():
     return name[:63]
 
 
-def _start(url, name, key, verify, no_login, group=None, lending=False, mine=False):
+def _start(url, name, key, verify, no_login, group=None, lending=False, mine=False, own=False):
     """Write down the pool this machine is in, say hello, and start the agent at login, watching only
     (with lending, _join_extras then says it lends, so nothing here says it takes no work)."""
     _write_secret(_path("key"), key)
     joined = {"scheduler": url, "name": name, "verify": verify}
     if group:
         joined["group"] = group
+    if own:
+        joined["own"] = True                              # the pool's scheduler is on this machine
     with open(_path("join.json"), "w") as f:
         json.dump(joined, f, indent=2)
     with open(_path("mode"), "w") as f:
         f.write("watch\n")                               # a new machine only reports until its owner says lend
     _client().pull(name, {"gb": 0, "cores": 0, "away": False, "held": "watching"}, capacity.machine(), take=False)
-    print("Once a minute it tells %s what it could lend, whether someone is using it, and whether it is on "
-          "battery; %d days of that are kept." % ("your account" if mine else "the pool's owner",
-                                                 readings.KEEP_S // 86400))
+    if not own:
+        print("Once a minute it tells %s what it could lend, whether someone is using it, and whether it is on "
+              "battery; %d days of that are kept." % ("your account" if mine else "the pool's owner",
+                                                     readings.KEEP_S // 86400))
     if no_login:
         print("Start it with: sparepool agent")
     else:
@@ -277,6 +292,65 @@ def _already_in_a_pool(replace, instead=None):
     if joined and not replace:
         sys.exit("This machine is already in the pool at %s. %s"
                  % (joined.get("scheduler"), instead or "Add --replace to leave it for this one."))
+
+
+def _answers(port):
+    """Whether anything on this machine listens on this port."""
+    with socket.socket() as s:
+        s.settimeout(2)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def _ask_for_code():
+    """The join code someone pastes (it is not shown), or "" for a pool of their own."""
+    if not sys.stdout.isatty() or not (sys.platform == "win32" or sys.stdin.isatty()):
+        return ""                                         # nobody to ask (Windows asks its window, not the pipe)
+    print("Is another machine of yours in a pool already? Then make a join code there (sparepool invite NAME),\n"
+          "and paste it here. What you paste is not shown.")
+    try:
+        return getpass.getpass("Join code, or Return to keep a pool of your own on this Mac: "
+                               if sys.platform == "darwin" else "Join code: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        sys.exit("\nStopped; nothing was changed on this machine.")
+
+
+def start(a):
+    """`sparepool start`: one machine keeps the pool (its scheduler), every other joins it with a code."""
+    own = bool(_joined().get("own")) and not a.replace     # it keeps one already: start what was stopped
+    if not own:
+        _already_in_a_pool(a.replace)
+    port = a.port or (urllib.parse.urlsplit(_joined()["scheduler"]).port if own else 7878)
+    code = "" if own else _ask_for_code()
+    a.lend = not a.watch
+    if code:
+        a.code, a.no_login = code, False
+        return join(a)
+    if sys.platform != "darwin":
+        sys.exit("A pool is kept on a Mac, for now. Run `sparepool start` on one, make a code there with "
+                 "`sparepool invite NAME`, then run `sparepool join CODE` here.")
+    url = "https://127.0.0.1:%d" % port
+    kept = os.path.exists(login.scheduler_plan(HOME, [])[0])
+    if not kept and _answers(port):
+        sys.exit("Something else on this Mac already uses port %d. Choose another: sparepool start --port %d"
+                 % (port, port + 10))
+    token = _token(create=True)
+    cert, _ = door.ensure_cert(HOME)
+    login.install_scheduler(HOME, ["--host", "0.0.0.0", "--port", str(port)])
+    for left in range(60, -1, -1):                        # it is starting
+        try:
+            Client(url, token, cert).status()
+            break
+        except OSError:
+            if not left:
+                sys.exit("The scheduler did not start. Its log says why: %s" % _path("scheduler.log"))
+            time.sleep(0.5)
+    if os.path.exists(_path("scheduler.pem")):
+        os.unlink(_path("scheduler.pem"))                 # from a pool it was in before: this one is its own
+    _start(url, a.name_here or (_joined().get("name") if own else None) or _this_machine(), token, "pin", False, lending=a.lend, own=True)
+    print("Your pool is kept on this Mac, now and from every login on. Its queue and files stay on your machines.")
+    _join_extras(a)
+    print("\nBring in another machine: sparepool invite NAME\n"
+          "If macOS asks whether Python may accept connections, press Allow: your other machines need it.")
 
 
 def create(a):
@@ -400,7 +474,10 @@ def new_invite(name, send=False, url=None):
     """A key for another machine of this pool, as a join code. Raises HTTPError if the scheduler refuses."""
     joined = _joined()
     secret = _client().invite(name, "send" if send else "lend")
-    if joined.get("verify") == "ca":
+    if joined.get("own"):                                  # it knows itself as 127.0.0.1, which is no use to another
+        url = url or _default_url(urllib.parse.urlsplit(joined["scheduler"]).port)
+        pin = door.fingerprint(open(door.ensure_cert(HOME)[0]).read())
+    elif joined.get("verify") == "ca":
         url, pin = joined["scheduler"], ""                 # they check its public certificate, as this one does
     elif joined:
         url, pin = joined["scheduler"], door.fingerprint(open(_path("scheduler.pem")).read())
@@ -439,7 +516,8 @@ def _hand_over(name, kind, code, no_clipboard=False):
     path, copied = save_invite(name, code, no_clipboard)
     print("A %s key for %s. Its join code is %sin %s (only you can read it)."
           % (kind, name, "on your clipboard and " if copied else "", path))
-    print("On that machine, run:  sparepool join <the code>")
+    print("On that machine, install sparepool (the line is at https://sparepool.dev) and paste the code when it asks.\n"
+          "If it has sparepool already, run:  sparepool join <the code>")
     print("The code holds the key: send it like a password, only to that machine, then delete the file.")
 
 
@@ -503,7 +581,8 @@ def join(a):
         _start(code["u"], code["n"], code["k"], "pin" if code["f"] else "ca", a.no_login, lending=getattr(a, "lend", False))
     except urllib.error.HTTPError as e:
         sys.exit("Cannot join: the coordinator refused (%s)." % _why(e))
-    print("Joined %s as %s: the door and the key work." % (code["u"], code["n"]))
+    joined = _joined()                                    # not the code, which holds the key
+    print("Joined %s as %s: the door and the key work." % (joined["scheduler"], joined["name"]))
     _join_extras(a)
 
 
@@ -557,7 +636,7 @@ def here(a):
     joined = _joined()
     if not joined and not os.path.exists(_path("token")):
         print("This machine is not connected yet.\n\n"
-              "    sparepool login       sign in in your browser\n\n"
+              "    sparepool start       your own pool, kept on this Mac; or join one with a code\n\n"
               "It then lends the room you are not using to your other machines, and you can run work on them.")
         return
     mode = read_mode()
@@ -726,6 +805,9 @@ def _set_up_mac(a):
 def leave(a):
     removed = login.remove(HOME)
     print("Stopped%s." % ("; it no longer starts at login (%s removed)" % removed if removed else ""))
+    if _joined().get("own"):
+        return print("Your pool is still kept here, for your other machines. To end that too: "
+                     "sparepool serve --not-at-login")
     print("This machine's key and copies stay in %s; ask the pool's owner to remove its key." % HOME)
 
 
@@ -1212,6 +1294,8 @@ def parser():
     p.add_argument("--at-login", action="store_true", help="keep it running: now, and from every login on (macOS)")
     p.add_argument("--not-at-login", action="store_true", help="stop it and no longer start it at login")
     p.add_argument("--hosted", action="store_true", help="a coordinator anyone may start a group on, within limits")
+    p.add_argument("--closed", action="store_true",
+                   help="with --hosted: no new groups; those it has carry on, and may add machines")
     p.add_argument("--plain", action="store_true",
                    help="no encryption here: a proxy in front (e.g. Caddy) holds the public certificate")
     p.add_argument("--pack-mb", type=float, default=500,
@@ -1222,6 +1306,14 @@ def parser():
     p.add_argument("group", help="the group's id, e.g. g1a2b3c4d5")
     p.add_argument("change", nargs="*", help="name=number, e.g. machines=50")
     p.set_defaults(run=limits)
+
+    p = sub.add_parser("start", help="keep a pool of your own on this Mac, or join one with a code")
+    p.add_argument("--name-here", help="this machine's name in the pool (default: its host name)")
+    p.add_argument("--port", type=int, help="where the pool is kept on this Mac (default: 7878)")
+    p.add_argument("--replace", action="store_true", help="leave the pool this machine is in")
+    p.add_argument("--watch", action="store_true", help="only report what it could lend; lend later with `sparepool lend`")
+    p.add_argument("--vm-slots", type=int, help="let this Mac run up to N VM pieces at once (needs Tart; at most 2)")
+    p.set_defaults(run=start)
 
     p = sub.add_parser("create", help="make a group on a hosted coordinator; this machine joins it")
     p.add_argument("name", help="the group's name, e.g. our-macs")

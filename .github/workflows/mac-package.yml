@@ -39,7 +39,7 @@ jobs:
         run: |
           for _ in $(seq 60); do [ -x ~/.local/bin/sparepool ] && break; sleep 2; done
           ~/.local/bin/sparepool --version
-      - name: It then waits for the person to press Allow in the browser
+      - name: It then asks whether this is the first machine
         run: |
-          for _ in $(seq 30); do pgrep -fl "sparepool.* login" && exit 0; sleep 2; done
+          for _ in $(seq 30); do pgrep -fl "sparepool.* start" && exit 0; sleep 2; done
           ps -Ao command | grep -i sparepool; exit 1

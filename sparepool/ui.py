@@ -99,7 +99,7 @@ def state():
         "error": None,
     }
     if url is None:
-        answer["error"] = "This machine is not connected yet. Run `sparepool login` in a terminal."
+        answer["error"] = "This machine is not connected yet. Run `sparepool start` in a terminal."
         return answer
     try:
         answer["status"] = cli._client().status()
