@@ -175,13 +175,16 @@ class Agent:
         self._check_parked()
         self._beat()
 
-        views = [p.view(usage) for p in self.pieces]
+        # Its owner's own tests do not give way to memory; a hot or unplugged laptop stops them too.
+        cool = policy.laptop_says(reading) == "keep"
+        giving = [p for p in self.pieces if not (cool and self._own(p.info))]
+        views = [p.view(usage) for p in giving]
         action = self._ask_rule(reading, views) if views else "keep"
 
         if action != "keep":
             self._quiet_until = time.time() + policy.settings["cool_down_s"]
         if action == "stop":
-            newest = max(self.pieces, key=lambda p: p.started)
+            newest = max(giving, key=lambda p: p.started)
             newest.stop()
             if newest.info.get("setup_for"):
                 self._drop(newest)                # the setup starts again when there is room
@@ -189,7 +192,7 @@ class Agent:
             else:
                 self._report(newest, "cut_off", note="this Mac needed the room back")
         elif action == "pause":
-            for p in self.pieces:
+            for p in giving:
                 p.pause()
         else:
             away = policy.owner_is_away(reading)
@@ -199,12 +202,18 @@ class Agent:
                     self._report(p, "cut_off", note="the owner came back; it needs full speed")
                     continue
                 p.resume()
-                p.set_background(not away, usage)
+                p.set_background(not away and not self._own(p.info), usage)
             if time.time() >= self._quiet_until:
+                views = [p.view(usage) for p in self.pieces]     # what may be taken on depends on everything here
                 self._start_parked(reading, views, away)
                 if not self.parked and len(self.pieces) < self.max_pieces:
                     self._ask_for_work(reading, views, away)
         return reading, action
+
+    @staticmethod
+    def _own(info):
+        """Is this one of its owner's own tests, on a machine set to keep those going?"""
+        return bool(policy.settings["own_tests"] and policy.wants(info).get("kept"))
 
     def _note_refusal(self, e):
         """Say once, plainly, when the scheduler no longer lets this machine in."""
@@ -267,7 +276,7 @@ class Agent:
 
     def _trouble(self, p, usage):
         """Why a running piece must be ended now, or ""."""
-        if p.used_gb(usage) > p.info["need_gb"] * policy.settings["over_memory"] + 0.25:
+        if not self._own(p.info) and p.used_gb(usage) > p.info["need_gb"] * policy.settings["over_memory"] + 0.25:
             return "used more memory than it asked for"
         if p.info.get("limit_s") and p.ran_s() > p.info["limit_s"]:
             return "ran past its time limit of %d s" % p.info["limit_s"]     # a hung piece must not hold its slot
@@ -366,7 +375,7 @@ class Agent:
             info = dict(info, isolate=True, linux_only=not policy.settings["vm_macos"])
         if info.get("bundle") or info.get("setup_for"):
             env = self.workspaces.env()           # pieces and setups alike are told where the lasting cache is
-        self.pieces.append(runner.Piece(info, background=not (away or info.get("full_speed")), env=env,
+        self.pieces.append(runner.Piece(info, background=not (away or info.get("full_speed") or self._own(info)), env=env,
                                         agent=self.name))
         self.log(info["id"], "started", "(%s GB, %s cores)" % (info["need_gb"], info["need_cores"]))
 
@@ -409,7 +418,8 @@ class Agent:
     def _not_allowed(self, info, offer):
         """Why this machine's rules do not let it run this piece, or "". The scheduler is asked to keep them too,
         but an older one does not know them all, and none is trusted to."""
-        if offer.get("only_vm") and not policy.suits(info, dict(offer, gb=1e9, cores=10**6, away=True), self.machine):
+        if offer.get("only_vm") and not policy.suits(
+                dict(info, want=None), dict(offer, gb=1e9, cores=10**6, away=True), self.machine):
             return "this Mac runs others' work only in a VM it trusts"
         if info.get("vm") and not policy.settings["vm_local"] and not vm.is_remote(vm.spec_of(info).get("image", "")):
             # A copy of the owner's own VM would hand over whatever is signed in or saved inside it.
@@ -434,6 +444,10 @@ class Agent:
         booting = sum(1 for p in self.pieces if p.is_vm() and not p.box.vm_pid() and p.guest() == "darwin")
         booting += sum(1 for i in self.parked if i.get("vm") and vm.guest_of(i, self.vms) == "darwin")
         offer.update(self._rules(time.time() >= self._no_vms_until, mine, booting))
+        here = [p.info for p in self.pieces] + self.parked
+        offer.update(policy.own_offer(reading, self.machine, [i for i in here if self._own(i)]),
+                     has=policy.has(), clock=policy.now_minutes(),
+                     alone=sorted({policy.wants(i)["alone"] for i in here if policy.wants(i).get("alone")}))
         got = False
         while len(self.pieces) < self.max_pieces:
             try:
@@ -477,12 +491,18 @@ class Agent:
             self._start(info, away)
             self._next_beat = min(self._next_beat, time.time() + self.beat_every_s)
             # What this piece was promised is no longer on offer.
-            offer = dict(offer, gb=round(offer["gb"] - info["need_gb"], 2), cores=offer["cores"] - info["need_cores"])
+            if self._own(info) and "own_gb" in offer:
+                offer = dict(offer, own_gb=round(offer["own_gb"] - info["need_gb"], 2),
+                             own_cores=offer["own_cores"] - info["need_cores"])
+            else:
+                offer = dict(offer, gb=round(offer["gb"] - info["need_gb"], 2), cores=offer["cores"] - info["need_cores"])
+            if policy.wants(info).get("alone"):
+                offer["alone"] = offer["alone"] + [policy.wants(info)["alone"]]
             if info.get("vm"):
                 offer["vm_slots"] = offer.get("vm_slots", 1) - 1
                 if vm.guest_of(info, self.vms) == "darwin":
                     offer["macos_free"] = offer.get("macos_free", 1) - 1
-            if offer["gb"] <= 0 or offer["cores"] <= 0:
+            if (offer["gb"] <= 0 or offer["cores"] <= 0) and offer.get("own_gb", 0) <= 0:
                 return
 
     # --- running until told to stop -----------------------------------

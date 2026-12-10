@@ -393,6 +393,14 @@ class WhoTakesWhat(unittest.TestCase):
         with mock.patch.object(sys, "platform", "darwin"):
             self.assertFalse(cli._another_mac("darwin"))
 
+    def test_a_system_goes_by_the_name_people_give_it(self):
+        """`--os mac` used to run on Linux without a word."""
+        for said, meant in (("mac", "darwin"), ("macOS", "darwin"), ("darwin", "darwin"), ("Windows", "win32"),
+                            ("linux", "linux"), ("any", None), ("here", sys.platform), (None, None)):
+            self.assertEqual(cli._os_need(said), meant)
+        with self.assertRaisesRegex(SystemExit, "no system called beos"):
+            cli._os_need("beos")
+
     def test_any_system_means_no_need(self):
         filed = {"cmd": "true", "direct": True, "os": "any"}
         cli._sandbox_piece(filed)

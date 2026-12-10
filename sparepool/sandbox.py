@@ -85,6 +85,31 @@ NOT_DIRECTLY = ("Waiting: no machine here allows work outside a sandbox. Its own
 HERE_S = 300                     # a machine that asked for work this recently is here
 
 
+def _unmet_by_all(piece, here):
+    """Why none of these machines meets what a test wants (policy.WANTS), or ""."""
+    want = policy.wants(piece)
+    if want.get("machine"):
+        here = [a for a in here if a["name"] == want["machine"]]
+        if not here:
+            return "Waiting for %s, which is not lending right now." % want["machine"]
+    missing = [set(want.get("has") or ()) - set(a["offer"].get("has") or ()) for a in here]
+    if all(missing):
+        few = min(missing, key=len)
+        return ("Waiting: no machine here says it has %s. The owner of one that does can, with `sparepool config "
+                "has=\"%s\"`." % (" and ".join(sorted(few)), ", ".join(sorted(want["has"]))))
+    here = [a for a, m in zip(here, missing) if not m]
+    unmet = [policy.unmet(piece, a["offer"]) for a in here]
+    if not all(unmet):
+        return ""
+    first = unmet[0][0]
+    if all("hours" in u for u in unmet):
+        return "Waiting for its hours, %s to %s." % tuple(policy.say_clock(t) for t in policy._hours(want["hours"]))
+    if first == "alone":
+        return "Waiting for another test on %s to finish: the two share %s." % (here[0]["name"], want["alone"])
+    return "Waiting for %s to have room for %d more macOS VMs (Apple allows two on one Mac)." % (
+        here[0]["name"], want["mac_vms"])
+
+
 def why_waiting(pieces, status):
     """One line saying why no machine here can take the pieces still waiting, or "" if one can."""
     waiting = [p for p in pieces if p.get("state", "waiting") == "waiting"]
@@ -94,6 +119,9 @@ def why_waiting(pieces, status):
             if a.get("offer") and not a["offer"].get("held") and status["now"] - a["seen"] < HERE_S]
     if not here:
         return "Waiting: no machine is lending right now."
+    unmet = _unmet_by_all(waiting[0], here)
+    if unmet:
+        return unmet
     boxed = [p for p in waiting if p.get("vm")]
     able = [a for a in here if "vm_slots" in a["offer"]]
     if boxed and not able:
