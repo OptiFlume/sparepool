@@ -10,7 +10,7 @@ import { MAC_PACKAGE } from "./installer.mjs";
 const read = (name) => readFileSync(new URL(name, import.meta.url), "utf8");
 
 test("the Content-Security-Policy allows exactly the page's script", () => {
-  const scripts = [...read("./index.html").matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+  const scripts = read("./index.html").split("<script>").slice(1).map((s) => s.split("</script>")[0]);
   assert.equal(scripts.length, 1);
   const hash = "sha256-" + createHash("sha256").update(scripts[0]).digest("base64");
   assert.ok(read("./worker.js").includes(`script-src '${hash}'`), hash);

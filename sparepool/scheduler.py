@@ -262,8 +262,9 @@ class Store:
             if column not in have:
                 self._db.execute("alter table pieces add column %s %s" % (column, kind))   # an older pool file
         if "direct" not in have:             # from before sandboxes: no machine would ever take what waits here
-            self._db.execute("update pieces set state='failed', note=? where state='waiting' and vm is null"
-                             " and coalesce(os, '') != 'win32'", (TOO_OLD,))
+            for p in self._rows("select id, vm, os, direct from pieces where state='waiting'"):
+                if not policy.says_where(p):
+                    self._db.execute("update pieces set state='failed', note=? where id=?", (TOO_OLD, p["id"]))
         have = {row[1] for row in self._db.execute("pragma table_info(jobs)")}
         for column, kind in (("bundle", "text"), ("setup", "text"), ("retries", "integer default 0")):
             if column not in have:
