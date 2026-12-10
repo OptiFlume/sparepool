@@ -821,12 +821,18 @@ def _print_job(job):
         print("  %-12s %-8s %s   %s" % (p["id"], p["state"], sandbox.command(p["cmd"])[:50], "; ".join(extra)))
 
 
+SYSTEMS = {"mac": "darwin", "macos": "darwin", "darwin": "darwin", "windows": "win32", "win32": "win32",
+           "linux": "linux", "any": None}
+
+
 def _os_need(value):
-    """--os: "here" means this machine's system, "any" means no need. A machine set to act as a Mac
-    (act_as_mac) means a Mac by "here", and by saying nothing."""
-    if policy.settings["act_as_mac"] and value in (None, "here"):
-        return "darwin"
-    return sys.platform if value == "here" else None if value in (None, "any") else value
+    """--os, by the name a person gives it or Python's. "here" means this machine's system, "any" means no need.
+    A machine set to act as a Mac (act_as_mac) means a Mac by "here", and by saying nothing."""
+    if value in (None, "here"):
+        return "darwin" if policy.settings["act_as_mac"] else sys.platform if value else None
+    if value.lower() not in SYSTEMS:
+        sys.exit("There is no system called %s. Say mac, linux, windows, here or any." % value)
+    return SYSTEMS[value.lower()]
 
 
 def _another_mac(os_need):
@@ -1171,8 +1177,8 @@ def _pytest_args(p):
     p.add_argument("--cores", type=int, help="cores one piece needs (default 2; with --direct 1)")
     _sandbox_args(p)
     p.add_argument("--results", metavar="DIR", help="with --wait: download what pieces wrote to $SPAREPOOL_OUT")
-    p.add_argument("--os", help="the system it must run on: linux (default; with --direct, here), darwin (a macOS "
-                   "sandbox), here, any, win32 (with --direct)")
+    p.add_argument("--os", help="the system it must run on: linux (default; with --direct, here), mac, windows "
+                   "(with --direct), here, any")
     p.add_argument("--full-speed", action="store_true", help="only where the owner is away, never behind them")
     p.add_argument("--scheduler")
     p.add_argument("--name")
@@ -1196,7 +1202,7 @@ def parser():
     p = sub.add_parser("run", help="run a command on your machines, with this folder, and wait")
     p.add_argument("words", nargs="+", metavar="COMMAND", help='in quotes, e.g. "npm test"')
     _sandbox_args(p)
-    p.add_argument("--os", help="darwin for a macOS sandbox (default: Linux)")
+    p.add_argument("--os", help="the system it runs on: linux (default), mac, windows (with --direct)")
     p.add_argument("--need-gb", type=float, help="memory it needs (default: Linux 2, macOS 4, --direct 1)")
     p.add_argument("--cores", type=int, help="cores it needs (default 2; with --direct 1)")
     p.add_argument("--scheduler")
@@ -1320,8 +1326,8 @@ def parser():
     p.add_argument("--ship", action="store_true",
                    help="send the project at --cwd (its git-tracked files, as they are now) so any Mac can run it")
     p.add_argument("--setup", help="with --ship: a command each Mac runs once in its copy before any piece")
-    p.add_argument("--os", help="the system it must run on: any (default: Linux), here, darwin (a macOS "
-                   "sandbox), linux, win32 (with --direct)")
+    p.add_argument("--os", help="the system it must run on: any (default: Linux), here, mac, linux, windows "
+                   "(with --direct)")
     p.add_argument("--full-speed", action="store_true", help="only where the owner is away, never behind them")
     p.add_argument("--wait", action="store_true", help="wait for the job and print how it went")
     p.add_argument("--retries", type=int, default=0,

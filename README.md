@@ -289,14 +289,15 @@ The last five copies are kept on each Mac; older ones are removed.
 ## What a piece can ask for
 
 ```sh
-python3 -m sparepool submit --os win32 --cmd "..."     # only on Windows
+python3 -m sparepool run --os mac "swift test"         # on macOS, from any machine
+python3 -m sparepool submit --os windows --direct --cmd "..."     # only on Windows
 python3 -m sparepool pytest --cwd . --full-speed       # only where the owner is away
 python3 -m sparepool submit --direct --cmd "..."       # on the machine itself, no sandbox
 ```
 
 - `--os`: the system a piece must run on. Left out, or `linux` or `any`: a
-  Linux sandbox. `darwin`: a macOS one (about 33 GB the first time, and at
-  most two at once on a Mac). `win32`: Windows itself, which no sandbox runs, so
+  Linux sandbox. `mac`: a macOS one, on a Mac in your pool (about 33 GB the first
+  time, and at most two at once on a Mac). `windows`: Windows itself, which no sandbox runs, so
   it needs `--direct` and an owner who allows that. `here`: this machine's
   system.
 - `--direct`: no sandbox. It goes only to machines whose owner ran
