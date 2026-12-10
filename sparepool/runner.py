@@ -6,6 +6,7 @@ fine for work you wrote, on machines you own, and for nothing else. A piece
 that names a VM image runs in a throwaway virtual machine instead (vm.py):
 its box replaces this one and nothing around it changes.
 """
+import gzip
 import os
 import shutil
 import subprocess
@@ -133,7 +134,12 @@ class Piece:
                 size / 2**20, limit_bytes / 2**20)
         fd, path = tempfile.mkstemp(prefix="sparepool-results-", suffix=".tar.gz")
         os.close(fd)
+        ready_made = self.box.results_tar() if hasattr(self.box, "results_tar") else ""
         try:
+            if os.path.exists(ready_made):
+                with open(ready_made, "rb") as f, gzip.open(path, "wb") as squeezed:
+                    shutil.copyfileobj(f, squeezed)
+                return path, os.path.getsize(path)
             with tarfile.open(path, "w:gz") as tar:
                 for name in sorted(os.listdir(self.results)):
                     tar.add(os.path.join(self.results, name), arcname=name)

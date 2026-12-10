@@ -6,11 +6,16 @@ on:
   pull_request:
     paths:
       - .github/workflows/windows-sandbox.yml
+      - sparepool/agent.py
+      - sparepool/cli.py
       - sparepool/hosts/windows.py
+      - sparepool/policy.py
       - sparepool/qemu.py
       - sparepool/runner.py
       - sparepool/sandbox.py
+      - sparepool/ship.py
       - sparepool/vm.py
+      - sparepool/workspace.py
       - tests/windows_sandbox.py
 
 permissions:

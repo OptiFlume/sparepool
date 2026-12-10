@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -15,7 +16,7 @@ from unittest import mock
 
 from sparepool import cli, policy, qemu, runner, sandbox, ship, vm
 from sparepool.agent import Agent
-from sparepool.workspace import PACK
+from sparepool.workspace import PACK, Workspaces
 
 from .helpers import MACHINE, ScriptedMeter, simple_rule
 
@@ -52,7 +53,8 @@ class TheDriver(unittest.TestCase):
         self.cpus = os.path.join(self.home, "cpus")
         for patch in (mock.patch.dict(os.environ, SPAREPOOL_VM_HOME=self.home), mock.patch.object(qemu, "TICK_S", 0.02),
                       mock.patch.object(qemu, "BOOT_S", 5), mock.patch.object(qemu, "OFF_S", 0.5),
-                      mock.patch.object(qemu, "hypervisor", lambda: True)):
+                      mock.patch.object(qemu, "hypervisor", lambda: True),
+                      mock.patch.object(qemu, "_has_room", lambda: True)):
             patch.start()
             self.addCleanup(patch.stop)
 
@@ -122,11 +124,39 @@ class TheDriver(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertLess(time.time() - began, 20)
 
-    def test_results_come_back_and_stay_in_their_folder(self):
-        code, said, out, _ = self.drive("say('started'); send('report.txt', '../escape'); say('results'); say('exit 0')")
-        self.assertEqual((code, os.listdir(out)), (0, ["report.txt"]))
-        self.assertFalse(os.path.exists(os.path.join(os.path.dirname(out), "escape")))
-        self.assertIn("left out 1", said)
+    def test_results_go_back_as_the_vm_packed_them_and_are_never_unpacked_here(self):
+        """Their names are the work's own choice: one could lead out of the folder, or be one a PC cannot hold."""
+        code, _, out, _ = self.drive("say('started'); send('a.py::test.txt', '../escape'); say('results'); say('exit 0')")
+        self.assertEqual((code, os.listdir(out)), (0, [qemu.RESULTS]))
+        self.assertLess(os.path.getsize(os.path.join(out, qemu.RESULTS)), 10000)       # not the whole empty disk
+        piece = mock.Mock(spec=runner.Piece, results=out, box=mock.Mock(**{
+            "results_tar.return_value": os.path.join(out, qemu.RESULTS)}))
+        path, size = runner.Piece.pack_results(piece, 2**20)
+        self.assertGreater(size, 0)
+        with tarfile.open(path, "r:gz") as tar:
+            self.assertEqual([(m.name, tar.extractfile(m).read()) for m in tar],
+                             [("a.py::test.txt", b"data"), ("../escape", b"data")])
+        os.unlink(path)
+
+    def test_results_that_are_no_archive_fail_the_run(self):
+        code, said, out, _ = self.drive(
+            "say('started'); open(disk['out'], 'r+b').write(b'x' * 5000); say('results'); say('exit 0')")
+        self.assertEqual((code, os.listdir(out)), (1, []))
+        self.assertIn("could not be read", said)
+
+    def test_trouble_before_the_vm_starts_is_this_machines_whatever_it_is(self):
+        with mock.patch.object(qemu, "Guest", side_effect=ValueError("odd")):
+            code, _, _, failed = self.drive("")
+        self.assertEqual(code, vm.SETUP_FAILED)
+        self.assertIn("odd", failed)
+
+    def test_the_driver_has_a_console_for_what_it_starts(self):
+        """The agent runs as pythonw.exe. A driver that did too would open a window for each program it starts."""
+        folder = tempfile.mkdtemp()
+        quiet, plain = os.path.join(folder, "pythonw.exe"), os.path.join(folder, "python.exe")
+        self.assertEqual(qemu._with_console(quiet), quiet)                  # no other there to take
+        open(plain, "w").close()
+        self.assertEqual([qemu._with_console(p) for p in (quiet, plain, sys.executable)], [plain, plain, sys.executable])
 
     def test_results_that_do_not_fit_fail_the_run(self):
         code, said, _, _ = self.drive("say('started'); say('results lost'); say('exit 0')")
@@ -183,6 +213,12 @@ class TheDriver(unittest.TestCase):
         self.assertIsNone(qemu.ready())
         self.assertIn("sparepool-ready-0123456789ab.qcow2", os.listdir(self.home))
 
+    def test_an_older_one_in_use_does_not_spoil_the_new_one(self):
+        with mock.patch.object(os, "unlink", side_effect=PermissionError("in use")):
+            self.assertEqual(self.make("say('started'); say('exit 0')"), "")
+        self.assertEqual((bool(qemu.ready()), open(os.path.join(self.home, qemu.ready_name() + ".cpu")).read()),
+                         (True, "host"))
+
     def test_a_pc_where_none_boots_says_why(self):
         self.assertIn("no accelerator", self.make("sys.exit('no accelerator')"))
 
@@ -193,8 +229,9 @@ class TheDriver(unittest.TestCase):
         self.assertEqual(qemu.Inventory().offer(2, 1), {"vm_slots": 1, "macos_free": 0, "vm_only": [LINUX["image"]]})
         self.assertEqual(qemu.Inventory().offer(0, 0), {})
         self.assertEqual(qemu.Inventory().offer(2, 0, isolate=True), {})    # it cannot cut a VM off from the network
-        with mock.patch.object(qemu, "hypervisor", lambda: False):
-            self.assertEqual(qemu.Inventory().offer(2, 0), {})
+        for missing in ("hypervisor", "_has_room"):
+            with mock.patch.object(qemu, missing, lambda: False):
+                self.assertEqual(qemu.Inventory().offer(2, 0), {})
         os.unlink(qemu.ready())
         self.assertEqual(qemu.Inventory().offer(2, 0), {})
 
@@ -273,6 +310,33 @@ class WhoTakesWhat(unittest.TestCase):
         self.assertEqual(sandbox.host_of(mac_os), "darwin")
         self.assertFalse(policy.suits(self.piece(mac_os), dict(OFFER, macos_free=2, vm_only=[mac_os["image"]]), PC))
 
+    def test_a_setup_outside_the_sandbox_is_not_for_a_pc(self):
+        self.assertFalse(policy.suits(self.piece(setup="make"), dict(OFFER, direct=True), PC))
+
+    def test_a_pc_never_unpacks_a_project_its_sandbox_runs(self):
+        """A pack's names are its sender's choice, and one could lead out of its folder: only the VM unpacks it."""
+        class Scheduler:
+            def get_bundle(self, sha, to):
+                shutil.copy(self.pack, to)
+        client, home = Scheduler(), tempfile.mkdtemp()
+        client.pack = os.path.join(tempfile.mkdtemp(), "pack")
+        with tarfile.open(client.pack, "w:gz") as tar:
+            tar.addfile(tarfile.TarInfo("..\\..\\startup.cmd"))
+        sha = ship.sha256_of(client.pack)
+        agent = Agent(client, name="pc", meter=ScriptedMeter(), machine=dict(MACHINE, os="win32"), log=lambda *a: None,
+                      yield_rule=simple_rule, workspaces=Workspaces(home, client))
+        self.addCleanup(agent.shutdown)
+        with mock.patch.object(vm, "here", lambda: qemu):
+            copies = agent._copies(self.piece())
+            self.assertIs(agent._copies(self.piece()), copies)               # or it would forget what it is fetching
+            self.assertIs(agent._copies({"cmd": "true"}), agent.workspaces)  # a direct piece needs the files
+        self.assertIs(agent._copies(self.piece()), agent.workspaces)         # and so does a Mac's VM
+        copies.fetch(sha)
+        while copies.state(sha) == "fetching":
+            time.sleep(0.02)
+        self.assertEqual((copies.state(sha), os.listdir(copies.path(sha))), ("fetched", [PACK]))
+        self.assertEqual(agent.workspaces.state(sha), "missing")
+
     def test_the_pc_itself_refuses_another_image(self):
         agent = Agent(None, name="pc", meter=ScriptedMeter(), machine=dict(MACHINE, os="win32"), log=lambda *a: None,
                       yield_rule=simple_rule)
@@ -293,6 +357,16 @@ class WhoTakesWhat(unittest.TestCase):
         filed = {"cmd": "true", "direct": True}
         cli._sandbox_piece(filed)
         self.assertEqual(filed["os"], "darwin")
+        with mock.patch.object(sys, "platform", "win32"):
+            self.assertTrue(cli._another_mac("darwin"))                      # so the folder is sent along
+            self.assertFalse(cli._another_mac("win32"))
+        with mock.patch.object(sys, "platform", "darwin"):
+            self.assertFalse(cli._another_mac("darwin"))
+
+    def test_any_system_means_no_need(self):
+        filed = {"cmd": "true", "direct": True, "os": "any"}
+        cli._sandbox_piece(filed)
+        self.assertIsNone(filed["os"])                                       # "any" is no system's name: it would wait
 
 
 class FromAWindowsCheckout(unittest.TestCase):
@@ -325,6 +399,73 @@ class FromAWindowsCheckout(unittest.TestCase):
             self.assertEqual((link.issym(), link.linkname), (True, "run.sh"))
             self.assertEqual(tar.extractfile("pic.png").read(), b"\x89PNG\r\n\x1a\n\0\0")
         os.unlink(path)
+
+    def test_line_endings_are_left_where_git_leaves_them(self):
+        repo = tempfile.mkdtemp()
+
+        def git(*args):
+            subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com"] + list(args),
+                           check=True, capture_output=True)
+
+        def put(name, data):
+            with open(os.path.join(repo, name), "wb") as f:
+                f.write(data)
+        git("init", "-q")
+        git("config", "core.autocrlf", "true")
+        put(".gitattributes", b"*.bat text eol=crlf\n*.csv -text\n")
+        for name in ("go.bat", "data.csv", "plain.txt", "mixed.sh"):
+            put(name, b"a\nb\n")
+        git("add", "-A")
+        git("commit", "-qm", "x")
+        for name in ("go.bat", "data.csv", "plain.txt"):
+            put(name, b"a\r\nb\r\n")
+        put("mixed.sh", b"a\r\nb\n")
+
+        def sent():
+            with mock.patch.object(ship, "WINDOWS", True):
+                _, path, _ = ship.pack(repo)
+            with tarfile.open(path) as tar:
+                return {n: tar.extractfile(n).read() for n in ("go.bat", "data.csv", "plain.txt", "mixed.sh")}
+        lf, crlf = b"a\nb\n", b"a\r\nb\r\n"
+        self.assertEqual(sent(), {"go.bat": crlf, "data.csv": crlf, "plain.txt": lf, "mixed.sh": lf})
+        git("config", "core.autocrlf", "false")                              # then git would commit it as it is
+        self.assertEqual(sent()["plain.txt"], crlf)
+
+
+class NamesOnWindows(unittest.TestCase):
+    BAD = (r"..\..\x.cmd", r"C:\x.bat", "C:x", "a/report:1.xml", "a.py::test.png", "COM3", "a/aux.txt", "nul .txt", "x.",
+           "x /y", "...", "a?b", "a\tb")
+    GOOD = ("a/b.txt", "./a", ".", "a..b", "company.txt", "console", ".hidden", "com10", "\u00e9 x.txt")
+
+    def packed(self, name, link=None):
+        held = io.BytesIO()
+        with tarfile.open(fileobj=held, mode="w") as tar:
+            entry = tarfile.TarInfo(name)
+            if link:
+                entry.type, entry.linkname = tarfile.SYMTYPE, link
+            tar.addfile(entry)
+        held.seek(0)
+        return tarfile.open(fileobj=held)
+
+    def test_a_name_that_is_no_plain_path_there_is_told_apart(self):
+        for name in self.BAD:
+            self.assertTrue(ship._windows_cannot_hold(name), name)
+        for name in self.GOOD:
+            self.assertFalse(ship._windows_cannot_hold(name), name)
+
+    def test_a_pack_with_one_is_refused_there(self):
+        for tar in [self.packed(n) for n in self.BAD] + [self.packed("ok", link=n) for n in self.BAD]:
+            with tar, mock.patch.object(ship, "WINDOWS", True), self.assertRaises(ValueError):
+                ship.safe_extract(tar, tempfile.mkdtemp())
+
+    def test_results_with_one_are_left_out_there_before_windows_is_asked_about_them(self):
+        """Asking Windows where //host/x leads signs the user in to that host."""
+        for name in self.BAD + ("//host/share/x", "/etc/x", "a/../../x"):
+            folder = tempfile.mkdtemp()
+            with self.packed(name) as tar, mock.patch.object(ship, "WINDOWS", True), \
+                    mock.patch.object(os.path, "realpath", side_effect=[folder, AssertionError("asked")]):
+                self.assertEqual(ship.extract_results(tar, folder), 1)
+            self.assertEqual(os.listdir(folder), [])
 
 
 if __name__ == "__main__":

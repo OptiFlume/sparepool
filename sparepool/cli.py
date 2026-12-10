@@ -829,6 +829,11 @@ def _os_need(value):
     return sys.platform if value == "here" else None if value in (None, "any") else value
 
 
+def _another_mac(os_need):
+    """Does what this machine sends go to a Mac because it acts as one? None of its folders are there."""
+    return bool(policy.settings["act_as_mac"]) and os_need == "darwin" != sys.platform
+
+
 def _ship(client, cwd):
     """Pack the project at `cwd` and make sure the scheduler holds it. Returns (sha256, cwd inside the pack)."""
     try:
@@ -885,7 +890,8 @@ def fetch_results(client, job, to):
                 with tarfile.open(packed) as tar:
                     skipped = ship.extract_results(tar, folder)
                 if skipped:
-                    print("  %s: left out %d entries that were not plain files inside its folder" % (p["id"], skipped))
+                    print("  %s: left out %d entries that were not plain files inside its folder, or whose names this "
+                          "machine cannot hold" % (p["id"], skipped))
                 got += 1
         except (tarfile.TarError, OSError) as e:
             print("  %s: its results could not be unpacked (%s)" % (p["id"], e))
@@ -909,7 +915,7 @@ def _sandbox_piece(piece):
         sys.exit(NO_WINDOWS_SANDBOX)
     vm_need = None if piece.get("vm") or piece.get("direct") else sandbox.vm_for(_os_need(piece.get("os")))
     if not vm_need:
-        if piece.get("direct") and _os_need(piece.get("os")):
+        if piece.get("direct"):
             piece["os"] = _os_need(piece.get("os"))
         return
     if piece.get("cwd"):
@@ -948,7 +954,7 @@ def _send_job(a):
     else:
         name, cwd = a.name, a.cwd
         vm_need = _vm_need(a)
-        if a.ship or (vm_need and cwd):            # a sandbox sees a project only if it is sent along
+        if a.ship or (cwd and (vm_need or _another_mac(_os_need(a.os)))):     # seen there only if it is sent along
             bundle, cwd = _ship(client, os.path.abspath(cwd or "."))
         gb, cores = _sizes(a, vm_need)
         cmds = a.cmd
@@ -1042,7 +1048,7 @@ def run_pytest(a):
             p["timed"] = False                     # the time known is the tests', without getting the VM ready
             p["limit_s"] = a.limit_s or max(1800.0, p["limit_s"])
     bundle = None
-    if a.ship or vm_need:
+    if a.ship or vm_need or _another_mac(os_need):
         bundle, inside = _ship(client, cwd)
         for p in pieces:
             p["cwd"] = inside                      # each Mac runs it in its own copy of the project

@@ -9,6 +9,7 @@ import hashlib
 import io
 import os
 import posixpath
+import re
 import shutil
 import subprocess
 import tarfile
@@ -57,6 +58,8 @@ def pack(cwd):
                 continue                                                # deleted but not committed, or a submodule
             entry = tar.gettarinfo(full, arcname=name)
             entry.mtime, entry.uid, entry.gid, entry.uname, entry.gname = stamp, 0, 0, "", ""
+            if WINDOWS and entry.issym():
+                entry.linkname = entry.linkname.replace("\\", "/")
             if entry.isreg() and name in kept:
                 _add_as_kept(tar, entry, full, *kept[name])
             elif entry.isreg():
@@ -68,13 +71,18 @@ def pack(cwd):
 
 
 def _as_git_keeps_them(top):
-    """{name: (mode, whether git gave it Windows's line endings)}. A checkout on Windows has no run bits, its links
-    may be plain files, and its text may end lines in a way no Mac or Linux shell reads: git knows how they were."""
+    """{name: (mode, whether git gives it Windows's line endings here)}. A checkout on Windows has no run bits, its
+    links may be plain files, and its text may end lines in a way no Mac or Linux shell reads: git knows how they
+    were. Line endings are left alone where git would leave them: a file marked -text or eol=crlf, for one."""
+    always = _git(top, "config", "--default", "", "--get", "core.autocrlf").strip().lower() in ("true", "input")
     out = {}
     for line in _git(top, "ls-files", "-s", "--eol", "-z").split("\0"):
-        about, _, name = line.rpartition("\t")
+        about, _, name = line.rpartition("\t")                          # MODE SHA STAGE i/lf w/crlf attr/text=auto
         if name:
-            out[name] = (about.split()[0], "i/lf" in about.split() and "w/crlf" in about.split())
+            words = about.split()
+            marks = [w[5:] if w.startswith("attr/") else w for w in words[5:]]
+            text = "-text" not in marks and "eol=crlf" not in marks and (always or any(marks))
+            out[name] = (words[0], text and "i/lf" in words and ("w/crlf" in words or "w/mixed" in words))
     return out
 
 
@@ -87,6 +95,14 @@ def _add_as_kept(tar, entry, full, mode, crlf):
     data = data.replace(b"\r\n", b"\n") if crlf else data
     entry.mode, entry.size = 0o755 if mode == "100755" else 0o644, len(data)
     tar.addfile(entry, io.BytesIO(data))
+
+
+def _windows_cannot_hold(name):
+    """Is this no plain path on Windows? There a backslash leads to another folder, a colon to another drive or into
+    a hidden part of a file, and some names are the machine's own ports. Windows must not even be asked about one:
+    looking at //host/x signs the owner in to that host."""
+    return any(re.search(r'[\x00-\x1f<>:"|?*\\]|^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[0-9\u00b9\u00b2\u00b3]) *(\.|$)',
+                         part, re.I) or (part not in ("", ".", "..") and part[-1] in ". ") for part in name.split("/"))
 
 
 def safe_extract(tar, folder):
@@ -121,6 +137,8 @@ def safe_extract(tar, folder):
         name = m.name
         if name.startswith("/") or ".." in name.split("/"):
             raise ValueError("the pack holds a path outside its folder: %s" % name)
+        if WINDOWS and (_windows_cannot_hold(name) or (m.issym() and _windows_cannot_hold(m.linkname))):
+            raise ValueError("the pack holds a name that Windows cannot: %s" % name)
         if not (m.isfile() or m.isdir() or m.issym()):
             raise ValueError("the pack holds something that is not a file, a folder or a link: %s" % name)
         base = [p for p in name.split("/") if p not in ("", ".")]
@@ -169,6 +187,9 @@ def extract_results(tar, folder, limit=None):
     limit = RESULTS_UNPACK_MAX if limit is None else limit
     left = limit
     for m in tar.getmembers():
+        if m.name.startswith("/") or ".." in m.name.split("/") or (WINDOWS and _windows_cannot_hold(m.name)):
+            skipped += 1
+            continue
         target = os.path.realpath(os.path.join(root, m.name))
         if not (m.isfile() or m.isdir()) or not target.startswith(root + os.sep):
             skipped += 1 if target != root else 0

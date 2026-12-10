@@ -350,7 +350,8 @@ it. Windows's hypervisor must be on; the command says how if it is not.
   Mac. Its Linux is x86-64 and a Mac's is arm64. `--vm` images and macOS go to
   Macs: Apple's licence allows macOS on Apple's own computers only.
 - **What it can reach:** the internet, the PC's network and programs listening
-  on the PC, but not the PC's files. A PC therefore takes no strangers' work.
+  on the PC, even those that answer only to the PC itself, but not the PC's
+  files. A PC therefore takes no strangers' work.
 
 To make a PC **act as a Mac**, run `sparepool config act_as_mac=1` on it. What
 you send from it then runs on macOS, on one of your Macs, unless you add

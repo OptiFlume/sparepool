@@ -448,8 +448,8 @@ def suits(piece, offer, machine):
         if offer.get("vm_slots", 0) < 1:
             return False
         image, local = spec.get("image", ""), offer.get("vm_images") or {}
-        if "vm_only" in offer and image not in (offer["vm_only"] or ()):
-            return False                   # a Windows PC's sandbox runs one image, the usual Linux one
+        if "vm_only" in offer and (piece.get("setup") or image not in (offer["vm_only"] or ())):
+            return False                   # a Windows PC's sandbox: the usual Linux image, and no setup outside it
         if offer.get("only_vm"):
             # A stranger's image: only from a registry this Mac's owner trusts, never one of the owner's own
             # VMs, and what it runs is judged from its name, not from what the job says.

@@ -45,6 +45,7 @@ class Agent:
         self.yield_rule = yield_rule or policy.should_yield
         self.log = log or (lambda *a: print(time.strftime("%H:%M:%S"), *a, file=sys.stderr, flush=True))
         self.workspaces = workspaces  # where shipped projects are kept; None = this agent takes none
+        self._packs = None            # the same, kept packed (a Windows PC's sandbox unpacks them itself)
         self.vms = vm.here().Inventory()     # the sandboxes this machine has (vm_slots > 0 only)
         self._no_vms_until = 0.0      # after a VM would not start here: offer none for a while
         self.pieces = []            # runner.Piece: the work, and any setup, running on this Mac now
@@ -345,12 +346,19 @@ class Agent:
 
     # --- starting work ------------------------------------------------
 
+    def _copies(self, info):
+        """Where the project this piece runs in is kept."""
+        if not info.get("vm") or vm.here() is vm:
+            return self.workspaces
+        self._packs = self._packs or self.workspaces.packed()
+        return self._packs
+
     def _start(self, info, away):
         env = None
         # Where the VM's project comes from, and how it is fenced in, are this Mac's to say, never the scheduler's.
         info = {k: v for k, v in info.items() if k not in ("work", "vm_cwd", "isolate", "linux_only")}
         if info.get("bundle"):                    # run inside this Mac's copy of the project
-            folder = self.workspaces.path(info["bundle"])
+            folder = self._copies(info).path(info["bundle"])
             if info.get("vm"):                    # the VM gets the copy, read-only, and runs in its own copy of it
                 info = dict(info, work=folder, vm_cwd=info.get("cwd") or "")
             info = dict(info, cwd=os.path.join(folder, info.get("cwd") or ""))
@@ -365,8 +373,8 @@ class Agent:
     def _start_parked(self, reading, views, away):
         """Move waiting pieces forward: run the setup once the project has arrived, then the pieces."""
         for info in list(self.parked):
-            project = info["bundle"]
-            state = self.workspaces.state(project)
+            project, copies = info["bundle"], self._copies(info)
+            state = copies.state(project)
             if state in ("fetched", "ready"):
                 refused = self._not_allowed(info, self._rules(vms=bool(info.get("vm"))))
                 if refused:                                     # its owner changed their mind while it was fetched
@@ -374,7 +382,7 @@ class Agent:
                     self._tell(info["id"], "cut_off", refused)
                     continue
             if state == "fetched" and not info.get("setup"):
-                self.workspaces.mark_ready(project)             # nothing to set up
+                copies.mark_ready(project)                      # nothing to set up
                 state = "ready"
             if state == "ready":
                 self.parked.remove(info)
@@ -410,6 +418,8 @@ class Agent:
             return "this machine has no sandbox to run it in"
         if info.get("vm") and "vm_only" in offer and vm.spec_of(info).get("image") not in offer["vm_only"]:
             return "this machine's sandbox cannot run that image"
+        if info.get("vm") and "vm_only" in offer and info.get("setup"):
+            return "this machine's sandbox sees nothing that a setup outside it makes"
         if (not info.get("vm") or info.get("setup")) and not policy.may_run_directly(info, offer, self.machine):
             # A setup command runs on the machine itself, whatever the piece it is for runs in.
             return "this machine runs this work only in a sandbox"
@@ -458,9 +468,10 @@ class Agent:
                     self._tell(info["id"], "failed", "its project pack is not named by a sha256")
                     self._next_ask = time.time() + self.ask_max_s
                     return
-                if self.workspaces.state(info["bundle"]) != "ready":
+                copies = self._copies(info)
+                if copies.state(info["bundle"]) != "ready":
                     self.parked.append(info)      # take no more until this project is ready here
-                    self.workspaces.fetch(info["bundle"])
+                    copies.fetch(info["bundle"])
                     self.log(info["id"], "waiting for its project to be fetched and set up")
                     return
             self._start(info, away)

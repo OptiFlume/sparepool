@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 
@@ -31,7 +32,10 @@ def sparepool(home, *args, **more):
 
 def background(home, log, *args):
     env = dict(os.environ, SPAREPOOL_HOME=home, PYTHONPATH=ROOT, PYTHONUNBUFFERED="1")
-    return subprocess.Popen([sys.executable, "-m", "sparepool"] + list(args), env=env, stdout=log, stderr=log,
+    python = sys.executable
+    if args[0] == "agent":                                       # as it runs after signing in: with no console
+        python = os.path.join(os.path.dirname(python), "pythonw.exe")
+    return subprocess.Popen([python, "-m", "sparepool"] + list(args), env=env, stdout=log, stderr=log,
                             stdin=subprocess.DEVNULL)
 
 
@@ -42,6 +46,23 @@ def until(what, seconds):
             return True
         time.sleep(0.5)
     return False
+
+
+def windows_seen():
+    """The titles of the windows on this PC's screen."""
+    import ctypes
+    from ctypes import wintypes
+    user32, titles = ctypes.WinDLL("user32"), []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def look(window, _):
+        if user32.IsWindowVisible(window):
+            title = ctypes.create_unicode_buffer(300)
+            user32.GetWindowTextW(window, title, 300)
+            titles.append(title.value)
+        return True
+    user32.EnumWindows(look, 0)
+    return titles
 
 
 def a_piece():
@@ -61,7 +82,9 @@ def a_piece():
         time.sleep(3)
         check("freezing it freezes the VM", p.tail(10**6).count("tick") == before, "%d ticks" % before)
         p.resume()
-        check("waking it wakes the VM", until(lambda: p.tail(10**6).count("tick") > before + 3, 60))
+        check("waking it wakes the VM", until(lambda: p.tail(10**6).count("tick") > before, 60))
+        new = p.tail(10**6).count("tick") - before
+        check("and nothing ran in it meanwhile", new < 8, "%d ticks at once" % new)    # 4 s of them would be 20
         folder = p.box.folder
         p.stop()
         check("ending it ends the VM", not p.pids(runner.usage([p])))
@@ -102,17 +125,27 @@ def a_pool():
         print(sparepool(me, "create", "trial", "--at", URL, "--name-here", "this-pc", "--no-login").returncode)
         print(sparepool(me, "lend").stdout)
         running.append(background(me, log, "agent"))
+        seen = []
+        watching = threading.Thread(target=lambda: until(lambda: seen.extend(windows_seen()) or over.is_set(), 600))
+        over = threading.Event()
+        watching.start()
         done = sparepool(me, "run", "./run.sh; nproc; free -m | head -2; ls /mnt", cwd=project)
+        over.set()
+        watching.join()
         print(done.stdout)
+        opened = sorted({t for t in seen if "qemu" in t.lower() or "python" in t.lower()})
+        check("no window opens on the owner's screen", not opened, str(opened))
         check("a run goes in a Linux VM on this PC", done.returncode == 0 and "on Linux as ubuntu" in done.stdout)
         done = sparepool(me, "run", "curl -sI https://example.com | head -1; sudo -n true && echo may; exit 9", cwd=project)
         print(done.stdout)
         check("its exit code comes back", done.returncode == 9, str(done.returncode))
         check("it reaches the internet, and may install things", "200" in done.stdout and "may" in done.stdout)
         out = os.path.join(top, "out")
-        done = sparepool(me, "submit", "--wait", "--results", out, "--cmd", "echo fine > $SPAREPOOL_OUT/report.txt", cwd=project)
+        done = sparepool(me, "submit", "--wait", "--results", out, "--cmd",
+                         "echo fine > $SPAREPOOL_OUT/report.txt; touch $SPAREPOOL_OUT/a:b", cwd=project)
         got = [os.path.join(d, f) for d, _, fs in os.walk(out) for f in fs]
-        check("results come back", [os.path.basename(f) for f in got] == ["report.txt"], done.stdout.strip()[-200:])
+        check("results come back, whatever they are called", done.returncode == 0 and "left out 1" in done.stdout
+              and [os.path.basename(f) for f in got] == ["report.txt"], done.stdout.strip()[-300:])
         done = sparepool(me, "test", cwd=project)
         print(done.stdout)
         check("a test suite passes", done.returncode == 0)

@@ -43,6 +43,7 @@ MAKE_S = 1800                    # and how long making the ready-made one may ta
 OFF_S = 30                       # how long a VM may take to switch itself off once its piece has ended
 CPUS = ("host", "max", "Nehalem")   # the processor the VM sees: the first of these that boots here is kept
 TICK_S = 0.2
+ROOM_GB = 10                     # the free disk space without which this PC offers no VMs
 
 
 # --- what this PC has --------------------------------------------------------
@@ -89,6 +90,10 @@ def ready():
     return path if os.path.exists(path) else None
 
 
+def _has_room():
+    return shutil.disk_usage(home()).free >= ROOM_GB * 2**30
+
+
 class Inventory:
     """What vm.Inventory is for a Mac: what this PC offers."""
 
@@ -97,7 +102,7 @@ class Inventory:
 
     def offer(self, slots, mine, mine_macos=0, isolate=False, macos=True):
         """What to add to this PC's offer. {} when it lends no VMs. `vm_only`: the only images it can run."""
-        if not slots or isolate or not (qemu() and ready() and hypervisor()):
+        if not slots or isolate or not (qemu() and ready() and hypervisor() and _has_room()):
             return {}
         return {"vm_slots": max(0, int(slots) - mine), "macos_free": 0, "vm_only": [sandbox.IMAGES["linux"]]}
 
@@ -156,7 +161,7 @@ class Guest:
             open(os.path.join(folder, name), "wb").close()
         self._errors = open(os.path.join(folder, "errors"), "wb")
         self.proc = subprocess.Popen(run_args(qemu(), folder, disk, gb, cores, cpu, drives), stdin=subprocess.DEVNULL,
-                                     stdout=self._errors, stderr=self._errors)
+                                     stdout=self._errors, stderr=self._errors, creationflags=vm.NO_WINDOW)
 
     def said(self):
         """Whole lines the guest has written about how it stands: "started", "results", "exit N"."""
@@ -356,6 +361,9 @@ def fetch_image(to, say=print):
 def make_ready(say=print):
     """Make the ready-made VM, replacing any earlier one. Returns why it could not, or ""."""
     os.makedirs(home(), exist_ok=True)
+    for name in os.listdir(home()):                       # one that was stopped halfway
+        if name.startswith("sparepool-making-"):
+            shutil.rmtree(os.path.join(home(), name), ignore_errors=True)
     name = ready_name()
     folder = tempfile.mkdtemp(prefix="sparepool-making-", dir=home())
     try:
@@ -387,12 +395,15 @@ def make_ready(say=print):
         done = _run([_tool("qemu-img"), "convert", "-O", "qcow2", disk, whole], timeout=1800)
         if done.returncode != 0:
             return _why(done)
-        for old in os.listdir(home()):
-            if re.fullmatch(r"sparepool-ready-[0-9a-f]{12}\.(qcow2|cpu)", old):
-                os.unlink(os.path.join(home(), old))
+        os.replace(whole, os.path.join(home(), name + ".qcow2"))     # its name only once it is finished
         with open(os.path.join(home(), name + ".cpu"), "w") as f:
             f.write(cpu)
-        os.replace(whole, os.path.join(home(), name + ".qcow2"))     # its name only once it is finished
+        for old in os.listdir(home()):
+            if re.fullmatch(r"sparepool-ready-[0-9a-f]{12}\.(qcow2|cpu)", old) and not old.startswith(name):
+                try:
+                    os.unlink(os.path.join(home(), old))
+                except OSError:
+                    pass                                  # a VM is using it: the next time, then
         return ""
     except OSError as e:
         return str(e)
@@ -402,11 +413,23 @@ def make_ready(say=print):
 
 # --- the box: what runner.Piece holds ----------------------------------------
 
+RESULTS = "results.tar"
+
+
+def _with_console(python):
+    """python.exe, for an agent that runs as pythonw.exe: with no console of its own (hosts/windows.py gives it one
+    that does not show), each program it starts would open a window."""
+    folder, name = os.path.split(python)
+    plain = os.path.join(folder, re.sub(r"(?i)^pythonw\.exe$", "python.exe", name))
+    return plain if os.path.exists(plain) else python
+
+
 def make_box(base_box):
     """A Box class for VM pieces, built on this system's own Box (hosts/): the driver and QEMU run inside it."""
 
     class Box(base_box):
         def __init__(self, info, spec, work, out, agent, background=True, log_to=None, python=None):
+            self.out = out
             self.folder = os.path.join(home(), "run", vm.clone_name(agent, info["id"]))
             shutil.rmtree(self.folder, ignore_errors=True)
             os.makedirs(self.folder)
@@ -414,9 +437,14 @@ def make_box(base_box):
             with open(path, "w") as f:
                 json.dump(dict(spec, cmd=info["cmd"], work=work, out=out, cwd=info.get("vm_cwd") or "",
                                results_mb=policy.settings["results_mb"]), f)
-            args = [python or sys.executable, "-m", "sparepool.qemu", "drive", path]
+            args = [python or _with_console(sys.executable), "-m", "sparepool.qemu", "drive", path]
             env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-            super().__init__(subprocess.list2cmdline(args), cwd=None, env=env, background=background, out=log_to)
+            super().__init__(" ".join('"%s"' % a for a in args), cwd=None, env=env, background=background, out=log_to)
+
+        def results_tar(self):
+            """What the piece wrote to its results folder, as the VM packed it. It is sent back as it is: unpacking
+            it here would make files with names the work chose, on the owner's PC."""
+            return os.path.join(self.out, RESULTS)
 
         def vm_pid(self):
             """None: the VM is one of this box's own processes, so nothing else has to reach it."""
@@ -453,9 +481,9 @@ def job_disk(path, spec):
 
 def _failed(folder, why):
     """The VM itself could not be made ready: say so, and leave a mark so the agent hands the piece back."""
-    vm._say(why)
     with open(os.path.join(folder, "failed"), "w", encoding="utf-8") as f:
         f.write(why)
+    vm._say(why)
     return vm.SETUP_FAILED
 
 
@@ -465,28 +493,28 @@ def drive(spec_path):
     with open(spec_path) as f:
         spec = json.load(f)
     folder, whole = os.path.dirname(spec_path), ready()
-    if not qemu() or not whole:
+    if not (qemu() and _tool("qemu-img") and whole):
         return _failed(folder, "this PC has no sandbox ready; run `sparepool sandbox` on it")
     disk, job, results = (os.path.join(folder, n) for n in ("disk", "job", "results"))
+    cpu = _read(whole[:-len(".qcow2")] + ".cpu").decode().strip() or CPUS[0]
     try:
         job_disk(job, spec)
         with open(results, "wb") as f:                    # a little over the limit, so going over it is seen as that
             f.truncate((int(spec["results_mb"]) + 16) * 2**20)
-    except OSError as e:
-        return _failed(folder, "could not get the VM's disks ready: %s" % e)
-    done = _run([_tool("qemu-img"), "create", "-q", "-f", "qcow2", "-b", whole, "-F", "qcow2", disk])
-    if done.returncode != 0:
-        return _failed(folder, "could not copy the ready-made VM: " + _why(done))
-    cpu = _read(whole[:-len(".qcow2")] + ".cpu").decode().strip() or CPUS[0]
+        done = _run([_tool("qemu-img"), "create", "-q", "-f", "qcow2", "-b", whole, "-F", "qcow2", disk])
+        if done.returncode != 0:
+            return _failed(folder, "could not copy the ready-made VM: " + _why(done))
+        vm._say("booting a Linux VM")
+        guest = Guest(folder, disk, float(spec.get("memory_gb") or 2), int(spec.get("cpu") or 2), cpu,
+                      [(job, True, "sparepool-in"), (results, False, "sparepool-out")])
+    except Exception as e:                                # whatever it is, it is this PC's trouble, not the work's
+        return _failed(folder, "could not start the VM: %r" % (e,))
 
     def tell(new):
         if new:
             sys.stdout.buffer.write(new)
             sys.stdout.buffer.flush()
 
-    vm._say("booting a Linux VM")
-    guest = Guest(folder, disk, float(spec.get("memory_gb") or 2), int(spec.get("cpu") or 2), cpu,
-                  [(job, True, "sparepool-in"), (results, False, "sparepool-out")])
     try:
         problem = guest.wait(BOOT_S, tell=tell)
         said, code, why = guest.said(), guest.exit_code(), guest.trouble()
@@ -503,11 +531,13 @@ def drive(spec_path):
     if "results" in said:
         try:
             with tarfile.open(results, "r:") as tar:
-                left_out = ship.extract_results(tar, spec["out"])
-            if left_out:
-                vm._say("left out %d of its results that were not plain files" % left_out)
+                for _ in tar:
+                    pass
+                end = tar.offset
+            os.truncate(results, end)                     # the rest of the disk is empty
+            shutil.move(results, os.path.join(spec["out"], RESULTS))
         except (tarfile.TarError, OSError) as e:
-            vm._say("its results could not be unpacked: %s" % e)
+            vm._say("its results could not be read: %s" % e)
             return code or 1
     return code
 
@@ -515,6 +545,7 @@ def drive(spec_path):
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) == 2 and argv[0] == "drive":
+        sys.stdout.reconfigure(errors="replace")          # a word Windows cannot print must not end the driver
         sys.exit(drive(argv[1]))
     sys.exit("usage: python -m sparepool.qemu drive SPEC.json")
 
