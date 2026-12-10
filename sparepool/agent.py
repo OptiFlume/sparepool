@@ -432,8 +432,9 @@ class Agent:
                 self._tell(info["id"], "cut_off", "this machine does not lend its own VMs")
                 self._next_ask = time.time() + self.ask_max_s
                 return
-            if not info.get("vm") and not policy.may_run_directly(info, offer, self.machine):
-                # This machine's rule, so it is kept here too: an older scheduler does not know it.
+            if (not info.get("vm") or info.get("setup")) and not policy.may_run_directly(info, offer, self.machine):
+                # This machine's rule, so it is kept here too: an older scheduler does not know it. A setup
+                # command runs on the machine itself, whatever the piece it is for runs in.
                 self._tell(info["id"], "cut_off", "this machine runs this work only in a sandbox")
                 self._next_ask = time.time() + self.ask_max_s
                 return

@@ -316,8 +316,8 @@ def main():
         except KeyboardInterrupt:
             return 1                                          # the command has said what it did
     if pool:
-        print("This machine already has a pool saved (%s), so installing does not sign you in.\n"
-              "To connect it to your account instead: %s login --replace" % (pool, typed))
+        print("This machine is already connected to %s: nothing more to do.\n"
+              "To connect it to another account instead: %s login --replace" % (pool, typed))
     else:
         print("Next: %s login (sign in on sparepool.dev), or %s join CODE with a code you were given."
               % (typed, typed))

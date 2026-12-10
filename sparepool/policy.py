@@ -410,6 +410,24 @@ def may_run_directly(piece, offer, machine):
     return bool(piece.get("direct")) or piece.get("os") == "win32"
 
 
+REGISTRY_IMAGE = re.compile(
+    r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9-]+)+(?::\d{1,5})?|[a-z0-9][a-z0-9-]*:\d{1,5})"   # a host with a dot or a port
+    r"(?:/[a-z0-9]+(?:[._-]+[a-z0-9]+)*)+"                                                        # /org/name: never . or ..
+    r"(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?(?:@sha256:[0-9a-f]{64})?")
+
+
+def is_registry_image(image):
+    """An image in a registry, e.g. ghcr.io/org/name:tag, which any Mac with Tart can pull. A slash alone
+    proves nothing: to Tart, "my-vm/" and "x/../my-vm" are the Mac owner's own VM called my-vm."""
+    return isinstance(image, str) and REGISTRY_IMAGE.fullmatch(image) is not None
+
+
+def says_where(piece):
+    """Whether a piece says where it may run: in a sandbox, or directly on a machine whose owner allows it.
+    A sparepool from before sandboxes says neither, and no machine would ever take it."""
+    return bool(piece.get("vm") or piece.get("direct") or piece.get("os") == "win32")
+
+
 def suits(piece, offer, machine):
     """Can this machine run this piece now? Its system must match, full-speed work needs the owner away,
     and a VM piece needs a free VM slot and its image (or an image in a registry, which it can pull)."""
@@ -433,7 +451,7 @@ def suits(piece, offer, machine):
                 return False
             guest = guess_guest(image)
         else:
-            if "/" not in image and image not in local:
+            if not is_registry_image(image) and image not in local:
                 return False               # a local image only where it is; a registry image anywhere
             guest = local.get(image) or spec.get("guest") or "darwin"
         if guest == "darwin" and offer.get("macos_free", 0) < 1:

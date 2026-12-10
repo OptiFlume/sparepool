@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 from unittest import mock
 
 from sparepool import cli, policy
@@ -75,3 +76,25 @@ class Run(unittest.TestCase):
         self.assertEqual(code, 3, out)
         self.assertIn("not committed", out)
         self.assertIn("Failed on mac", out)
+
+
+class Waiting(unittest.TestCase):
+    def test_a_coordinator_that_restarts_does_not_end_the_wait(self):
+        client = mock.Mock()
+        client.job.side_effect = [OSError("refused"), OSError("refused"), {"done": True}]
+        self.assertTrue(cli._wait(client, "j", every_s=0)[0]["done"])
+
+    def test_one_that_is_gone_for_long_or_says_no_does(self):
+        client = mock.Mock()
+        client.job.side_effect = urllib.error.HTTPError("u", 404, "gone", {}, None)
+        with self.assertRaises(OSError):
+            cli._wait(client, "j", every_s=0)
+        client.job.side_effect = OSError("refused")
+        clock = iter(range(0, 10000, 100))
+        with mock.patch.object(cli.time, "time", lambda: next(clock)), self.assertRaises(OSError):
+            cli._wait(client, "j", every_s=0)
+
+    def test_control_c_ends_in_a_word(self):
+        with mock.patch.object(cli, "run_command", side_effect=KeyboardInterrupt), \
+                self.assertRaisesRegex(SystemExit, "Stopped"):
+            cli.main(["run", "true"])

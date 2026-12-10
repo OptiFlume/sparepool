@@ -367,8 +367,8 @@ def _by_typed_code(client, url, a):
 def sign_in(a):
     """`sparepool login`: connect this machine to your account in the browser."""
     url = (a.at or os.environ.get("SPAREPOOL_COORDINATOR") or COORDINATOR).rstrip("/")
-    _already_in_a_pool(a.replace, "It is not signed in to your account. To leave that pool and connect it to "
-                                  "your account, run the same command with --replace.")
+    _already_in_a_pool(a.replace, "To connect it to your account instead, or to another one, run the same "
+                                  "command with --replace.")
     client = Client(url, "")
     try:
         answer = None
@@ -687,9 +687,16 @@ def _counts(job):
 
 def _wait(client, job, every_s=2.0, say_every_s=30.0):
     """Wait for a job, saying how it stands now and then. Returns (final state, seconds waited)."""
-    began = said = time.time()
+    began = said = heard = time.time()
     while True:
-        state = client.job(job)
+        try:
+            state = client.job(job)
+            heard = time.time()
+        except OSError as e:                              # a coordinator that restarts, a network that drops
+            if 400 <= getattr(e, "code", 500) < 500 or time.time() - heard > 300:
+                raise
+            time.sleep(every_s)
+            continue
         if state["done"]:
             return state, time.time() - began
         if time.time() - said >= say_every_s:
@@ -782,11 +789,17 @@ def _ship(client, cwd):
     return sha, inside
 
 
+NO_WINDOWS_SANDBOX = ("A Windows PC has no sandbox yet. To run on one itself, where its owner allows that, "
+                      "add --direct (in a job file, \"direct\": true).")
+
+
 def _vm_need(a):
     """The VM each piece runs in: --vm IMAGE, else the usual sandbox. None: on the machine itself (--direct)."""
     if a.vm and a.direct:
         sys.exit("--vm asks for a sandbox and --direct for none: give one of them.")
     if not a.vm:
+        if not a.direct and _os_need(a.os) == "win32":
+            sys.exit(NO_WINDOWS_SANDBOX)
         return None if a.direct else sandbox.vm_for(_os_need(a.os))
     return {"image": a.vm, "insecure": a.vm_insecure, "guest": a.vm_guest or vm.guess_guest(a.vm)}
 
@@ -870,6 +883,8 @@ def results(a):
 
 def _sandbox_piece(piece):
     """Put a job file's piece in the usual sandbox, unless it names its own or asks for none."""
+    if _os_need(piece.get("os")) == "win32" and not (piece.get("vm") or piece.get("direct")):
+        sys.exit(NO_WINDOWS_SANDBOX)
     vm_need = None if piece.get("vm") or piece.get("direct") else sandbox.vm_for(_os_need(piece.get("os")))
     if not vm_need:
         return
@@ -1323,6 +1338,8 @@ def main(argv=None):
         print(problem, file=sys.stderr)
     try:
         return a.run(a) or 0
+    except KeyboardInterrupt:
+        sys.exit("\nStopped.")
     except urllib.error.HTTPError as e:
         sys.exit("The scheduler refused (%d): %s" % (e.code, _why(e)))
     except OSError as e:

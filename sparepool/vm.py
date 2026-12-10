@@ -87,7 +87,8 @@ def spec_of(piece):
 
 def is_remote(image):
     """An image in a registry (ghcr.io/org/name:tag), which any Mac with Tart can pull."""
-    return "/" in image
+    from .policy import is_registry_image
+    return is_registry_image(image)
 
 
 SETUP_FAILED = 97                # the driver's exit code when the VM itself could not be made ready

@@ -59,7 +59,7 @@ class Installer(unittest.TestCase):
         with open(os.path.join(self.env["SPAREPOOL_HOME"], "join.json"), "w") as f:
             f.write('{"scheduler": "https://old.example:7878"}')
         said = self.install(SPAREPOOL_NO_LOGIN="1")
-        self.assertIn("already has a pool saved (https://old.example:7878)", said)
+        self.assertIn("already connected to https://old.example:7878", said)
         self.assertIn("login --replace", said)
         self.assertNotIn("Next:", said)
 

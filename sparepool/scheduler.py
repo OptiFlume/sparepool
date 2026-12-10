@@ -261,6 +261,9 @@ class Store:
                              ("copies", "integer default 0")):
             if column not in have:
                 self._db.execute("alter table pieces add column %s %s" % (column, kind))   # an older pool file
+        if "direct" not in have:             # from before sandboxes: no machine would ever take what waits here
+            self._db.execute("update pieces set state='failed', note=? where state='waiting' and vm is null"
+                             " and coalesce(os, '') != 'win32'", (TOO_OLD,))
         have = {row[1] for row in self._db.execute("pragma table_info(jobs)")}
         for column, kind in (("bundle", "text"), ("setup", "text"), ("retries", "integer default 0")):
             if column not in have:
@@ -717,6 +720,8 @@ class Store:
         """
         if bundle and group != HOME and not self.has_pack(bundle, group):
             raise ValueError("this group has not sent the pack %s" % bundle)
+        if not all(policy.says_where(p) for p in pieces):
+            raise ValueError(TOO_OLD)
         if setup and any(p.get("vm") for p in pieces):
             raise ValueError("a setup runs on the Mac itself: for VM pieces, put it in front of each command")
         if not isinstance(retries, int) or isinstance(retries, bool) or not 0 <= retries <= MAX_RETRIES:
@@ -1851,6 +1856,10 @@ class Door:
         return True
 
 
+TOO_OLD = ("work now runs in a sandbox, and the sparepool that sent this is from before that: install it again on "
+           "that machine, from sparepool.dev")
+
+
 def _vm_text(vm):
     """A piece's VM need as the JSON text the scheduler keeps, or None. Only an image name, a CPU count and
     a memory size: nothing else from a job reaches the lending Mac's Tart."""
@@ -1860,6 +1869,8 @@ def _vm_text(vm):
     image = spec.get("image")
     if not isinstance(image, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,250}", image):
         raise ValueError("a VM image is a Tart name or a registry reference, e.g. ghcr.io/cirruslabs/macos-sequoia-base:latest")
+    if "/" in image and not policy.is_registry_image(image):     # to Tart it could be a Mac owner's own VM
+        raise ValueError("%s is not a registry reference, e.g. ghcr.io/cirruslabs/macos-sequoia-base:latest" % image)
     out = {"image": image}
     for field, kind in (("cpu", int), ("memory_gb", float)):
         if spec.get(field):

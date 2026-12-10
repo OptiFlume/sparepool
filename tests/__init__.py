@@ -7,3 +7,5 @@ from sparepool import policy
 
 REAL_MAY_RUN_DIRECTLY = policy.may_run_directly
 policy.may_run_directly = lambda piece, offer, machine: True
+REAL_SAYS_WHERE = policy.says_where
+policy.says_where = lambda piece: True                 # and so is the rule that each piece says where it may run

@@ -2,15 +2,17 @@
 import contextlib
 import io
 import os
+import sqlite3
 import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from sparepool import cli, policy, sandbox, scheduler, vm
 from sparepool.agent import Agent
 
-from . import REAL_MAY_RUN_DIRECTLY
+from . import REAL_MAY_RUN_DIRECTLY, REAL_SAYS_WHERE
 from .helpers import MACHINE, Pool, ScriptedMeter, py, simple_rule
 
 MAC = {"os": "darwin", "memory_gb": 32, "cores": 10}
@@ -140,9 +142,11 @@ class Sent(unittest.TestCase):
         piece, spec = self.piece("submit", "--direct", "--os", "darwin", "--cmd", "true")
         self.assertEqual((spec, piece["direct"], piece["os"]), (None, 1, "darwin"))
 
-    def test_windows_work_gets_none_because_there_is_none(self):
-        piece, spec = self.piece("submit", "--os", "win32", "--cmd", "true")
-        self.assertEqual((spec, piece["direct"], piece["os"]), (None, 0, "win32"))
+    def test_windows_work_must_be_sent_directly_because_there_is_no_sandbox(self):
+        with self.assertRaisesRegex(SystemExit, "--direct"):
+            self.send("submit", "--os", "win32", "--cmd", "true")
+        piece, spec = self.piece("submit", "--direct", "--os", "win32", "--cmd", "true")
+        self.assertEqual((spec, piece["direct"], piece["os"]), (None, 1, "win32"))
 
     def test_both_a_sandbox_and_none_is_refused(self):
         with self.assertRaises(SystemExit):
@@ -247,6 +251,70 @@ class TheOwnersOwnVms(RealRule):
         agent.step()
         self.assertEqual(agent.pieces, [])
         self.assertEqual(self.pool.client.job(job)["pieces"][0]["cut_offs"], 1)
+
+
+    def test_a_setup_command_for_a_sandboxed_piece_does_not_run_on_the_machine(self):
+        """A setup runs on the machine itself, so a scheduler cannot use one to get round the sandbox."""
+        agent, told = self.agent(self.pool), []
+        info = {"id": "0123abcd-0", "cmd": "true", "vm": '{"image": "ghcr.io/x/y"}', "bundle": "a" * 64,
+                "setup": "touch owned", "need_gb": 1, "need_cores": 1, "job": "0123abcd"}
+        agent.client = mock.Mock(wraps=self.pool.client)
+        agent.client.pull = lambda *a, **k: dict(info)
+        agent.workspaces = mock.Mock()
+        agent._tell = lambda *a: told.append(a)
+        agent.step()
+        self.assertEqual([t[:2] for t in told], [("0123abcd-0", "cut_off")])
+        self.assertFalse(agent.workspaces.fetch.called)
+        self.assertEqual(agent.parked, [])
+
+
+class BeforeSandboxes(unittest.TestCase):
+    """What a sparepool from before sandboxes sends: work that says nothing of where it may run."""
+
+    def setUp(self):
+        self.addCleanup(setattr, policy, "says_where", policy.says_where)
+        policy.says_where = REAL_SAYS_WHERE
+
+    def test_is_refused_in_words_and_not_left_waiting_for_ever(self):
+        store = scheduler.Store(":memory:")
+        with self.assertRaisesRegex(ValueError, "install it again"):
+            store.add_job("old", [{"cmd": "true"}])
+        for piece in ({"direct": True}, {"vm": {"image": "ghcr.io/x/y"}}, {"os": "win32"}):
+            store.add_job("new", [dict(piece, cmd="true")])
+
+    @unittest.skipIf(sqlite3.sqlite_version_info < (3, 35), "this SQLite cannot drop a column")
+    def test_what_waits_when_the_coordinator_is_updated_ends(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "pool.db")
+            store = scheduler.Store(path)
+            jobs = [store.add_job(n, [dict(p, cmd="true")]) for n, p in
+                    (("plain", {"direct": True}), ("boxed", {"vm": {"image": "ghcr.io/x/y"}}))]
+            store._db.execute("alter table pieces drop column direct")        # the file as 0.4.0 left it
+            store._db.close()
+            store = scheduler.Store(path)
+            plain, boxed = [store.job(j)["pieces"][0] for j in jobs]
+            self.assertEqual((plain["state"], boxed["state"]), ("failed", "waiting"))
+            self.assertIn("install it again", plain["note"])
+            store._db.close()
+
+
+class OwnersVM(unittest.TestCase):
+    """A slash does not make a name a registry's: to Tart these are the machine owner's own VM."""
+    TRICKS = ("dev/", "x/../dev", "dev/../dev", "dev/.", "ghcr.io/../dev", "ghcr.io/x/..", "dev/x", "ghcr.io//dev")
+
+    def test_is_never_reached_by_a_name_that_looks_like_a_registrys(self):
+        offer = {"gb": 9, "cores": 9, "vm_slots": 2, "macos_free": 2}
+        for image in self.TRICKS:
+            piece = {"need_gb": 1, "need_cores": 1, "vm": {"image": image}}
+            self.assertFalse(vm.is_remote(image), image)
+            self.assertFalse(policy.suits(piece, offer, MACHINE), image)
+            with self.assertRaises(ValueError, msg=image):
+                scheduler.Store(":memory:").add_job("one", [dict(piece, cmd="true")])
+
+    def test_real_registry_names_still_work(self):
+        for image in ("ghcr.io/cirruslabs/ubuntu:latest", "ghcr.io/a/b/c_d-e:1.2", "localhost:5000/x", "10.0.0.4:5000/x/y",
+                      "ghcr.io/x/y@sha256:" + "a" * 64):
+            self.assertTrue(vm.is_remote(image), image)
 
 
 class Waiting(unittest.TestCase):
