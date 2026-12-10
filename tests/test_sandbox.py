@@ -215,6 +215,9 @@ class Sent(unittest.TestCase):
         self.assertIn("2 GB and 2 cores", self.said)
         self.pool.client.pull("mac", dict(OFFER, vm_slots=0, held=""), MAC)
         self.send("submit", "--cmd", "true")
+        self.assertIn("every sandbox here is in use", self.said)
+        self.pool.client.pull("mac", dict(OFFER, vm_slots=1, held=""), MAC, take=False)
+        self.send("submit", "--cmd", "true")
         self.assertEqual(self.said, "")
 
 
@@ -268,6 +271,79 @@ class TheOwnersOwnVms(RealRule):
         self.assertEqual(agent.parked, [])
 
 
+    def refused(self, info, **offer):
+        """What the agent says of work that a scheduler which keeps no rules sends it."""
+        agent, told = self.agent(self.pool), []
+        agent.vms.offer = lambda *a, **k: offer
+        agent.client = mock.Mock(wraps=self.pool.client)
+        agent.client.pull = lambda *a, **k: dict({"id": "0123abcd-0", "cmd": "true", "need_gb": 1, "need_cores": 1}, **info)
+        agent._start = lambda *a: self.fail("it started")
+        agent._tell = lambda *a: told.append(a[1:])
+        agent.step()
+        return told
+
+    def test_a_machine_that_lends_no_sandboxes_runs_none(self):
+        boxed = {"vm": '{"image": "ghcr.io/x/y"}'}
+        self.assertEqual(self.refused(boxed), [("cut_off", "this machine has no sandbox to run it in")])
+        self.assertEqual(self.refused(boxed, vm_slots=0), [("cut_off", "this machine has no sandbox to run it in")])
+
+
+class ChangedTheirMind(RealRule):
+    """The owner's rules count when work starts, not only when it was accepted: a project may take minutes to fetch."""
+    DIRECT = {"id": "0123abcd-0", "cmd": "touch owned", "need_gb": 1, "need_cores": 1, "bundle": "a" * 64, "direct": 1}
+
+    def setUp(self):
+        super().setUp()
+        policy.reset()
+        self.addCleanup(policy.reset)
+
+    def parked(self, info, state="fetched"):
+        """An agent with this piece waiting for its project, which has just arrived."""
+        agent = Agent(mock.Mock(), name="testmac", meter=ScriptedMeter(), machine=MACHINE, log=lambda *a: None,
+                      yield_rule=simple_rule)
+        self.addCleanup(agent.shutdown)
+        agent.workspaces = mock.Mock()
+        agent.workspaces.state = lambda project: state
+        agent.vms.offer = lambda *a, **k: {"vm_slots": 1, "macos_free": 2}
+        agent.parked = [dict(info)]
+        self.started, self.told = [], []
+        agent._start = lambda info, away: self.started.append(info["cmd"])
+        agent._tell = lambda *a: self.told.append(a)
+        agent._start_parked(ScriptedMeter().read(), [], True)
+        return agent
+
+    def test_still_allowed_it_starts(self):
+        policy.configure(allow_direct=1)
+        self.parked(self.DIRECT)
+        self.assertEqual((self.started, self.told), (["touch owned"], []))
+
+    def test_no_longer_allowed_it_goes_back(self):
+        for state in ("fetched", "ready"):
+            agent = self.parked(dict(self.DIRECT, setup="touch owned"), state)
+            self.assertEqual((self.started, agent.parked), ([], []))
+            self.assertEqual(self.told, [("0123abcd-0", "cut_off", "this machine runs this work only in a sandbox")])
+
+    def test_a_vm_that_failed_to_start_sends_no_waiting_piece_away(self):
+        boxed = dict(self.DIRECT, vm='{"image": "ghcr.io/x/y"}')
+        agent = self.parked(boxed, "fetching")
+        agent.workspaces.state, agent.parked, agent._no_vms_until = lambda p: "ready", [boxed], time.time() + 600
+        agent._start_parked(ScriptedMeter().read(), [], True)
+        self.assertEqual((self.started, self.told), (["touch owned"], []))
+
+    def test_while_it_is_fetched_nothing_is_decided(self):
+        agent = self.parked(self.DIRECT, "fetching")
+        self.assertEqual((self.started, self.told, len(agent.parked)), ([], [], 1))
+
+    def test_the_owners_own_vm_and_others_work_too(self):
+        self.parked(dict(self.DIRECT, vm='{"image": "my-vm"}'))          # vm_local was 1 when it was accepted
+        self.assertEqual((self.started, len(self.told)), ([], 1))
+        policy.configure(only_vm=1)
+        self.parked(dict(self.DIRECT, vm='{"image": "ghcr.io/someone/ubuntu"}'))
+        self.assertEqual((self.started, len(self.told)), ([], 1))
+        self.parked(dict(self.DIRECT, vm='{"image": "ghcr.io/cirruslabs/ubuntu"}'))
+        self.assertEqual((self.started, self.told), (["touch owned"], []))
+
+
 class BeforeSandboxes(unittest.TestCase):
     """What a sparepool from before sandboxes sends: work that says nothing of where it may run."""
 
@@ -275,12 +351,68 @@ class BeforeSandboxes(unittest.TestCase):
         self.addCleanup(setattr, policy, "says_where", policy.says_where)
         policy.says_where = REAL_SAYS_WHERE
 
-    def test_is_refused_in_words_and_not_left_waiting_for_ever(self):
+    def test_ends_at_once_in_words_its_sender_will_see(self):
+        """A sparepool that old shows the status of a refusal and not its words, but it does show a piece's note."""
         store = scheduler.Store(":memory:")
-        with self.assertRaisesRegex(ValueError, "install it again"):
-            store.add_job("old", [{"cmd": "true"}])
-        for piece in ({"direct": True}, {"vm": {"image": "ghcr.io/x/y"}}, {"os": "win32"}):
-            store.add_job("new", [dict(piece, cmd="true")])
+        for piece in ({}, {"os": "win32"}):
+            job = store.job(store.add_job("old", [dict(piece, cmd="true")]))
+            self.assertTrue(job["done"])
+            self.assertIn("install it again", job["pieces"][0]["note"])
+        for piece in ({"direct": True}, {"vm": {"image": "ghcr.io/x/y"}}, {"os": "win32", "direct": True}):
+            self.assertEqual(store.job(store.add_job("new", [dict(piece, cmd="true")]))["counts"], {"waiting": 1})
+
+    def test_is_not_handed_out_while_the_rest_of_its_job_is(self):
+        store = scheduler.Store(":memory:")
+        job = store.add_job("mixed", [{"cmd": "echo old"}, {"cmd": "echo new", "direct": True}])
+        self.assertEqual(store.pull("mac", ALLOWS, MAC)["cmd"], "echo new")
+        self.assertIsNone(store.pull("mac", ALLOWS, MAC))
+        self.assertEqual(store.job(job)["counts"], {"failed": 1, "running": 1})
+
+    def running(self, retries=0):
+        """A piece from before, on a machine when the coordinator was updated."""
+        store = scheduler.Store(":memory:")
+        job = store.add_job("old", [{"cmd": "true", "direct": True}], retries=retries)
+        piece = store.pull("mac", ALLOWS, MAC)["id"]
+        store._db.execute("update pieces set direct=0")
+        return store, job, piece
+
+    def test_a_running_one_handed_back_does_not_wait_for_ever(self):
+        store, job, piece = self.running()
+        store.finish("mac", piece, "cut_off", note="the owner came back")
+        ended = store.job(job)["pieces"][0]
+        self.assertEqual(ended["state"], "failed")
+        self.assertIn("install it again", ended["note"])
+
+    def test_a_running_one_whose_machine_goes_silent_does_not_wait_for_ever(self):
+        store, job, piece = self.running()
+        store._db.execute("update pieces set lease_until=1")
+        store.status()
+        ended = store.job(job)["pieces"][0]
+        self.assertEqual(ended["state"], "failed")
+        self.assertIn("install it again", ended["note"])
+
+    def test_a_running_one_still_ends_as_it_ended(self):
+        store, job, piece = self.running(retries=2)
+        store.finish("mac", piece, "failed", exit_code=3, note="its own words")
+        ended = store.job(job)["pieces"][0]
+        self.assertEqual((ended["state"], ended["exit_code"], ended["note"]), ("failed", 3, "its own words"))
+        store, job, piece = self.running()
+        store.finish("mac", piece, "ok", exit_code=0)
+        self.assertEqual(store.job(job)["counts"], {"ok": 1})
+
+    def test_what_an_older_coordinator_left_waiting_ends_at_every_start(self):
+        """Not only when the file is first updated: that can be cut short, and an older one may run in between."""
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "pool.db")
+            store = scheduler.Store(path)
+            job = store.add_job("old", [{"cmd": "true", "direct": True}])
+            store._db.execute("update pieces set direct=0")
+            store._db.close()
+            store = scheduler.Store(path)
+            server = scheduler.make_server(store, "127.0.0.1", 0, "test-token")
+            self.assertIn("install it again", store.job(job)["pieces"][0]["note"])
+            server.server_close()
+            store._db.close()
 
     @unittest.skipIf(sqlite3.sqlite_version_info < (3, 35), "this SQLite cannot drop a column")
     def test_what_waits_when_the_coordinator_is_updated_ends(self):
@@ -292,6 +424,7 @@ class BeforeSandboxes(unittest.TestCase):
             store._db.execute("alter table pieces drop column direct")        # the file as 0.4.0 left it
             store._db.close()
             store = scheduler.Store(path)
+            store.ready()
             plain, boxed = [store.job(j)["pieces"][0] for j in jobs]
             self.assertEqual((plain["state"], boxed["state"]), ("failed", "waiting"))
             self.assertIn("install it again", plain["note"])
@@ -317,12 +450,14 @@ class OwnersVM(unittest.TestCase):
             self.assertTrue(vm.is_remote(image), image)
 
 
-class Waiting(unittest.TestCase):
+class Waiting(RealRule):
     """A run that waits says what for."""
-    PIECE = {"state": "waiting", "vm": {"image": "x"}, "need_gb": 2, "need_cores": 2}
+    PIECE = {"state": "waiting", "vm": '{"image": "ghcr.io/x/ubuntu", "guest": "linux"}', "os": "darwin",
+             "need_gb": 2, "need_cores": 2}
+    ROOM = {"gb": 9, "cores": 9, "vm_slots": 2, "direct": True}
 
     def why(self, *offers, pieces=None):
-        agents = [{"name": "mac-%d" % n, "offer": o, "seen": 100} for n, o in enumerate(offers)]
+        agents = [{"name": "mac-%d" % n, "offer": o, "machine": MAC, "seen": 100} for n, o in enumerate(offers)]
         return sandbox.why_waiting(pieces or [self.PIECE], {"agents": agents, "now": 110})
 
     def test_for_room(self):
@@ -335,6 +470,25 @@ class Waiting(unittest.TestCase):
         self.assertIn("no machine is lending", self.why({"gb": 9, "cores": 9, "vm_slots": 2, "held": "paused"}))
         self.assertIn("sparepool sandbox", self.why({"gb": 9, "cores": 9}))
         self.assertIn("allow_direct", self.why({"gb": 9, "cores": 9, "vm_slots": 2}, pieces=[dict(self.PIECE, vm=None)]))
+
+    def test_for_a_vm_nobody_lends(self):
+        mine = [dict(self.PIECE, vm='{"image": "my-vm"}')]
+        self.assertIn("lends a VM called my-vm", self.why(self.ROOM, pieces=mine))
+        self.assertEqual(self.why(dict(self.ROOM, vm_images={"my-vm": "linux"}), pieces=mine), "")
+
+    def test_for_a_system_or_an_owner_away(self):
+        self.assertIn("no Windows PC", self.why(self.ROOM, pieces=[dict(self.PIECE, vm=None, direct=1, os="win32")]))
+        agents = [{"name": n, "offer": dict(self.ROOM, direct=d), "machine": {"os": o}, "seen": 100}
+                  for n, o, d in (("pc", "win32", False), ("mac", "darwin", True))]
+        self.assertIn("no Windows PC here allows work outside a sandbox", sandbox.why_waiting(
+            [dict(self.PIECE, vm=None, direct=1, os="win32")], {"agents": agents, "now": 110}))
+        fast = [dict(self.PIECE, full_speed=1)]
+        self.assertIn("nobody is using", self.why(self.ROOM, pieces=fast))
+        self.assertEqual(self.why(dict(self.ROOM, away=True), pieces=fast), "")
+
+    def test_never_in_silence(self):
+        a_mac = [dict(self.PIECE, vm='{"image": "ghcr.io/x/macos", "guest": "darwin"}')]
+        self.assertIn("no machine here can take it", self.why(dict(self.ROOM, macos_free=0), pieces=a_mac))
 
 
 if __name__ == "__main__":

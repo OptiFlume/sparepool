@@ -299,11 +299,15 @@ def _ask_to_connect(client, url, a, port=None):
     if port:
         ask["port"] = port
     try:
-        return client.call("/connect", ask)
+        wait = client.call("/connect", ask)
     except urllib.error.HTTPError as e:
         sys.exit("Cannot connect: the coordinator refused (%s)." % _why(e))
     except OSError as e:
         sys.exit("Cannot reach %s (%s). Is this machine online?" % (url, e))
+    if not signin.is_web_page(wait.get("url")):
+        sys.exit("Cannot connect: %s sent something other than a secure web page to sign in on. Nothing was opened."
+                 % url)
+    return wait
 
 
 def _poll_connect(client, wait, proof=None):

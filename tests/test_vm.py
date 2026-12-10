@@ -252,6 +252,7 @@ class Strangers(unittest.TestCase):
         self.assertFalse(policy.suits(vm_piece("mine"), offer, MAC))         # never one of the owner's own VMs
         self.assertFalse(policy.suits(vm_piece("ghcr.io/cirruslabsevil/ubuntu:latest", "linux"), offer, MAC))
         self.assertFalse(policy.suits(vm_piece("ghcr.io/cirruslabs/../x/ubuntu:latest", "linux"), offer, MAC))
+        self.assertFalse(policy.trusted_image("ghcr.io/cirruslabs/ubuntu@/../../../mine", ["ghcr.io/cirruslabs/"]))
         policy.configure(vm_registries="ghcr.io/cirruslabs")                 # written without the slash
         self.assertFalse(policy.suits(vm_piece("ghcr.io/cirruslabsevil/ubuntu:latest", "linux"),
                                       self.offer(), MAC))

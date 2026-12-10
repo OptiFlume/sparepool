@@ -52,7 +52,9 @@ class PieceTest(unittest.TestCase):
 
     def test_its_memory_is_seen(self):
         p = self.start(py("x = b'x' * (200 * 2**20); import time; time.sleep(30)"))
-        time.sleep(1.5)
+        deadline = time.time() + 20                 # a slow machine, at background priority, takes a while to fill it
+        while p.used_gb(runner.usage([p])) <= 0.15 and time.time() < deadline:
+            time.sleep(0.1)
         self.assertGreater(p.used_gb(runner.usage([p])), 0.15)
         p.stop()
 

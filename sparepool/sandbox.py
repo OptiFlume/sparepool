@@ -4,6 +4,9 @@ What a run may do without one is the machine's to say (policy.may_run_directly).
 which VM, how big, what a test suite needs inside it, and why a run that is waiting waits.
 """
 import hashlib
+import json
+
+from . import policy
 
 IMAGES = {"linux": "ghcr.io/cirruslabs/ubuntu:latest", "darwin": "ghcr.io/cirruslabs/macos-sequoia-base:latest"}
 USUAL = {"linux": (2.0, 2), "darwin": (4.0, 2)}          # GB and cores, when the sender gives no size
@@ -70,6 +73,9 @@ def ready_name():
 
 # --- why a run waits -----------------------------------------------------------
 
+SYSTEMS = {"darwin": "Mac", "win32": "Windows PC", "linux": "Linux machine"}
+NOT_DIRECTLY = ("Waiting: no machine here allows work outside a sandbox. Its owner can, with "
+                "`sparepool config allow_direct=1`.")
 HERE_S = 300                     # a machine that asked for work this recently is here
 
 
@@ -78,23 +84,38 @@ def why_waiting(pieces, status):
     waiting = [p for p in pieces if p.get("state", "waiting") == "waiting"]
     if not waiting or any(p.get("state") == "running" for p in pieces):
         return ""
-    here = [a["offer"] for a in status["agents"]
+    here = [a for a in status["agents"]
             if a.get("offer") and not a["offer"].get("held") and status["now"] - a["seen"] < HERE_S]
     if not here:
         return "Waiting: no machine is lending right now."
     boxed = [p for p in waiting if p.get("vm")]
-    able = [o for o in here if "vm_slots" in o]
+    able = [a for a in here if "vm_slots" in a["offer"]]
     if boxed and not able:
         return "Waiting: no machine here has a sandbox ready. On a Mac that lends, run `sparepool sandbox`."
-    allowing = [o for o in here if o.get("direct")]
+    allowing = [a for a in here if a["offer"].get("direct")]
     if len(boxed) < len(waiting) and not allowing:
-        return ("Waiting: no machine here allows work outside a sandbox. Its owner can, with "
-                "`sparepool config allow_direct=1`.")
-    for p in waiting:
-        if any(o["gb"] >= p["need_gb"] and o["cores"] >= p["need_cores"] for o in (able if p.get("vm") else allowing)):
-            return ""
-    need = "Waiting for room: it needs %g GB and %d cores. " % (waiting[0]["need_gb"], waiting[0]["need_cores"])
-    most = max((a for a in status["agents"] if a.get("offer") in (able if boxed else allowing)),
+        return NOT_DIRECTLY
+    if any(policy.suits(p, a["offer"], a.get("machine") or {}) for p in waiting for a in here):
+        return ""
+    p = waiting[0]
+    spec = json.loads(p["vm"]) if isinstance(p.get("vm"), str) else p.get("vm") or {}
+    image = spec.get("image", "")
+    if image and not policy.is_registry_image(image) and not any(image in (a["offer"].get("vm_images") or {}) for a in able):
+        return ("Waiting: no machine here lends a VM called %s. The owner of one that has it can, with "
+                "`sparepool config vm_local=1`." % image)
+    if p.get("os") and not any((a.get("machine") or {}).get("os") == p["os"] for a in here):
+        return "Waiting: no %s is lending right now." % SYSTEMS.get(p["os"], p["os"])
+    if p.get("os") and not p.get("vm") and not any((a.get("machine") or {}).get("os") == p["os"] for a in allowing):
+        return NOT_DIRECTLY.replace("machine", SYSTEMS.get(p["os"], "machine"))
+    if any(a["offer"]["gb"] >= p["need_gb"] and a["offer"]["cores"] >= p["need_cores"]
+           for a in (able if p.get("vm") else allowing)):
+        if p.get("vm") and all(a["offer"]["vm_slots"] < 1 for a in able):
+            return "Waiting: every sandbox here is in use."
+        if p.get("full_speed"):
+            return "Waiting for a machine that nobody is using, as this run asks."
+        return "Waiting: no machine here can take it right now."
+    need = "Waiting for room: it needs %g GB and %d cores. " % (p["need_gb"], p["need_cores"])
+    most = max(able if boxed else allowing,
                key=lambda a: (a["offer"]["gb"], a["offer"]["cores"]))
     return need + "%s, the roomiest machine here, has %g GB and %d cores to spare right now." % (
         most["name"], most["offer"]["gb"], most["offer"]["cores"])
