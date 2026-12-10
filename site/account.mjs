@@ -95,7 +95,29 @@ function cookie(name, value, seconds) {
 const REQUEST = /^\/connect\?request=[A-Z2-9]{4}-[A-Z2-9]{4}$/;
 
 function nextPath(text) {
-  return NEXT.has(text) || REQUEST.test(text || "") ? text : "/connect";
+  return NEXT.has(text) || REQUEST.test(text || "") ? text : "/machines";
+}
+
+// How a person adds a machine, wherever it is said.
+const ADD = `<div class="card"><h2>On a Mac</h2>
+<p><a class="button" href="/sparepool.pkg">Download for Mac</a></p>
+<p>Open it. Your browser then asks you to press <strong>Allow</strong>.</p>
+<h2>Or in a terminal</h2>
+<p>On a Mac:</p><pre>curl -fsSL https://sparepool.dev/install.py | python3 -</pre>
+<p>On Windows, in PowerShell:</p><pre>irm https://sparepool.dev/install.py | py -</pre></div>`;
+
+// What a machine is doing, in a few words.
+function doing(m, now = Date.now() / 1000) {
+  if (!(Number.isFinite(m.seen) && m.seen > 0)) return "Not seen yet";
+  const away = now - m.seen;
+  if (away > 300) {
+    const ago = away < 5400 ? Math.round(away / 60) + " minutes" : away < 172800 ? Math.round(away / 3600) + " hours" : Math.round(away / 86400) + " days";
+    return `Not reachable for ${ago}`;
+  }
+  if (m.working) return `Working on ${m.working} ${m.working === 1 ? "piece" : "pieces"}`;
+  if (m.held === "watching") return "Connected, not lending yet";
+  if (m.held === "paused") return "Paused";
+  return m.held ? `Not lending: ${m.held}` : "Ready";
 }
 
 // --- pages ------------------------------------------------------------------------------------------
@@ -146,6 +168,10 @@ td:last-child { border-radius: 0 12px 12px 0; border-left: 0; }
 td form { text-align: right; margin: 0; }
 td form + form { margin-top: .4rem; }
 .access { font-size: .95rem; }
+h2 { font-size: 1.05rem; margin: 1.4rem 0 .5rem; }
+.card > h2:first-child { margin-top: 0; }
+pre { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: .82rem; background: var(--bg); border: 1px solid var(--line);
+  border-radius: 10px; padding: .7rem .9rem; margin: 0 0 1rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 td button { padding: .3rem .9rem; font-size: .85rem; }
 .signout { margin-top: 2.5rem; }
 .signout button { padding: .2rem .8rem; font-size: .85rem; margin-left: .4rem; }
@@ -164,7 +190,7 @@ const HEADERS = {
 
 function page(title, body, who, status = 200, extra = {}) {
   const nav = who
-    ? `<span><a href="/connect">Connect a machine</a><a href="/machines">My machines</a></span>`
+    ? `<span><a href="/machines">My machines</a><a href="/connect">Add a machine</a></span>`
     : `<span><a href="/signin">Sign in</a></span>`;
   const signout = who
     ? `<form method="post" action="/signout" class="quiet signout">Signed in as ${esc(who.l)}. <button class="plain">Sign out</button></form>`
@@ -278,7 +304,7 @@ async function route(request, env, fetcher) {
     const github = env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET
       ? `<p><a class="button" href="/auth/github?next=${encodeURIComponent(next)}">Sign in with GitHub</a></p><p class="or">or</p>` : "";
     return page("Sign in", `<h1>Sign in to sparepool</h1>
-<p class="quiet">To connect your own machines. No password: we email you a code${github ? ", or you use GitHub" : ""}.</p>
+<p class="quiet">Then your machines are one step away. No password: we email you a code${github ? ", or you use GitHub" : ""}.</p>
 ${github}<form method="post" action="/signin/email" class="card">
 <input type="hidden" name="next" value="${esc(next)}">
 <label for="email">Email</label><input id="email" type="email" name="email" autocomplete="email" required>
@@ -412,9 +438,11 @@ ${github}<form method="post" action="/signin/email" class="card">
       if (r.status === 200 && r.json.browser === true && !r.json.allowed) return allowPage(r.json, asked);
       return problem("That sign-in has ended or was already used. Run sparepool login again on the machine.", who, 404);
     }
-    return page("Connect a machine", `<h1>Connect a machine</h1>
-<p>On the machine, run <code>sparepool login</code>: it opens this page for you. Over SSH, or with no browser there,
-run <code>sparepool login --no-browser</code> and type the code it shows.</p>
+    return page("Add a machine", `<h1>Add a machine</h1>
+${ADD}
+<p>Is sparepool on it already? Run <code>sparepool login</code> there.</p>
+<h2>No browser on that machine?</h2>
+<p>Over SSH, run <code>sparepool login --no-browser</code> there and type the code it shows here.</p>
 <form method="post" action="/connect" class="card"><label for="code">Code from the machine</label>
 <input id="code" class="code" type="text" name="code" autocomplete="off" placeholder="XXXX-XXXX" maxlength="9" required>
 <button>Continue</button></form>`, who);
@@ -442,25 +470,29 @@ run <code>sparepool login --no-browser</code> and type the code it shows.</p>
     }
     return page("Connected", `<h1>${esc(r.json.name)} is now one of your machines</h1>
 <p>Its terminal will say <strong>Connected</strong> within a few seconds, then it is ready for your work.</p>
-<p class="actions"><a class="button" href="/machines">My machines</a> <a class="button plain" href="/connect">Connect another</a></p>`, who);
+<p class="actions"><a class="button" href="/machines">My machines</a> <a class="button plain" href="/connect">Add another</a></p>`, who);
   }
 
   if (path === "/machines" && request.method === "GET") {
     const r = await coordinator(env, "/site/machines", { account: who.a }, fetcher);
     if (r.status !== 200) return problem(r.json.error || "The coordinator did not answer.", who, 502);
     const rows = (r.json.machines || []).map((m) => {
-      const seen = Number.isFinite(m.seen) && m.seen > 0 ? `last asked for work ${new Date(m.seen * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC` : "not seen yet";
       const sends = m.kind === "send";
       // Turning sending on asks first (a page of its own); turning it off takes one press.
       const change = sends
         ? `<form method="post" action="/machines/send"><input type="hidden" name="name" value="${esc(m.name)}"><input type="hidden" name="send" value="no"><button class="plain">Stop sending</button></form>`
         : `<form method="get" action="/machines/send"><input type="hidden" name="name" value="${esc(m.name)}"><button class="plain">Let it send</button></form>`;
-      return `<tr><td><strong>${esc(m.name)}</strong><br><span class="access">${sends ? "Sends and runs work" : "Runs work only"}</span><br><span class="quiet">${esc(seen)}</span></td>
+      return `<tr><td><strong>${esc(m.name)}</strong><br><span class="access">${sends ? "Sends and runs work" : "Runs work only"}</span><br><span class="access quiet">${esc(doing(m))}</span></td>
 <td>${change}<form method="post" action="/machines/forget"><input type="hidden" name="name" value="${esc(m.name)}"><button class="plain">Remove</button></form></td></tr>`;
     }).join("");
-    return page("My machines", `<h1>My machines</h1>${rows
-      ? `<table>${rows}</table>` : `<p>None yet. On a Mac or PC, run <code>sparepool login</code> to connect it.</p>`}
-<p class="actions" style="margin-top:1.5rem"><a class="button" href="/connect">Connect a machine</a></p>`, who);
+    return page("My machines", rows ? `<h1>My machines</h1><table>${rows}</table>
+<div class="card"><h2>Run something</h2><p>On a machine that sends work, in a project folder:</p>
+<pre>sparepool test              # its tests
+sparepool run "npm test"    # any command</pre>
+<p class="quiet">To see runs, pause a machine or set when it lends, type <code>sparepool ui</code> there.</p></div>
+<p class="actions"><a class="button" href="/connect">Add a machine</a></p>`
+      : `<h1>Add your first machine</h1><p>It lends the room you are not using, and runs your tests and builds.</p>${ADD}
+<p class="quiet">Is sparepool on it already? Run <code>sparepool login</code> there.</p>`, who);
   }
 
   if (path === "/machines/send" && request.method === "GET") {

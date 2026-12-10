@@ -9,56 +9,67 @@
 </head>
 <body>
 <header>
-  <h1>sparepool</h1>
-  <p id="pool" class="quiet"></p>
+  <a class="brand" href="#runs"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>sparepool</a>
+  <nav aria-label="Pages">
+    <a href="#runs">Runs</a>
+    <a href="#machines">My machines</a>
+    <a href="#schedule">Schedule</a>
+  </nav>
 </header>
-<p id="problem" class="problem" hidden></p>
+<p id="problem" class="problem" role="alert" hidden></p>
+<p id="note" class="note" hidden></p>
 <main>
-  <section id="me">
-    <h2>This machine <span id="me-name" class="quiet"></span></h2>
-    <div class="modes" role="radiogroup" aria-label="What this machine does">
-      <button type="button" data-mode="lend" role="radio">Lend</button>
-      <button type="button" data-mode="watch" role="radio">Watch</button>
-      <button type="button" data-mode="pause" role="radio">Pause</button>
+  <section id="runs" hidden>
+    <h1>Runs</h1>
+    <p id="runs-say" class="say"></p>
+    <p id="key" class="key" hidden><span><i class="ok"></i>passed</span><span><i class="bad"></i>failed</span><span><i class="run"></i>running</span><span><i></i>waiting</span></p>
+    <div id="run-list"></div>
+    <div id="first-run" class="card" hidden>
+      <h2>Start your first run</h2>
+      <p>In a terminal, go to a project folder and type one of these.</p>
+      <pre>sparepool test               run its tests
+sparepool run "npm test"     run any command</pre>
     </div>
-    <p id="mode-says" class="quiet"></p>
-    <dl id="now" class="facts"></dl>
-    <figure>
-      <svg id="hour" viewBox="0 0 600 90" preserveAspectRatio="none" role="img" aria-label="The last hour"></svg>
-      <figcaption class="quiet"><span class="key could"></span> could lend (GB) &nbsp; <span class="key lent"></span> lending (GB) &nbsp; last hour</figcaption>
-    </figure>
   </section>
 
-  <section id="pool-view" hidden>
-    <h2>The pool <span id="group" class="quiet"></span></h2>
-    <p id="pieces" class="quiet"></p>
-    <table id="machines">
-      <thead><tr><th>Machine</th><th>System</th><th>Doing</th><th>Its owner</th><th>Seen</th><th></th></tr></thead>
-      <tbody></tbody>
-    </table>
-    <form id="invite">
-      <label>Invite a machine <input name="name" placeholder="e.g. kitchen-air" required pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,62}" autocomplete="off"></label>
-      <label class="check"><input type="checkbox" name="send"> it may also give the pool work</label>
-      <button type="submit">Make its join code</button>
-      <p id="invite-says" class="quiet" aria-live="polite"></p>
+  <section id="machines" hidden>
+    <h1>My machines</h1>
+    <p id="machines-say" class="say"></p>
+    <div id="machine-list"></div>
+    <div id="add" class="card" hidden>
+      <h2>Add a machine</h2>
+      <div id="add-account">
+        <p>On the other machine, paste this into Terminal, then sign in with the same account.</p>
+        <pre>curl -fsSL https://sparepool.dev/install.py | python3 -</pre>
+      </div>
+      <details id="add-code">
+        <summary>Or use a join code</summary>
+        <form id="invite">
+          <label>Its name <input name="name" placeholder="kitchen-air" required pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,62}" autocomplete="off"></label>
+          <label><input type="checkbox" name="send"> It may also send work</label>
+          <button type="submit" class="main">Make a join code</button>
+          <p id="invite-says" class="quiet" aria-live="polite"></p>
+        </form>
+      </details>
+    </div>
+  </section>
+
+  <section id="schedule" hidden>
+    <h1>Schedule</h1>
+    <p class="say">When <strong class="my-name"></strong> lends its spare room.</p>
+    <form id="when">
+      <label class="choice"><input type="radio" name="when" value="any time"><span><strong>Any time it has room</strong><br>Runs work in the background while you use it, and gives the room back when you need it.</span></label>
+      <label class="choice"><input type="radio" name="when" value="away"><span><strong>Only when I'm away</strong><br>Starts when nobody has touched it for 5 minutes. Stops when you come back.</span></label>
+      <label class="choice"><input type="radio" name="when" value="hours"><span><strong>Only between these hours</strong><br>
+        <span class="hours">From <input type="time" name="from" value="22:00" aria-label="From"> to <input type="time" name="to" value="07:00" aria-label="To"> every day</span></span></label>
+      <p id="when-says" class="readback" aria-live="polite"></p>
     </form>
-  </section>
-
-  <section id="jobs-view" hidden>
-    <h2>Jobs</h2>
-    <ul id="jobs"></ul>
-    <div id="job" hidden>
-      <h3 id="job-title"></h3>
-      <table id="job-pieces">
-        <thead><tr><th>Piece</th><th>State</th><th>Command</th><th>Where, how long</th></tr></thead>
-        <tbody></tbody>
-      </table>
-    </div>
+    <p class="quiet">Each machine has its own schedule. To change another one, open this page there.</p>
   </section>
 </main>
 <footer class="quiet">
-  <span id="version"></span> · This page is served by this machine and stops when <code>sparepool ui</code> stops.
-  · Made by <a href="https://optiflume.ai/?utm_source=sparepool&amp;utm_medium=ui" target="_blank" rel="noopener">OptiFlume</a>
+  <span id="version"></span> <span id="pool"></span>
+  <span>Made by <a href="https://optiflume.ai/?utm_source=sparepool&amp;utm_medium=ui" target="_blank" rel="noopener">OptiFlume</a></span>
 </footer>
 </body>
 </html>

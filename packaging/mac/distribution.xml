@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+  <title>sparepool</title>
+  <welcome file="welcome.html" mime-type="text/html"/>
+  <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
+  <!-- In the person's own home folder: no administrator's password, and nothing runs as root. -->
+  <domains enable_anywhere="false" enable_currentUserHome="true" enable_localSystem="false"/>
+  <volume-check><allowed-os-versions><os-version min="12.0"/></allowed-os-versions></volume-check>
+  <choices-outline><line choice="sparepool"/></choices-outline>
+  <choice id="sparepool" title="sparepool"><pkg-ref id="dev.sparepool.setup"/></choice>
+  <pkg-ref id="dev.sparepool.setup">setup.pkg</pkg-ref>
+</installer-gui-script>

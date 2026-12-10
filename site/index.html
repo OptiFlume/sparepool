@@ -64,6 +64,8 @@ h2 { font-size: clamp(2rem, 4.5vw, 2.9rem); line-height: 1.12; text-align: cente
 .install > input:checked + label { background: var(--free); color: var(--fg); }
 .term { display: none; margin-top: .9rem; align-items: center; gap: .75rem; background: var(--bg); border: 1px solid var(--line);
   border-radius: 10px; padding: .8rem .8rem .8rem 1rem; }
+.pick { display: none; margin: .9rem 0 0; align-items: center; flex-wrap: wrap; gap: .8rem; color: var(--quiet); font-size: .95rem; }
+#mac:checked ~ .pick.mac { display: flex; }
 #mac:checked ~ .term.mac, #win:checked ~ .term.win { display: flex; }
 code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: .88em; }
 .term code { flex: 1; min-width: 0; overflow-wrap: anywhere; }
@@ -106,7 +108,7 @@ footer a { color: inherit; }
   <header class="hero">
     <h1>Your spare machines, <em>put to work.</em></h1>
     <p class="lede">Run tests, builds and evals on the Macs and PCs you already own. Each one lends only the room you are not using, and takes it back when you need it.</p>
-    <p class="actions"><a class="button" href="#start">Get started</a><a class="button plain" href="https://github.com/OptiFlume/sparepool">Read the code</a></p>
+    <p class="actions"><a class="button" href="#start">Add a machine</a><a class="button plain" href="https://github.com/OptiFlume/sparepool">Read the code</a></p>
     <figure>
       <div class="fleet" aria-hidden="true">
       <div class="machine"><div class="cells"><i class="u"></i><i class="u"></i><i class="u"></i><i class="u"></i><i class="u"></i><i class="u"></i><i class="w" style="animation-delay:278ms"></i><i class="w" style="animation-delay:306ms"></i><i class="u"></i><i class="u"></i><i class="u"></i><i class="u"></i><i class="u"></i><i class="w" style="animation-delay:334ms"></i><i class="w" style="animation-delay:362ms"></i><i></i><i class="u"></i><i class="u"></i><i class="u"></i><i class="u"></i><i class="w" style="animation-delay:390ms"></i><i class="w" style="animation-delay:418ms"></i><i></i><i></i><i class="u"></i><i class="u"></i><i class="u"></i><i class="w" style="animation-delay:446ms"></i><i></i><i></i><i></i><i></i></div><p><strong>MacBook</strong><span>you are working on it</span></p></div>
@@ -118,17 +120,18 @@ footer a { color: inherit; }
   </header>
 
   <section id="start">
-    <h2>One line to add a machine</h2>
+    <h2>Add a machine in a minute</h2>
     <div class="install">
       <input type="radio" name="os" id="mac" checked><label for="mac">macOS</label>
       <input type="radio" name="os" id="win"><label for="win">Windows</label>
+      <p class="pick mac"><a class="button" href="/sparepool.pkg">Download for Mac</a> <span>or paste this into Terminal:</span></p>
       <div class="term mac"><code id="cmd-mac">curl -fsSL https://sparepool.dev/install.py | python3 -</code><button type="button" data-copy="cmd-mac">Copy</button></div>
       <div class="term win"><code id="cmd-win">irm https://sparepool.dev/install.py | py -</code><button type="button" data-copy="cmd-win">Copy</button></div>
     </div>
     <ol class="steps">
-      <li><p><strong>Install</strong>Paste the line into Terminal or PowerShell. It needs Python 3.9 or later (on Windows, from python.org).</p></li>
-      <li><p><strong>Press Allow</strong>Your browser opens. Sign in with your email and allow the machine. Do the same on each machine you own: they all run work, and your first one can send it.</p></li>
-      <li><p><strong>Run your tests</strong>On your first machine, in a project folder, run <code>sparepool pytest --ship --wait</code>. Your files travel with the work.</p></li>
+      <li><p><strong>Install</strong>Open the download, or paste the line. On Windows it needs Python from python.org.</p></li>
+      <li><p><strong>Press Allow</strong>Your browser opens. Sign in, and the machine is yours. Do the same on every machine you own.</p></li>
+      <li><p><strong>Run your tests</strong>In a project folder, type <code>sparepool test</code>, or <code>sparepool run "npm test"</code> for any command. Each run gets a fresh Linux machine, and your files travel with it.</p></li>
     </ol>
   </section>
 
@@ -146,7 +149,7 @@ footer a { color: inherit; }
     <h2>From first test to after deploy</h2>
     <div class="list">
       <div><h3><a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/build.md">Build</a></h3><p>Docker images, Swift and Xcode builds and Python wheels on a spare Mac, not a paid build minute.</p></div>
-      <div><h3><a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/test.md">Test</a></h3><p>A test suite cut into pieces by how long each file takes, Playwright in three browsers, a matrix of macOS versions in throwaway VMs.</p></div>
+      <div><h3><a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/test.md">Test</a></h3><p>A test suite cut into pieces by how long each file takes, Playwright in three browsers, a matrix of macOS versions.</p></div>
       <div><h3><a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/evals.md">AI evals</a></h3><p>Batches of prompts through Ollama or MLX on idle Apple Silicon. Prompts and answers stay on your machines and the scheduler you use.</p></div>
       <div><h3><a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/security.md">Security</a></h3><p>pip-audit, npm audit and osv-scanner across every repository, and a fuzzer in the idle hours.</p></div>
       <div><h3><a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/launch.md">Launch</a></h3><p>A load test of your own site from several of your machines before it goes live.</p></div>
@@ -158,9 +161,9 @@ footer a { color: inherit; }
   <section id="trust">
     <h2>Your machines, your rules</h2>
     <div class="list">
-      <div><h3>Work runs as you</h3><p>A piece can read what your user can. Send only work you trust.</p></div>
-      <div><h3>You choose who sends</h3><p>Later machines only run work. Switch sending on under <a href="/machines">My machines</a>, and <code>sparepool pause</code> stops a machine at once.</p></div>
-      <div><h3>Private by account</h3><p>Every machine has its own key, connections are encrypted, and accounts never see each other.</p></div>
+      <div><h3>In a sandbox</h3><p>Work runs in a throwaway Linux machine on your Mac, deleted when it ends. It cannot see your files. Needs a Mac with Apple silicon, for now.</p></div>
+      <div><h3>You choose when</h3><p>Any time it has room, only when you are away, or only at night. <code>sparepool pause</code> stops a machine at once.</p></div>
+      <div><h3>Private by account</h3><p>Every machine has its own key, and accounts never see each other. Your first machine sends work; the others only run it until you <a href="/machines">say so</a>.</p></div>
       <div><h3>Hosted or your own</h3><p>Machines meet at <code>pool.sparepool.dev</code>, one server that can be down at times. Or <a href="https://github.com/OptiFlume/sparepool#run-your-own-scheduler">run your own</a>.</p></div>
       <div><h3>Without an account</h3><p>The command line can still make a pool with join codes. <a href="https://github.com/OptiFlume/sparepool#readme">Read how</a>.</p></div>
       <div><h3>Open source</h3><p>Apache 2.0, Python's standard library only, macOS and Windows.</p></div>

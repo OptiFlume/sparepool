@@ -1,0 +1,4 @@
+#!/bin/bash
+# Runs as the person installing, never as root (distribution.xml installs in their home folder only).
+open -a Terminal "$2/Set up sparepool.command" || true
+exit 0

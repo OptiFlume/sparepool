@@ -380,7 +380,7 @@ sparepool join CODE --strangers --lend
   that would reach outside its folder (an absolute path, a `..`, a link out, a
   path through a link) refuses the whole pack.
 
-**Setup, once per Mac:** `brew install cirruslabs/cli/tart cirruslabs/cli/softnet`,
+**Setup, once per Mac:** `brew install openai/tools/tart openai/tools/softnet`,
 then give Softnet the rights it needs (it is a packet filter, so it runs as
 root): `sudo chown root $(which softnet) && sudo chmod u+s $(which softnet)`.
 Until both are there, a strangers Mac takes no work.

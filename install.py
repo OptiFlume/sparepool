@@ -206,6 +206,16 @@ def then_run(asked, pool, in_a_terminal):
     return None
 
 
+def keyboard():
+    """`curl ... | python3 -` takes up the standard input; a command that asks something reads the terminal."""
+    if sys.platform == "win32" or sys.stdin is None or sys.stdin.isatty() or not sys.stdout.isatty():
+        return None
+    try:
+        return open("/dev/tty")
+    except OSError:
+        return None
+
+
 def on_path(bin_dir):
     """Put the command's folder on this user's PATH for new terminals. Returns what was changed, or None."""
     if in_this_window(bin_dir) or os.environ.get("SPAREPOOL_NO_PATH"):
@@ -302,7 +312,7 @@ def main():
     if run:
         print("$ sparepool " + " ".join(run), flush=True)
         try:
-            return subprocess.call([command] + run)
+            return subprocess.call([command] + run, stdin=keyboard())
         except KeyboardInterrupt:
             return 1                                          # the command has said what it did
     if pool:

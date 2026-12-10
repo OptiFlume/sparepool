@@ -253,7 +253,7 @@ test("a link never shows the Allow page of a typed code, or sends a browser anyw
   assert.equal((await w.browse("/connect/allow", { form: { code: "CCCC-DDDD" } })).status, 502);
   const plain = await w.browse("/machines");
   assert.doesNotMatch(plain.headers.get("Content-Security-Policy"), /127\.0\.0\.1/);
-  assert.equal((await w.browse("/signin?next=/connect?request=<x>")).to, "/connect");
+  assert.equal((await w.browse("/signin?next=/connect?request=<x>")).to, "/machines");
 });
 
 test("my machines lists them and removes one", async () => {
@@ -329,5 +329,30 @@ test("without its keys the site says accounts are not open, and GitHub is offere
 test("a next page is only one of ours", async () => {
   const w = world();
   const r = await w.browse("/signin?next=https://evil.example");
-  assert.match(r.text, /name="next" value="\/connect"/);
+  assert.match(r.text, /name="next" value="\/machines"/);
+});
+
+test("a new account's first page says how to add a machine", async () => {
+  const w = world();
+  await signedIn(w);
+  const answer = async (url) => new Response(JSON.stringify(String(url).endsWith("/site/machines") ? { group: null, machines: [] } : {}));
+  const request = new Request("https://sparepool.dev/machines", { headers: { Cookie: [...w.jar].map(([k, v]) => k + "=" + v).join("; ") } });
+  const text = await (await account(request, w.env, answer)).text();
+  assert.match(text, /Add your first machine/);
+  assert.match(text, /href="\/sparepool\.pkg"/);
+  assert.match(text, /curl -fsSL https:\/\/sparepool\.dev\/install\.py/);
+});
+
+test("my machines says what each is doing", async () => {
+  const w = world();
+  await signedIn(w);
+  const now = Date.now() / 1000;
+  const machines = [{ name: "a", kind: "send", seen: now - 5, held: "", working: 2 }, { name: "b", kind: "lend", seen: now - 5, held: "paused", working: 0 },
+    { name: "c", kind: "lend", seen: now - 7200, held: "", working: 0 }, { name: "d", kind: "lend", seen: now - 5, held: "", working: 0 },
+    { name: "e", kind: "lend", seen: null }, { name: "f", kind: "lend", seen: now, held: "<b>outside its hours" }];
+  const request = new Request("https://sparepool.dev/machines", { headers: { Cookie: [...w.jar].map(([k, v]) => k + "=" + v).join("; ") } });
+  const text = await (await account(request, w.env, async () => new Response(JSON.stringify({ machines })))).text();
+  for (const said of ["Working on 2 pieces", "Paused", "Not reachable for 2 hours", "Ready", "Not seen yet", "Not lending: &lt;b&gt;outside its hours"]) {
+    assert.ok(text.includes(said), said);
+  }
 });

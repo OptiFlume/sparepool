@@ -12,6 +12,7 @@ the change up within seconds. Settings belong to the Mac they are set on.
 import json
 import os
 import re
+import time
 
 DEFAULTS = {
     "cache_share": 0.5,       # share of the file cache counted as lendable
@@ -25,6 +26,7 @@ DEFAULTS = {
     "cool_down_s": 60.0,      # after giving room back, wait this long before asking for more work
     "lend_on_battery": 0,     # 1: a laptop lends on battery too; 0: only on mains power
     "max_heat": 1,            # lend up to this heat (0 nominal, 1 fair, 2 serious); above it, work freezes
+    "lend_when": "any time",  # or "away" (only while nobody uses it), or hours: "22:00-07:00" (`sparepool schedule`)
     "vm_slots": 2,            # sandboxed (VM) pieces this Mac may run at once, if it has Tart (0: none)
     "vm_local": 0,            # 1: senders may also name one of this Mac's own VMs, with whatever is inside it
     "allow_direct": 0,        # 1: work may run on this machine itself, outside a sandbox, if its sender asks
@@ -50,6 +52,9 @@ def _checked(changes):
             if value not in GIVE_BACK:
                 raise ValueError("unknown give-back rule %r (known: %s)" % (value, ", ".join(sorted(GIVE_BACK))))
             out[name] = value
+            continue
+        if name == "lend_when":
+            out[name] = read_when(value)
             continue
         if isinstance(DEFAULTS[name], str):
             out[name] = str(value).strip()
@@ -187,6 +192,100 @@ def offer(reading, machine, running):
         # macOS keeps on the efficiency cores: offer no more than those.
         cores = min(cores, (machine.get("efficiency_cores") or 2) - sum(p["need_cores"] for p in running))
     return {"gb": round(max(0.0, lendable_gb(reading) - promised), 2), "cores": max(0, int(cores)), "away": away}
+
+
+# --- when this machine lends: its schedule ---------------------------------
+
+def read_when(text):
+    """A schedule as its owner may type it, in the form it is kept in: "any time", "away" or "22:00-07:00"."""
+    said = " ".join(str(text).strip().lower().replace("-", " - ").replace("–", " - ").split())
+    if said in ("any time", "anytime", "any - time", "always"):
+        return "any time"
+    if said in ("away", "when away", "when i am away", "only away"):
+        return "away"
+    if said in ("night", "nights", "at night"):
+        return "22:00-07:00"
+    clock = r"(noon|midnight|\d{1,2}(?::\d\d)? ?(?:am|pm)?)"
+    hours = re.fullmatch("(?:from )?%s (?:-|to|until) %s" % (clock, clock), said)
+    if not hours:
+        raise ValueError("say when it lends: any-time, away, nights, or hours such as 22:00-07:00 or 10pm-7am")
+    start, end = (_minutes(t) for t in hours.groups())
+    if start == end:
+        raise ValueError("those hours start and end at the same time; for all day, say any-time")
+    return "%02d:%02d-%02d:%02d" % (start // 60, start % 60, end // 60, end % 60)
+
+
+def _minutes(clock):
+    """Minutes since midnight of "22:00", "10pm" or "noon"."""
+    if clock in ("noon", "midnight"):
+        return 720 if clock == "noon" else 0
+    h, m, half = re.fullmatch(r"(\d{1,2})(?::(\d\d))? ?(am|pm)?", clock).groups()
+    h, m = int(h), int(m or 0)
+    if half and not 1 <= h <= 12 or h > 24 or m > 59 or (h == 24 and m):
+        raise ValueError("%r is not a time of day" % clock)
+    if half:
+        h = h % 12 + (12 if half == "pm" else 0)
+    return (h % 24) * 60 + m
+
+
+def say_clock(minutes):
+    """"10 pm", "7:30 am", "noon", "midnight"."""
+    if minutes in (0, 720):
+        return "noon" if minutes else "midnight"
+    h, m = divmod(minutes, 60)
+    return "%d%s %s" % (h % 12 or 12, ":%02d" % m if m else "", "am" if h < 12 else "pm")
+
+
+def _hours(when):
+    return tuple(int(t[:2]) * 60 + int(t[3:]) for t in when.split("-"))
+
+
+def say_when(when):
+    """The schedule in words that finish "This machine lends ..."."""
+    if when == "any time":
+        return "any time it has room"
+    if when == "away":
+        return "only while nobody is using it"
+    start, end = _hours(when)
+    return "every day from %s to %s" % (say_clock(start), say_clock(end))
+
+
+def inside_hours(when, clock):
+    """Whether this time of day (minutes since midnight, the machine's own) is inside hours like "22:00-07:00"."""
+    start, end = _hours(when)
+    return start <= clock < end if start < end else clock >= start or clock < end
+
+
+def now_minutes():
+    here = time.localtime()
+    return here.tm_hour * 60 + here.tm_min
+
+
+def not_now(reading, clock=None):
+    """Why this machine's schedule keeps it from lending right now, or ""."""
+    when = settings["lend_when"]
+    if when == "any time":
+        return ""
+    if when == "away":
+        return "" if owner_is_away(reading) else "in use: it lends only while nobody is using it"
+    if inside_hours(when, now_minutes() if clock is None else clock):
+        return ""
+    return "outside its hours: it lends from %s to %s" % tuple(say_clock(t) for t in _hours(when))
+
+
+def say_now(mode, when, clock=None):
+    """One sentence on how the schedule stands this minute."""
+    if mode != "lend":
+        return "Lending is off, so nothing runs whatever the schedule says."
+    if when == "any time":
+        return "It is lending now."
+    if when == "away":
+        return "It starts when nobody has touched it for %d minutes, and stops when someone does." % (
+            settings["away_after_s"] // 60)
+    start, end = _hours(when)
+    if inside_hours(when, now_minutes() if clock is None else clock):
+        return "It is lending now, until %s." % say_clock(end)
+    return "It is not lending now. It starts at %s." % say_clock(start)
 
 
 # --- when to give room back ----------------------------------------------

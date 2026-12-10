@@ -3,7 +3,7 @@
 // Signing in and connecting machines: account.mjs.
 import page from "./index.html";
 import { account, isAccountPath } from "./account.mjs";
-import { installer } from "./installer.mjs";
+import { MAC_PACKAGE, installer } from "./installer.mjs";
 
 const HEADERS = {
   "Content-Type": "text/html; charset=utf-8",
@@ -26,6 +26,9 @@ export default {
     }
     if (url.pathname === "/install.py") {
       return installer(request);
+    }
+    if (url.pathname === "/sparepool.pkg") {
+      return Response.redirect(MAC_PACKAGE, 302);
     }
     if (url.pathname === "/robots.txt") {
       return new Response("User-agent: *\nAllow: /\n", { headers: { "Content-Type": "text/plain" } });

@@ -590,7 +590,17 @@ class Store:
     def account_machines(self, account):
         """{"group", "machines"} for the website's list of this person's machines; no keys."""
         group = self.account_group(account)
-        return {"group": group, "machines": self.keys(group) if group else []}
+        machines = self.keys(group) if group else []
+        if group:
+            with self._lock:
+                offers = {local(r["name"]): json.loads(r["offer"] or "null") for r in self._rows(
+                    "select name, offer from agents where grp=?", (group,))}
+                working = {local(r["agent"]): r["n"] for r in self._rows(
+                    "select agent, count(*) n from pieces where grp=? and state='running' group by agent", (group,))}
+            for m in machines:
+                m["held"] = str((offers.get(m["name"]) or {}).get("held") or "")[:200]
+                m["working"] = working.get(m["name"], 0)
+        return {"group": group, "machines": machines}
 
     # --- keys: who may come through the door ---------------------------
 
@@ -1172,6 +1182,21 @@ class Store:
             counts = self._rows("select state, count(*) n from pieces where grp=? group by state", (group,))
             jobs = self._rows("select id, name, created from jobs where grp=? order by created desc limit 20",
                               (group,))
+            by_job = {j["id"]: j for j in jobs}
+            for j in jobs:
+                j.update(counts={}, machines=0, running_on=0, ended=None)
+            these = "in (%s)" % ",".join("?" * len(jobs))
+            for r in self._rows("select job, state, count(*) n from pieces where job %s group by job, state" % these,
+                                list(by_job)):
+                by_job[r["job"]]["counts"][r["state"]] = r["n"]
+            for r in self._rows("select p.job, count(distinct a.agent) n, max(a.ended) ended from attempts a"
+                                " join pieces p on p.id = a.piece where p.job %s group by p.job" % these, list(by_job)):
+                by_job[r["job"]].update(machines=r["n"], ended=r["ended"])
+            for r in self._rows("select job, count(distinct agent) n from pieces where state='running' and job %s"
+                                " group by job" % these, list(by_job)):
+                by_job[r["job"]]["running_on"] = r["n"]
+            working = {r["agent"]: r["n"] for r in self._rows(
+                "select agent, count(*) n from pieces where grp=? and state='running' group by agent", (group,))}
         day_ago = time.time() - 86400
         for a in agents:
             a["offer"] = json.loads(a["offer"] or "null")
@@ -1181,6 +1206,7 @@ class Store:
             a["resting"] = {"until": a["rest_until"], "why": a["rest_why"]} if (a["rest_until"] or 0) > now else None
             a["unsuitable"] = [{"job": u["job"], "why": u["why"]} for u in unsuitable if u["agent"] == a["name"]]
             a["failing"] = len(json.loads(a["failing"] or "[]"))     # pieces failed here in a row, so far
+            a["working"] = working.get(a["name"], 0)                 # pieces it is running now
             a["name"] = local(a["name"])
             for field in ("grp", "rest_until", "rest_why", "failing_since"):
                 del a[field]

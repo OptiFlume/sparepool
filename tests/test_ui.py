@@ -121,7 +121,7 @@ class Page(unittest.TestCase):
     def test_a_machine_in_no_pool_says_so(self):
         status, s, _ = self.ask("GET", "/api/state")
         self.assertEqual(status, 200)
-        self.assertEqual(s["error"], "This machine is in no pool yet.")
+        self.assertIn("not connected yet. Run `sparepool login`", s["error"])
 
     def test_a_job_and_its_output(self):
         made = self.join_group()

@@ -15,6 +15,9 @@ export const INSTALLER = {
   sha256: "12e4dbc80dfcbe02d5299a62136ba3bce17967967f3291d75d6e8a6e1d2fdc63",
 };
 
+// The Mac package: the same installer as a download (packaging/mac), signed and notarized, attached to a release.
+export const MAC_PACKAGE = "https://github.com/OptiFlume/sparepool/releases/download/v0.5.0/sparepool.pkg";
+
 const TEXT = {
   "Content-Type": "text/plain; charset=utf-8",
   "X-Content-Type-Options": "nosniff",

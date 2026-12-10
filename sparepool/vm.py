@@ -436,7 +436,7 @@ def drive(spec_path):
     spec = json.load(open(spec_path))
     path, name = tart(), spec["name"]
     if not path:
-        return _failed(spec_path, "this Mac has no Tart; install it with `brew install cirruslabs/cli/tart`")
+        return _failed(spec_path, "this Mac has no Tart; install it with `brew install openai/tools/tart`")
     running, cloned = {"proc": None}, False
 
     def stop_everything(*_):

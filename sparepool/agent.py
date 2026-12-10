@@ -148,12 +148,14 @@ class Agent:
         self._note_minute(reading, usage)
 
         mode = self.mode()
-        if mode != self._last_mode:               # the owner's switch acts at once, whatever the pace was
-            self._last_mode, self._ask_wait, self._next_ask = mode, 0.0, 0.0
-        held = "watching" if mode == "watch" else "paused" if mode == "pause" else ""
+        held = "watching" if mode == "watch" else "paused" if mode == "pause" else policy.not_now(reading)
+        if (mode, held) != self._last_mode:       # the owner's switch, or schedule, acts at once
+            self._last_mode, self._ask_wait, self._next_ask = (mode, held), 0.0, 0.0
         if held:
             if self.pieces or self.parked:
-                self._hand_back("the owner %s" % ("paused lending" if mode == "pause" else "switched to watching"))
+                self._hand_back("the owner paused lending" if mode == "pause" else
+                                "the owner switched to watching" if mode == "watch" else
+                                "this machine's schedule stopped it lending")
                 self._next_ask = 0.0
             if time.time() < self._next_ask:
                 return reading, held

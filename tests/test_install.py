@@ -105,7 +105,7 @@ class Installer(unittest.TestCase):
         run = subprocess.run([sys.executable, "-m", "sparepool", "status"], env=self.env, capture_output=True,
                              text=True, cwd=ROOT, timeout=60)
         self.assertNotEqual(run.returncode, 0)
-        self.assertIn("in no pool yet", run.stderr)
+        self.assertIn("not connected yet", run.stderr)
         self.assertNotIn("sparepool serve", run.stderr)
 
     def test_a_pack_cannot_write_outside_its_folder(self):
