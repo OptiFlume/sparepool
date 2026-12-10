@@ -461,6 +461,7 @@ restart:
 python3 -m sparepool config                      # show this Mac's settings and the rules on offer
 python3 -m sparepool config give_back=patient    # switch the give-back rule
 python3 -m sparepool config pause_limit_s=300 reserve_share=0.2
+python3 -m sparepool config act_as_mac=1         # what is sent from here runs on macOS, on one of your Macs
 python3 -m sparepool config --reset              # back to the defaults
 ```
 
