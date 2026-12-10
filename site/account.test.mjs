@@ -50,9 +50,11 @@ function world() {
         const m = machines.get(body.code.toUpperCase());
         if (!m || m.allowed) return json(400, { error: "no machine is waiting with that code; it may have expired" });
         m.allowed = true;
-        return json(200, { group: "g1", name: m.machine });
+        return json(200, { group: "g1", name: m.machine, ...(m.browser ? { port: m.port, proof: m.proof } : {}) });
       }
-      if (path === "/site/machines") return json(200, { group: "g1", machines: [{ name: "air", kind: "send", created: 1, seen: null }] });
+      if (path === "/site/machines") return json(200, { group: "g1", machines: [{ name: "air", kind: "send", created: 1, seen: null },
+        { name: "mini", kind: "lend", created: 2, seen: null }] });
+      if (path === "/site/may-send") return json(200, { name: body.name, send: body.send });
       if (path === "/site/forget") return json(200, { key: true, machine: false, holding: 0 });
     }
     if (url === "https://github.com/login/oauth/access_token") {
@@ -203,7 +205,7 @@ test("a machine is looked up, shown with where it asked from, and allowed for th
   assert.match(far.text, /on another network/);
   assert.match(far.text, /If someone sent you this code, stop/);
   const ok = await w.browse("/connect/allow", { form: { code: "kxqr-7jmd" } });
-  assert.match(ok.text, /kitchen-air is joining your group/);
+  assert.match(ok.text, /kitchen-air is now one of your machines/);
   assert.deepEqual(w.asked.at(-1), ["/site/allow", { code: "kxqr-7jmd", account: "email:you@example.com", label: "you@example.com" }]);
   const again = await w.browse("/connect/allow", { form: { code: "kxqr-7jmd" } });
   assert.equal(again.status, 400);
@@ -220,6 +222,40 @@ test("machine names and addresses are shown as text, never as markup", async () 
   assert.match(r.text, new RegExp(esc("<img src=x>")));
 });
 
+const waiting = (extra) => ({ machine: "air", os: "darwin", created: Date.now() / 1000, address: "198.51.100.9",
+  allowed: false, browser: true, port: 50123, proof: "p".repeat(43), ...extra });
+
+test("a browser sign-in: one Allow button, then back to the machine, with no machine code typed", async () => {
+  const w = world();
+  w.machines.set("KXQR-7JMD", waiting());
+  const first = await w.browse("/connect?request=KXQR-7JMD");
+  assert.equal(first.to, "/signin?next=%2Fconnect%3Frequest%3DKXQR-7JMD");
+  await w.browse("/signin/email", { form: { email: "you@example.com", next: "/connect?request=KXQR-7JMD" } });
+  const back = await w.browse("/signin/code", { form: { code: codeIn(w.mail.at(-1)) } });
+  assert.equal(back.to, "/connect?request=KXQR-7JMD");
+  const shown = await w.browse(back.to);
+  assert.match(shown.text, /Allow air\?/);
+  assert.doesNotMatch(shown.text, /another network|Code from the machine/);
+  assert.match(shown.headers.get("Content-Security-Policy"), /form-action 'self' http:\/\/127\.0\.0\.1:\*;/);
+  const allowed = await w.browse("/connect/allow", { form: { code: "KXQR-7JMD" } });
+  assert.equal(allowed.status, 303);
+  assert.equal(allowed.to, "http://127.0.0.1:50123/callback?proof=" + "p".repeat(43));
+});
+
+test("a link never shows the Allow page of a typed code, or sends a browser anywhere but this computer", async () => {
+  const w = world();
+  await signedIn(w);
+  w.machines.set("AAAA-BBBB", waiting({ browser: false }));
+  const typed = await w.browse("/connect?request=AAAA-BBBB");
+  assert.equal(typed.status, 404);
+  assert.doesNotMatch(typed.text, /\/connect\/allow/);
+  w.machines.set("CCCC-DDDD", waiting({ port: "80@evil.example" }));
+  assert.equal((await w.browse("/connect/allow", { form: { code: "CCCC-DDDD" } })).status, 502);
+  const plain = await w.browse("/machines");
+  assert.doesNotMatch(plain.headers.get("Content-Security-Policy"), /127\.0\.0\.1/);
+  assert.equal((await w.browse("/signin?next=/connect?request=<x>")).to, "/connect");
+});
+
 test("my machines lists them and removes one", async () => {
   const w = world();
   await signedIn(w);
@@ -228,6 +264,34 @@ test("my machines lists them and removes one", async () => {
   const gone = await w.browse("/machines/forget", { form: { name: "air" } });
   assert.equal(gone.to, "/machines");
   assert.deepEqual(w.asked.at(-1), ["/site/forget", { account: "email:you@example.com", name: "air" }]);
+});
+
+test("Allow says whether the machine will be able to send work", async () => {
+  const w = world();
+  await signedIn(w);
+  w.machines.set("KXQR-7JMD", waiting({ send: true }));
+  assert.match((await w.browse("/connect?request=KXQR-7JMD")).text, /first machine: it runs your work, and it can send work/);
+  w.machines.set("KXQR-7JMD", waiting({ send: false }));
+  assert.match((await w.browse("/connect?request=KXQR-7JMD")).text, /cannot send work unless you switch that on/);
+});
+
+test("sending is switched on after a page that says what it means, and off with one press", async () => {
+  const w = world();
+  await signedIn(w);
+  const list = (await w.browse("/machines")).text;
+  assert.match(list, /air<\/strong><br><span class="access">Sends and runs work/);
+  assert.match(list, /mini<\/strong><br><span class="access">Runs work only/);
+  const ask = await w.browse("/machines/send?name=mini");
+  assert.match(ask.text, /run any command on all your other machines/);
+  assert.ok(!w.asked.some(([path]) => path === "/site/may-send"));          // looking changes nothing
+  assert.equal((await w.browse("/machines/send?name=nothing")).status, 404);
+  assert.equal((await w.browse("/machines/send", { form: { name: "mini", send: "yes" } })).to, "/machines");
+  assert.equal((await w.browse("/machines/send", { form: { name: "air", send: "no" } })).to, "/machines");
+  assert.deepEqual(w.asked.filter(([path]) => path === "/site/may-send").map(([, b]) => [b.name, b.send]),
+    [["mini", true], ["air", false]]);
+  assert.equal((await w.browse("/machines/send", { form: { name: "mini", send: "perhaps" } })).status, 400);
+  const forged = await w.browse("/machines/send", { form: { name: "mini", send: "yes" }, origin: "https://evil.example" });
+  assert.equal(forged.status, 403);
 });
 
 test("sign in with GitHub", async () => {

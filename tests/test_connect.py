@@ -3,6 +3,9 @@ and it gets a key in that person's group. The website never sees a key."""
 import json
 import os
 import re
+import shlex
+import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -11,8 +14,9 @@ import time
 import unittest
 import urllib.error
 
+from sparepool import signin
 from sparepool.client import Client
-from sparepool.scheduler import Hosted
+from sparepool.scheduler import Hosted, Store
 
 from .helpers import Pool
 
@@ -72,7 +76,7 @@ class Connect(unittest.TestCase):
     def test_one_account_one_group_and_two_machines_with_one_name(self):
         first, second = self.wait("air"), self.wait("air")
         group = self.allow(first["code"])["group"]
-        self.assertEqual(self.allow(second["code"]), {"group": group, "name": "air-2"})
+        self.assertEqual(self.allow(second["code"]), {"group": group, "name": "air-2", "send": False})
         self.poll(first), self.poll(second)
         listed = self.site.call("/site/machines", {"account": "email:you@example.com"})
         self.assertEqual(listed["group"], group)
@@ -250,8 +254,181 @@ class Limits(Connect):
     test_a_full_group_is_refused_at_allow_and_said_at_poll = None
 
 
+class BrowserSignIn(Connect):
+    """Nothing typed: Allow returns a one-time proof to a port on the machine, and only that gets the key."""
+
+    def start(self, port=50123):
+        return self.machine.call("/connect", {"machine": "air", "os": "darwin", "port": port})
+
+    def test_the_key_needs_the_proof_allow_sends_back(self):
+        wait = self.start()
+        self.assertEqual((wait["browser"], wait["url"]), (True, "https://site.test/connect?request=" + wait["code"]))
+        seen = self.site.call("/site/lookup", {"code": wait["code"], "account": "email:you@example.com"})
+        self.assertTrue(seen["browser"])
+        allowed = self.allow(wait["code"])
+        self.assertEqual((allowed["port"], allowed["name"]), (50123, "air"))
+        self.assertNotIn("key", allowed)
+        # whoever started the wait, and sent its link to someone else, has the secret but never the proof
+        for body in ({}, {"proof": "a guess"}, {"proof": 5}, {"proof": wait["secret"]}):
+            self.assertEqual(self.machine.call("/connect/poll", {"secret": wait["secret"], **body}), {"waiting": True})
+        self.assertEqual(self.site.call("/site/machines", {"account": "email:you@example.com"})["machines"], [])
+        got = self.machine.call("/connect/poll", {"secret": wait["secret"], "proof": allowed["proof"]})
+        self.assertEqual(Client(self.url, got["key"]).status()["group"]["id"], allowed["group"])
+        self.refused(lambda: self.machine.call("/connect/poll", {"secret": wait["secret"],
+                                                                 "proof": allowed["proof"]}), 410)
+
+    def test_a_port_is_a_port(self):
+        for port in (80, 65536, "50123", True, "127.0.0.1:50123", 1.5):
+            self.refused(lambda: self.start(port), 400)
+
+    def test_a_pool_file_from_before_gains_the_columns(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        path = os.path.join(folder, "pool.db")
+        old = sqlite3.connect(path)
+        old.execute("create table connects (hash text primary key, user_code text unique, machine text, os text,"
+                    " created real, address text, account text, name text, label text)")
+        old.commit()
+        old.close()
+        store = Store(path)
+        self.addCleanup(store._db.close)
+        secret, code = store.connect_start("air", "darwin", "", 50123)
+        self.assertEqual(store.connect_poll(secret), {"waiting": True})
+
+    # the typed-code tests above already ran in Connect
+    test_a_machine_gets_its_key_once_its_owner_allows_it = None
+    test_one_account_one_group_and_two_machines_with_one_name = None
+    test_the_website_forgets_a_machine = None
+    test_a_code_is_allowed_once_and_runs_out = None
+    test_only_the_website_may_allow = None
+    test_bad_requests = None
+    test_a_full_group_is_refused_at_allow_and_said_at_poll = None
+
+
+class WhoMaySend(unittest.TestCase):
+    """A send key runs commands on every other machine, so only an account's first machine gets one."""
+
+    setUp, refused, wait, allow, poll = Connect.setUp, Connect.refused, Connect.wait, Connect.allow, Connect.poll
+    ME = "email:you@example.com"
+
+    def machine_for(self, name, account=ME):
+        wait = self.wait(name)
+        self.allow(wait["code"], account)
+        got = self.poll(wait)
+        client = Client(self.url, got["key"])
+        self.addCleanup(client.close)
+        return client, got
+
+    def may_send(self, name, send, account=ME):
+        return self.site.call("/site/may-send", {"account": account, "name": name, "send": send})
+
+    def kinds(self):
+        return {m["name"]: m["kind"] for m in self.site.call("/site/machines", {"account": self.ME})["machines"]}
+
+    def test_only_the_first_machine_may_send(self):
+        first, got = self.machine_for("studio")
+        later, said = self.machine_for("air")
+        self.assertEqual((got["send"], said["send"]), (True, False))
+        self.assertEqual(said["machines_url"], "https://site.test/machines")
+        self.assertEqual(self.kinds(), {"studio": "send", "air": "lend"})
+        first.status()
+        for tried in (later.status, later.keys, lambda: later.forget("studio"), lambda: later.invite("x", "send"),
+                      lambda: later.call("/jobs", {"name": "n", "pieces": [{"argv": ["true"]}]})):
+            why = json.loads(self.refused(tried, 403).read())["error"]
+            self.assertIn("switch sending on at https://site.test/machines", why)
+        later.pull("air", {"gb": 0, "cores": 0, "away": False}, {}, take=False)      # it still takes work
+
+    def test_allow_says_beforehand_what_it_gives(self):
+        seen = lambda code, account=self.ME: self.site.call("/site/lookup", {"code": code, "account": account})["send"]
+        one, two = self.wait("one"), self.wait("two")
+        self.assertTrue(seen(one["code"]))
+        self.assertTrue(seen(two["code"]))
+        self.assertTrue(self.allow(one["code"])["send"])
+        self.assertFalse(seen(two["code"]))          # one is allowed and on its way: it has not polled yet
+        self.assertFalse(self.allow(two["code"])["send"])
+        self.assertFalse(self.poll(two)["send"])     # whichever asks for its key first
+        self.assertTrue(self.poll(one)["send"])
+        self.assertTrue(seen(self.wait("theirs")["code"], "github:7"))
+
+    def test_the_owner_switches_sending_on_and_off(self):
+        self.machine_for("studio")
+        later, _ = self.machine_for("air")
+        self.assertEqual(self.may_send("air", True), {"name": "air", "send": True})
+        later.status()                               # the same key, now allowed
+        self.may_send("air", False)
+        self.refused(later.status, 403)
+
+    def test_only_the_owner_switches_it(self):
+        self.machine_for("studio")
+        self.machine_for("air")
+        self.machine_for("other", "github:7")
+        self.refused(lambda: self.may_send("air", True, "github:7"), 400)       # not their machine
+        self.refused(lambda: self.may_send("air", True, "github:8"), 400)       # no machines at all
+        self.refused(lambda: self.may_send("nothing", True), 400)
+        self.refused(lambda: self.may_send("air", "yes"), 400)
+        self.refused(lambda: self.machine.call("/site/may-send", {"account": self.ME, "name": "air",
+                                                                 "send": True}), 401)
+        self.assertEqual(self.kinds()["air"], "lend")
+
+
+# Stands in for the person and their browser: signs the request's page and presses Allow, then follows the
+# redirect back to the machine.
+PERSON = """import sys, urllib.parse, urllib.request
+sys.path.insert(0, %r)
+from sparepool.client import Client
+code = urllib.parse.parse_qs(urllib.parse.urlsplit(sys.argv[1]).query)["request"][0]
+said = Client(%r, %r).call("/site/allow", {"code": code, "account": "github:99", "label": "@octo"})
+urllib.request.urlopen("http://127.0.0.1:%%d/callback?proof=%%s" %% (said["port"], said["proof"]), timeout=10).read()
+"""
+
+
 class LoginCommand(unittest.TestCase):
     """`sparepool login`, as a person runs it: it prints a page and a code, waits, then joins and lends."""
+
+    @unittest.skipIf(sys.platform == "win32", "BROWSER with a Windows path is not parsed; the flow is the same code")
+    def test_login_in_the_browser_types_nothing(self):
+        pool = Pool(hosted=Hosted(site_token=SITE, connect_url="https://site.test/connect"))
+        self.addCleanup(pool.close)
+        home = tempfile.mkdtemp()
+        person = os.path.join(home, "person.py")
+        with open(person, "w") as f:
+            f.write(PERSON % (ROOT, pool.client.url, SITE))
+        env = dict(os.environ, SPAREPOOL_HOME=os.path.join(home, "sp"), PYTHONPATH=ROOT,
+                   BROWSER="%s %s %%s" % (shlex.quote(sys.executable), shlex.quote(person)))
+        for ssh in ("SSH_CONNECTION", "SSH_TTY"):
+            env.pop(ssh, None)
+        env.setdefault("DISPLAY", ":0")
+        done = subprocess.run([sys.executable, "-m", "sparepool", "login", "--at", pool.client.url, "--no-login",
+                               "--name-here", "kitchen-air"], env=env, cwd=ROOT, capture_output=True, text=True,
+                              timeout=60)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("Connected: kitchen-air is now one of your machines (signed in as @octo).", done.stdout)
+        self.assertNotIn("enter this code", done.stdout)
+        self.assertNotIn("pool's owner", done.stdout)
+        own = Client(pool.client.url, read(os.path.join(home, "sp", "key")).strip())
+        self.addCleanup(own.close)
+        self.assertEqual(own.status()["group"]["name"], "my-machines")
+
+    def wait_for_a_second_machine(self, pool):
+        """A home folder of a second machine signed in to the same account, as login leaves it."""
+        machine, site = Client(pool.client.url, ""), Client(pool.client.url, SITE)
+        wait = machine.call("/connect", {"machine": "air", "os": "darwin"})
+        site.call("/site/allow", {"code": wait["code"], "account": "github:99"})
+        key = machine.call("/connect/poll", {"secret": wait["secret"]})["key"]
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, True)
+        with open(os.path.join(home, "key"), "w") as f:
+            f.write(key)
+        with open(os.path.join(home, "join.json"), "w") as f:
+            json.dump({"scheduler": pool.client.url, "name": "air", "verify": "ca"}, f)
+        return home
+
+    def test_when_a_browser_can_be_expected(self):
+        self.assertTrue(signin.browser_here({}, "darwin"))
+        self.assertTrue(signin.browser_here({}, "win32"))
+        self.assertFalse(signin.browser_here({"SSH_CONNECTION": "x"}, "darwin"))
+        self.assertFalse(signin.browser_here({}, "linux"))
+        self.assertTrue(signin.browser_here({"DISPLAY": ":0"}, "linux"))
 
     def test_login_joins_once_allowed(self):
         pool = Pool(hosted=Hosted(site_token=SITE, connect_url="https://site.test/connect"))
@@ -274,8 +451,13 @@ class LoginCommand(unittest.TestCase):
         Client(pool.client.url, SITE).call("/site/allow", {"code": code, "account": "github:99", "label": "@octo"})
         out, _ = run.communicate(timeout=60)
         self.assertEqual(run.returncode, 0, said + out)
-        self.assertIn("Connected: this machine is kitchen-air, in the group of @octo.", out)
+        self.assertIn("Connected: kitchen-air is now one of your machines (signed in as @octo).", out)
         self.assertIn("Lending now", out)
+        self.assertIn("It runs your work, and it can send work too.", out)     # the account's first
+        second = self.wait_for_a_second_machine(pool)
+        said = subprocess.run([sys.executable, "-m", "sparepool", "status"], env=dict(env, SPAREPOOL_HOME=second),
+                              cwd=ROOT, capture_output=True, text=True, timeout=60)
+        self.assertIn("switch sending on at https://site.test/machines", said.stderr)   # the person is told
         self.assertNotIn("takes no work yet", out)                       # it does: nothing says otherwise
         joined = json.loads(read(os.path.join(home, "join.json")))
         self.assertEqual((joined["scheduler"], joined["name"], joined["verify"]), (pool.client.url, "kitchen-air", "ca"))

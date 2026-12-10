@@ -21,7 +21,7 @@ export const LIMITS = {
 const SESSION = "__Host-sp", MAIL = "__Host-sp_mail", GITHUB = "__Host-sp_gh";
 
 const PATHS = new Set(["/signin", "/signin/email", "/signin/code", "/signout", "/auth/github", "/auth/github/callback",
-  "/connect", "/connect/allow", "/machines", "/machines/forget"]);
+  "/connect", "/connect/allow", "/machines", "/machines/forget", "/machines/send"]);
 const NEXT = new Set(["/connect", "/machines"]);
 const SYSTEMS = { darwin: "a Mac", win32: "a Windows PC", linux: "a Linux machine" };
 const EMAIL = /^[^\s@<>"',;()]{1,64}@[a-z0-9.-]{1,100}\.[a-z]{2,24}$/;   // as the coordinator's EMAIL
@@ -91,37 +91,66 @@ function cookie(name, value, seconds) {
   return `${name}=${value}; Path=/; Max-Age=${seconds}; HttpOnly; Secure; SameSite=Lax`;
 }
 
+// A machine signing in through the browser: its page, remembered while the person signs in.
+const REQUEST = /^\/connect\?request=[A-Z2-9]{4}-[A-Z2-9]{4}$/;
+
 function nextPath(text) {
-  return NEXT.has(text) ? text : "/connect";
+  return NEXT.has(text) || REQUEST.test(text || "") ? text : "/connect";
 }
 
 // --- pages ------------------------------------------------------------------------------------------
 
 const STYLE = `
-:root { --bg:#fbfbfa; --fg:#1d1d1b; --quiet:#5f5f5a; --line:#e4e3df; --card:#fff; --accent:#2f6f4f; --accent-fg:#fff; --soft:#e7f1eb; --warn:#fff4e5; --warn-line:#e8b36b; }
-@media (prefers-color-scheme: dark) { :root { --bg:#141413; --fg:#ecebe7; --quiet:#a3a29c; --line:#2c2c2a; --card:#1c1c1a; --accent:#6fbf94; --accent-fg:#0e1a13; --soft:#1d2b23; --warn:#2e2414; --warn-line:#8a6a35; } }
+:root { --bg:#0b0d12; --panel:#12151d; --fg:#f2efe7; --quiet:#a2a7b4; --line:#242936; --grid:#ffffff08; --spare:#7ee0b0; --sky:#8db9ff;
+  --btn:#f2efe7; --btn-fg:#0b0d12; --warn:#2a2114; --warn-line:#8a6a35; }
+@media (prefers-color-scheme: light) { :root { --bg:#fbfbfa; --panel:#fff; --fg:#14161b; --quiet:#5a606d; --line:#e3e4e8; --grid:#0b0d1208;
+  --spare:#17815a; --sky:#2760c4; --btn:#14161b; --btn-fg:#fbfbfa; --warn:#fff4e5; --warn-line:#e8b36b; } }
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--fg); font: 17px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; }
-.wrap { max-width: 34rem; margin: 0 auto; padding: 0 1.25rem 3rem; }
-nav { display: flex; justify-content: space-between; align-items: center; padding: 1.25rem 0 2rem; }
-nav a { color: var(--quiet); text-decoration: none; font-size: .95rem; margin-left: 1rem; }
-nav .name { font-weight: 700; color: var(--fg); margin: 0; }
-h1 { font-size: 1.7rem; letter-spacing: -0.02em; line-height: 1.2; margin: 0 0 1rem; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 17px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif;
+  background-image: linear-gradient(var(--grid) 1px, transparent 1px), linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+  background-size: 28px 28px; }
+.wrap { max-width: 32rem; margin: 0 auto; padding: 0 1.25rem 3rem; }
+nav { display: flex; justify-content: space-between; align-items: center; padding: 1.25rem 0 3rem; }
+nav a { color: var(--quiet); text-decoration: none; font-size: .95rem; margin-left: 1.25rem; }
+nav a.name { margin-left: 0; }
+nav a:hover { color: var(--fg); }
+nav a { white-space: nowrap; }
+@media (max-width: 26rem) { nav a { font-size: .85rem; margin-left: .75rem; } }
+nav .name { display: flex; align-items: center; gap: .55rem; font-weight: 700; color: var(--fg); margin: 0; font-size: 1.05rem; }
+nav .name .mark { display: grid; grid-template-columns: 6px 6px; gap: 2px; }
+nav .name .mark i { width: 6px; height: 6px; background: var(--spare); border-radius: 1px; }
+nav .name .mark i:first-child { background: var(--line); }
+h1 { font-family: ui-serif, "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif; font-weight: 500; font-size: 2.3rem;
+  letter-spacing: -.015em; line-height: 1.12; margin: 0 0 1rem; text-align: center; overflow-wrap: anywhere; }
+h1 + p { text-align: center; }
 p { margin: 0 0 1rem; }
-.quiet { color: var(--quiet); font-size: .95rem; }
-.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 1.2rem; margin: 0 0 1.25rem; }
+.quiet { color: var(--quiet); font-size: .95rem; text-align: center; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 1.4rem; margin: 1.5rem 0 1.25rem; }
 .warn { background: var(--warn); border: 1px solid var(--warn-line); border-radius: 12px; padding: 1rem 1.2rem; margin: 0 0 1.25rem; }
 label { display: block; font-weight: 600; margin: 0 0 .4rem; }
-input[type=email], input[type=text] { width: 100%; font: inherit; padding: .6rem .75rem; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); margin: 0 0 .9rem; }
-input.code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 1.3rem; letter-spacing: .15em; text-transform: uppercase; }
-button, .button { display: inline-block; font: inherit; font-weight: 600; background: var(--accent); color: var(--accent-fg); border: 0; border-radius: 8px; padding: .6rem 1.1rem; cursor: pointer; text-decoration: none; }
-.plain { background: transparent; color: var(--fg); border: 1px solid var(--line); }
+input[type=email], input[type=text] { width: 100%; font: inherit; padding: .75rem .9rem; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--bg); color: var(--fg); margin: 0 0 1rem; }
+input.code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 1.4rem; letter-spacing: .2em; text-transform: uppercase; text-align: center; }
+button, .button { display: inline-block; font: inherit; font-weight: 600; background: var(--btn); color: var(--btn-fg); border: 1px solid var(--btn);
+  border-radius: 999px; padding: .65rem 1.5rem; cursor: pointer; text-decoration: none; text-align: center; }
+form.card > button { width: 100%; }
+.actions { display: flex; flex-wrap: wrap; justify-content: center; gap: .6rem; }
+.actions form { display: contents; }
+.plain { background: transparent; color: var(--fg); border-color: var(--line); }
+button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid var(--sky); outline-offset: 2px; }
 .or { text-align: center; color: var(--quiet); margin: 1.25rem 0; font-size: .9rem; }
-table { width: 100%; border-collapse: collapse; }
-td { padding: .55rem 0; border-top: 1px solid var(--line); vertical-align: middle; }
+table { width: 100%; border-collapse: separate; border-spacing: 0 .6rem; margin-top: 1rem; }
+td { padding: .8rem 1rem; background: var(--panel); border: 1px solid var(--line); vertical-align: middle; }
+td:first-child { border-radius: 12px 0 0 12px; border-right: 0; overflow-wrap: anywhere; }
+td:last-child { border-radius: 0 12px 12px 0; border-left: 0; }
 td form { text-align: right; margin: 0; }
-td button { padding: .3rem .7rem; font-size: .85rem; }
-a { color: var(--accent); }
+td form + form { margin-top: .4rem; }
+.access { font-size: .95rem; }
+td button { padding: .3rem .9rem; font-size: .85rem; }
+.signout { margin-top: 2.5rem; }
+.signout button { padding: .2rem .8rem; font-size: .85rem; margin-left: .4rem; }
+a { color: var(--sky); }
+code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: .9em; }
 `;
 
 const HEADERS = {
@@ -138,12 +167,16 @@ function page(title, body, who, status = 200, extra = {}) {
     ? `<span><a href="/connect">Connect a machine</a><a href="/machines">My machines</a></span>`
     : `<span><a href="/signin">Sign in</a></span>`;
   const signout = who
-    ? `<form method="post" action="/signout" class="quiet">Signed in as ${esc(who.l)}. <button class="plain" style="padding:.2rem .6rem;font-size:.85rem">Sign out</button></form>`
+    ? `<form method="post" action="/signout" class="quiet signout">Signed in as ${esc(who.l)}. <button class="plain">Sign out</button></form>`
     : "";
   const html = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(title)} · sparepool</title><meta name="robots" content="noindex"><style>${STYLE}</style></head>
-<body><div class="wrap"><nav><a class="name" href="/">sparepool</a>${nav}</nav>${body}${signout}</div></body></html>`;
+<body><div class="wrap"><nav><a class="name" href="/"><span class="mark"><i></i><i></i><i></i><i></i></span>sparepool</a>${nav}</nav>${body}${signout}</div></body></html>`;
   const headers = new Headers(HEADERS);
+  if (extra.csp) {
+    headers.set("Content-Security-Policy", extra.csp);
+    delete extra.csp;
+  }
   for (const [k, v] of Object.entries(extra)) {
     for (const one of [].concat(v)) headers.append(k, one);
   }
@@ -341,11 +374,47 @@ ${github}<form method="post" action="/signin/email" class="card">
   }
 
   // Everything below is for a signed-in person.
-  if (!who) return go("/signin?next=" + (NEXT.has(path) ? path : "/connect"));
+  if (!who) {
+    const wanted = path === "/connect" ? path + url.search : path;
+    return go("/signin?next=" + (REQUEST.test(wanted) ? encodeURIComponent(wanted) : nextPath(wanted)));
+  }
+
+  // The page of a waiting machine, with its Allow button.
+  const allowPage = (m, code) => {
+    const system = esc((Object.hasOwn(SYSTEMS, m.os) && SYSTEMS[m.os]) || m.os || "unknown system");
+    const minutes = Math.max(0, Math.round((Date.now() / 1000 - (Number(m.created) || 0)) / 60));
+    // A typed code could have come from someone else, so where the machine asked from is shown. A browser
+    // sign-in cannot: Allow returns to this computer, and does nothing for a machine anywhere else.
+    const where = m.browser ? ""
+      : sameNetwork(m.address, ip)
+        ? `<p class="quiet">It asked ${minutes} min ago from the same network address as this browser (${esc(m.address)}).</p>`
+        : `<div class="warn"><p><strong>This machine is on another network</strong> (${esc(m.address || "unknown")}; you are on ${esc(ip || "unknown")}).</p><p>That is fine if you are connecting a machine somewhere else, such as an office Mac. If someone sent you this code, stop: allowing it would add their machine to your account.</p></div>`;
+    // What allowing it gives: only an account's first machine may send work from the start.
+    const access = m.send === true ? "This is your first machine: it runs your work, and it can send work too."
+      : m.send === false ? "It will run your work when it has room. It cannot send work unless you switch that on under My machines."
+        : "It is added to your machines. You can remove it any time.";   // an older coordinator does not say
+    return page("Allow this machine?", `<h1>Allow ${esc(m.machine)}?</h1>
+<div class="card"><p><strong>${esc(m.machine)}</strong>, ${system}</p>${where}
+<p>${access}</p>
+<form method="post" action="/connect/allow"><input type="hidden" name="code" value="${esc(code)}">
+<div class="actions"><button>Allow</button> <a class="button plain" href="/connect">Cancel</a></div></form></div>
+<p class="quiet">Only allow a machine you are setting up yourself, right now.</p>`, who, 200,
+    // Allow answers with a redirect to this computer; the policy must let the form follow it.
+    m.browser ? { csp: HEADERS["Content-Security-Policy"].replace("form-action 'self'", "form-action 'self' http://127.0.0.1:*") } : {});
+  };
 
   if (path === "/connect" && request.method === "GET") {
+    const asked = url.searchParams.get("request");
+    if (asked) {
+      const r = await coordinator(env, "/site/lookup", { code: asked, account: who.a }, fetcher);
+      if (r.status === 429) return problem("Too many tries. Wait an hour and try again.", who, 429);
+      // Only a browser sign-in is shown from a link: a typed code's page must be reached by typing it.
+      if (r.status === 200 && r.json.browser === true && !r.json.allowed) return allowPage(r.json, asked);
+      return problem("That sign-in has ended or was already used. Run sparepool login again on the machine.", who, 404);
+    }
     return page("Connect a machine", `<h1>Connect a machine</h1>
-<p>On the machine, run <code>sparepool login</code>. It shows a code: type it here.</p>
+<p>On the machine, run <code>sparepool login</code>: it opens this page for you. Over SSH, or with no browser there,
+run <code>sparepool login --no-browser</code> and type the code it shows.</p>
 <form method="post" action="/connect" class="card"><label for="code">Code from the machine</label>
 <input id="code" class="code" type="text" name="code" autocomplete="off" placeholder="XXXX-XXXX" maxlength="9" required>
 <button>Continue</button></form>`, who);
@@ -357,27 +426,23 @@ ${github}<form method="post" action="/signin/email" class="card">
     if (r.status === 429) return problem("Too many codes tried. Wait an hour and try again.", who, 429);
     if (r.status === 404) return problem("No machine is waiting with that code. Check it, or run sparepool login again.", who, 404);
     if (r.status !== 200 || typeof r.json.machine !== "string") return problem(r.json.error || "The coordinator did not answer.", who, r.status >= 400 && r.status < 500 ? r.status : 502);
-    const m = r.json;
-    if (m.allowed) return problem("That machine was already allowed.", who);
-    const minutes = Math.max(0, Math.round((Date.now() / 1000 - (Number(m.created) || 0)) / 60));
-    // A match is not proof (a café or office shares one address), so it is said plainly, not as reassurance.
-    const where = sameNetwork(m.address, ip)
-      ? `<p class="quiet">It asked ${minutes} min ago from the same network address as this browser (${esc(m.address)}).</p>`
-      : `<div class="warn"><p><strong>This machine is on another network</strong> (${esc(m.address || "unknown")}; you are on ${esc(ip || "unknown")}).</p><p>That is fine if you are connecting a machine somewhere else, such as an office Mac. If someone sent you this code, stop: allowing it would let their machine into your group.</p></div>`;
-    return page("Allow this machine?", `<h1>Allow ${esc(m.machine)}?</h1>
-<div class="card"><p><strong>${esc(m.machine)}</strong>, ${esc((Object.hasOwn(SYSTEMS, m.os) && SYSTEMS[m.os]) || m.os || "unknown system")}</p>${where}
-<p>It joins your group and lends its spare room. You can remove it any time.</p>
-<form method="post" action="/connect/allow"><input type="hidden" name="code" value="${esc(code)}">
-<button>Allow</button> <a class="button plain" href="/connect">Cancel</a></form></div>
-<p class="quiet">Only allow a machine you are setting up yourself, right now.</p>`, who);
+    if (r.json.allowed) return problem("That machine was already allowed.", who);
+    return allowPage(r.json, code);
   }
 
   if (path === "/connect/allow" && request.method === "POST") {
     const r = await coordinator(env, "/site/allow", { code: field("code"), account: who.a, label: who.l }, fetcher);
     if (r.status !== 200 || typeof r.json.name !== "string") return problem(r.json.error || "The coordinator did not answer.", who, r.status === 400 ? 400 : 502);
-    return page("Connected", `<h1>${esc(r.json.name)} is joining your group</h1>
-<p>Its terminal will say <strong>Connected</strong> within a few seconds, then it starts lending.</p>
-<p><a class="button" href="/machines">My machines</a> <a class="button plain" href="/connect">Connect another</a></p>`, who);
+    const { port, proof } = r.json;
+    if (port !== undefined) {
+      if (!Number.isInteger(port) || port < 1024 || port > 65535 || !/^[A-Za-z0-9_-]{20,100}$/.test(proof || "")) {
+        return problem("The coordinator did not answer as expected.", who, 502);
+      }
+      return go(`http://127.0.0.1:${port}/callback?proof=${proof}`);   // back to the machine that asked
+    }
+    return page("Connected", `<h1>${esc(r.json.name)} is now one of your machines</h1>
+<p>Its terminal will say <strong>Connected</strong> within a few seconds, then it is ready for your work.</p>
+<p class="actions"><a class="button" href="/machines">My machines</a> <a class="button plain" href="/connect">Connect another</a></p>`, who);
   }
 
   if (path === "/machines" && request.method === "GET") {
@@ -385,12 +450,37 @@ ${github}<form method="post" action="/signin/email" class="card">
     if (r.status !== 200) return problem(r.json.error || "The coordinator did not answer.", who, 502);
     const rows = (r.json.machines || []).map((m) => {
       const seen = Number.isFinite(m.seen) && m.seen > 0 ? `last asked for work ${new Date(m.seen * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC` : "not seen yet";
-      return `<tr><td><strong>${esc(m.name)}</strong><br><span class="quiet">${esc(seen)}</span></td>
-<td><form method="post" action="/machines/forget"><input type="hidden" name="name" value="${esc(m.name)}"><button class="plain">Remove</button></form></td></tr>`;
+      const sends = m.kind === "send";
+      // Turning sending on asks first (a page of its own); turning it off takes one press.
+      const change = sends
+        ? `<form method="post" action="/machines/send"><input type="hidden" name="name" value="${esc(m.name)}"><input type="hidden" name="send" value="no"><button class="plain">Stop sending</button></form>`
+        : `<form method="get" action="/machines/send"><input type="hidden" name="name" value="${esc(m.name)}"><button class="plain">Let it send</button></form>`;
+      return `<tr><td><strong>${esc(m.name)}</strong><br><span class="access">${sends ? "Sends and runs work" : "Runs work only"}</span><br><span class="quiet">${esc(seen)}</span></td>
+<td>${change}<form method="post" action="/machines/forget"><input type="hidden" name="name" value="${esc(m.name)}"><button class="plain">Remove</button></form></td></tr>`;
     }).join("");
     return page("My machines", `<h1>My machines</h1>${rows
       ? `<table>${rows}</table>` : `<p>None yet. On a Mac or PC, run <code>sparepool login</code> to connect it.</p>`}
-<p style="margin-top:1.5rem"><a class="button" href="/connect">Connect a machine</a></p>`, who);
+<p class="actions" style="margin-top:1.5rem"><a class="button" href="/connect">Connect a machine</a></p>`, who);
+  }
+
+  if (path === "/machines/send" && request.method === "GET") {
+    const r = await coordinator(env, "/site/machines", { account: who.a }, fetcher);
+    if (r.status !== 200) return problem(r.json.error || "The coordinator did not answer.", who, 502);
+    const m = (r.json.machines || []).find((x) => x.name === url.searchParams.get("name"));
+    if (!m) return problem("No such machine.", who, 404);
+    return page("Let it send work?", `<h1>Let ${esc(m.name)} send work?</h1>
+<div class="card"><p>Whoever uses <strong>${esc(m.name)}</strong> could then run any command on all your other machines.</p>
+<form method="post" action="/machines/send"><input type="hidden" name="name" value="${esc(m.name)}"><input type="hidden" name="send" value="yes">
+<div class="actions"><button>Let it send</button> <a class="button plain" href="/machines">Cancel</a></div></form></div>
+<p class="quiet">Say yes only for a machine that you, and nobody you do not trust, can use.</p>`, who);
+  }
+
+  if (path === "/machines/send" && request.method === "POST") {
+    const send = field("send");
+    if (send !== "yes" && send !== "no") return problem("Say whether it may send work.", who);
+    const r = await coordinator(env, "/site/may-send", { account: who.a, name: field("name"), send: send === "yes" }, fetcher);
+    if (r.status !== 200) return problem(r.json.error || "The coordinator did not answer.", who, r.status === 400 ? 400 : 502);
+    return go("/machines");
   }
 
   if (path === "/machines/forget" && request.method === "POST") {

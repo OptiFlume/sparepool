@@ -97,7 +97,10 @@ create table if not exists connects (
   machine text, os text, created real,
   address text,                  -- where the machine asked from, so the website can show it before Allow
   account text, name text,       -- who allowed it, and its name in their group; null until allowed
-  label text);                   -- how the website shows that person: an email address or @login
+  label text,                    -- how the website shows that person: an email address or @login
+  port integer,                  -- browser sign-in: where on this machine the approval returns; null: a typed code
+  proof text,                    -- browser sign-in: sha256 of what Allow sends back to that port
+  kind text);                    -- the key it will get, set at Allow: send for an account's first machine
 create table if not exists email_codes (   -- the website sign-in codes: checked here, under one lock, so
   email text primary key,                  -- a burst of guesses cannot each read the same count of tries
   salt text, hash text, tries integer, created real);
@@ -267,6 +270,10 @@ class Store:
                              ("rest_until", "real default 0"), ("rest_why", "text default null")):
             if column not in have:
                 self._db.execute("alter table agents add column %s %s" % (column, kind))  # from before failover
+        have = {row[1] for row in self._db.execute("pragma table_info(connects)")}
+        for column, kind in (("port", "integer"), ("proof", "text"), ("kind", "text")):
+            if column not in have:
+                self._db.execute("alter table connects add column %s %s" % (column, kind))   # from before browser sign-in
         for table in ("keys", "jobs", "pieces", "agents"):                         # from before groups
             if "grp" not in {row[1] for row in self._db.execute("pragma table_info(%s)" % table)}:
                 self._db.execute("alter table %s add column grp text default ''" % table)
@@ -365,14 +372,22 @@ class Store:
 
     # --- connecting a machine from the browser: no join code to carry ---------
     #
-    # The machine asks for a short code and waits (connect_start, connect_poll). Its owner, signed in on
-    # the website, checks the code and allows it (connect_allow): the machine then gets a key in that
-    # person's group. The website never sees a key, and the coordinator keeps only its hash, as for any key.
+    # The machine asks and waits (connect_start, connect_poll). Its owner, signed in on the website, allows
+    # it (connect_allow): the machine then gets a key in that person's group. The website never sees a key,
+    # and the coordinator keeps only its hash, as for any key.
+    #
+    # Two ways to know the person allowing is the person at the machine. With a browser on the machine, Allow
+    # sends a one-time proof to a port on that same computer (RFC 8252's loopback redirect), and the key is
+    # given only for the proof: a link to this page sent to someone else gets its sender nothing. Without
+    # one, the owner types the short code the machine shows.
 
-    def connect_start(self, machine, system="", address=""):
-        """A new wait: (secret for the machine, short code for its owner). Both last CONNECT_S."""
+    def connect_start(self, machine, system="", address="", port=None):
+        """A new wait: (secret for the machine, short code for its owner). Both last CONNECT_S. With `port`,
+        the approval returns to that port on the machine, and no key is given without it."""
         if not isinstance(machine, str) or not re.fullmatch(NAME, machine):
             raise ValueError("a machine's name is letters, digits, dots, dashes and underscores")
+        if port is not None and (type(port) is not int or not 1024 <= port <= 65535):
+            raise ValueError("a port is a number from 1024 to 65535")
         secret, now = secrets.token_urlsafe(32), time.time()
         with self._change():
             self._db.execute("delete from connects where created < ?", (now - CONNECT_S,))
@@ -381,9 +396,9 @@ class Store:
                 code = code[:4] + "-" + code[4:]
                 if not self._db.execute("select 1 from connects where user_code=?", (code,)).fetchone():
                     break
-            self._db.execute("insert into connects (hash, user_code, machine, os, created, address)"
-                             " values (?,?,?,?,?,?)", (_hash(secret), code, machine, str(system or "")[:20], now,
-                                                       str(address or "")[:64]))
+            self._db.execute("insert into connects (hash, user_code, machine, os, created, address, port)"
+                             " values (?,?,?,?,?,?,?)", (_hash(secret), code, machine, str(system or "")[:20], now,
+                                                         str(address or "")[:64], port))
         return secret, code
 
     def _waiting(self, user_code):
@@ -393,13 +408,26 @@ class Store:
                           (letters[:4] + "-" + letters[4:], time.time() - CONNECT_S)) if len(letters) == 8 else []
         return rows[0] if rows else None
 
-    def connect_lookup(self, user_code):
-        """{"machine", "os", "created", "address", "allowed"} of a machine waiting with this code, or None.
-        The website shows where it asked from, so a person can tell a code someone else sent them."""
+    def connect_lookup(self, user_code, account=None):
+        """{"machine", "os", "created", "address", "allowed", "browser", "send"} of a machine waiting with
+        this code, or None. The website shows where it asked from, so a person can tell a code someone else
+        sent them, and what `account` allowing it would let it do: "send" is true if it could send work."""
         with self._lock:
             row = self._waiting(user_code)
+            send = bool(row and account) and self._first_machine(account)
         return row and {"machine": row["machine"], "os": row["os"], "created": row["created"],
-                        "address": row["address"], "allowed": row["account"] is not None}
+                        "address": row["address"], "allowed": row["account"] is not None,
+                        "browser": row["port"] is not None, "send": send}
+
+    def _first_machine(self, account):
+        """Whether this person has no machine yet, nor one allowed and still on its way. Only that machine
+        may send work from the start: a send key runs commands on all the others, so every later one only
+        runs work until its owner says otherwise (account_may_send). Call with the lock held."""
+        group = self.account_group(account)
+        if group and self._db.execute("select 1 from keys where grp=? limit 1", (group,)).fetchone():
+            return False
+        return not self._db.execute("select 1 from connects where account=? and name is not null and created >= ?",
+                                    (account, time.time() - CONNECT_S)).fetchone()
 
     @staticmethod
     def _account(account):
@@ -422,7 +450,8 @@ class Store:
 
     def connect_allow(self, user_code, account, label=None):
         """The person signed in as `account` allows the machine waiting with this code.
-        Returns {"group", "name"}: the name it will have in their group. Raises ValueError if no machine
+        Returns {"group", "name", "send"}: the name it will have in their group, and whether it may send
+        work as well as run it (only an account's first machine). Raises ValueError if no machine
         waits with that code, or Full if their group has no room for another machine."""
         account = self._account(account)
         with self._lock:
@@ -434,9 +463,14 @@ class Store:
                                         " and created >= ?", (account, time.time() - CONNECT_S)).fetchone()[0]
             self._within(group, "machines", adding=1 + promised)
             name = self._free_name(group, row["machine"], account)
-            self._db.execute("update connects set account=?, name=?, label=? where hash=?",
-                             (account, name, str(label or account)[:100], row["hash"]))
-        return {"group": group, "name": name}
+            send = self._first_machine(account)
+            proof = secrets.token_urlsafe(32) if row["port"] is not None else None
+            self._db.execute("update connects set account=?, name=?, label=?, proof=?, kind=? where hash=?",
+                             (account, name, str(label or account)[:100], proof and _hash(proof),
+                              "send" if send else "lend", row["hash"]))
+        if proof:                                  # for the browser to take back to the machine
+            return {"group": group, "name": name, "send": send, "port": row["port"], "proof": proof}
+        return {"group": group, "name": name, "send": send}
 
     def _free_name(self, group, wanted, account=None):
         """`wanted`, or wanted-2, -3...: a name no machine of the group has, nor is promised while it waits."""
@@ -449,9 +483,9 @@ class Store:
             name = "%s-%d" % (wanted[:60], n)
         return name
 
-    def connect_poll(self, secret):
+    def connect_poll(self, secret, proof=None):
         """For the waiting machine: None if its wait is unknown or over, {"waiting": True} until it is
-        allowed, then once {"group", "name", "account", "key"}: the key is made here and shown only this
+        allowed, then once {"group", "name", "account", "key", "send"}: the key is made here and shown only this
         once, and the account says whose group it joined. {"error"} if the group filled up meanwhile."""
         if not isinstance(secret, str):
             return None
@@ -463,6 +497,9 @@ class Store:
             row = rows[0]
             if row["account"] is None:
                 return {"waiting": True}
+            if row["port"] is not None and not (isinstance(proof, str)
+                                                and hmac.compare_digest(_hash(proof), row["proof"])):
+                return {"waiting": True}           # allowed, but not yet shown by the machine it returned to
             group = self.account_group(row["account"])
             try:
                 with self._change():                       # the key and the end of the wait land together
@@ -470,12 +507,14 @@ class Store:
                     if name in {local(r[0]) for r in self._db.execute("select name from keys where grp=?",
                                                                       (group,))}:
                         name = self._free_name(group, name)   # another machine took the name meanwhile
-                    key = self.add_key(name, "send", group)   # their own machine: it lends, and may give work
+                    kind = row["kind"] or "lend"      # allowed before there was a kind: the lesser one
+                    key = self.add_key(name, kind, group)
                     self._db.execute("delete from connects where hash=?", (row["hash"],))
             except Full as e:
                 self._db.execute("delete from connects where hash=?", (row["hash"],))
                 return {"error": str(e)}
-        return {"group": group, "name": name, "account": row["label"] or row["account"], "key": key}
+        return {"group": group, "name": name, "account": row["label"] or row["account"], "key": key,
+                "send": kind == "send"}
 
     # --- sign-in codes the website emails ---------------------------------
 
@@ -531,6 +570,22 @@ class Store:
         if not group:
             raise ValueError("no such machine")
         return self.forget(_name(name), group)
+
+    def has_account(self, group):
+        """Whether a signed-in person owns this group, as against whoever holds its owner key."""
+        with self._lock:
+            return bool(self._db.execute("select 1 from accounts where grp=?", (group,)).fetchone())
+
+    def account_may_send(self, account, name, send):
+        """The website lets one of this person's machines send work, or stops it. Its key stays the same."""
+        if not isinstance(send, bool):
+            raise ValueError("say whether it may send: send is true or false")
+        group = self.account_group(account)
+        with self._lock:
+            if not group or not self._db.execute("update keys set kind=? where name=?",
+                                                 ("send" if send else "lend", qualify(group, _name(name)))).rowcount:
+                raise ValueError("no such machine")
+        return {"name": name, "send": send}
 
     def account_machines(self, account):
         """{"group", "machines"} for the website's list of this person's machines; no keys."""
@@ -1180,6 +1235,7 @@ class Hosted:
         # there, and list that person's machines. It never sees a machine's key. None: no website.
         self.site_token = site_token
         self.connect_url = connect_url              # where a waiting machine sends its owner
+        self.machines_url = connect_url.rsplit("/", 1)[0] + "/machines"   # and where they say what it may do
         self.connects_per_hour = connects_per_hour  # machines from one address starting to wait, in an hour
         self._connects = {}
         # Sign-in codes the website asks for, per address emailed and per network address, an hour;
@@ -1397,7 +1453,7 @@ class Door:
             if method == "PUT" and not self.store.running(piece):
                 return None, (403, "results are taken only while their piece runs")   # whoever sends them
             if not self.may(key["kind"], action, holds):
-                return None, (403, "a %s key may not do this" % key["kind"])
+                return None, (403, self._not_allowed(key))
             return key, None
         if path.startswith("/bundles/") and method in ("HEAD", "GET", "PUT"):
             action, sha = ("put_pack" if method == "PUT" else "get_pack"), path[len("/bundles/"):]
@@ -1411,8 +1467,15 @@ class Door:
             return None, (404, "no such path")
         holds = bool(sha) and key["name"] is not None and self.store.holds_pack(key["name"], sha)
         if not self.may(key["kind"], action, holds):
-            return None, (403, "a %s key may not do this" % key["kind"])
+            return None, (403, self._not_allowed(key))
         return key, None
+
+    def _not_allowed(self, key):
+        """Why a key is refused: for a run-only machine of an account, where its owner can change that."""
+        if self.hosted and key["kind"] == "lend" and self.store.has_account(key["group"]):
+            return ("this machine only runs work: it cannot send work or see your other machines. To let it, "
+                    "switch sending on at %s" % self.hosted.machines_url)
+        return "a %s key may not do this" % key["kind"]
 
     async def _request(self, method, path, headers, reader, writer, keep):
         """Answer one request. Returns False when the connection cannot carry another one."""
@@ -1551,8 +1614,8 @@ class Door:
         return body
 
     async def _connect(self, path, headers, length, reader, writer, keep):
-        """A machine connecting from the browser. POST /connect {"machine", "os"}: a code to show its owner
-        and a secret to wait with. POST /connect/poll {"secret"}: 202 while waiting, then once its key."""
+        """A machine connecting from the browser. POST /connect {"machine", "os", "port"?}: a code and a secret
+        to wait with. POST /connect/poll {"secret", "proof"?}: 202 while waiting, then once its key."""
         address, now = self._address(writer, headers), time.time()
         allowed = (self.hosted.may_connect(address, now) if path == "/connect"
                    else self.hosted.may_ask("poll:" + address, now))
@@ -1563,16 +1626,21 @@ class Door:
             return False
         if path == "/connect":
             try:
-                secret, code = self.store.connect_start(body.get("machine"), body.get("os"), address)
+                port = body.get("port")
+                secret, code = self.store.connect_start(body.get("machine"), body.get("os"), address, port)
             except (ValueError, TypeError) as e:
                 await self._reply(writer, 400, {"error": str(e)}, keep)
                 return True
-            # The page does not carry the code: its owner types the one this machine shows. A link with the
-            # code in it, sent by someone else, would let that person's machine into their group.
+            # A typed code's page does not carry the code: a link with it, sent by someone else, would let that
+            # person's machine into your group. A browser sign-in's link can: its key needs the proof that
+            # Allow sends only to the computer it was clicked on.
+            url = self.hosted.connect_url + ("?request=" + code if port is not None else "")
             await self._reply(writer, 200, {"secret": secret, "code": code, "interval": 3, "expires_in": CONNECT_S,
-                                            "url": self.hosted.connect_url}, keep)
+                                            "url": url, "browser": port is not None}, keep)
             return True
-        answer = self.store.connect_poll(body.get("secret"))
+        answer = self.store.connect_poll(body.get("secret"), body.get("proof"))
+        if answer and "key" in answer:
+            answer["machines_url"] = self.hosted.machines_url
         if answer is None:
             await self._reply(writer, 410, {"error": "this wait is over: start again with `sparepool login`"}, keep)
         elif "error" in answer:
@@ -1583,7 +1651,8 @@ class Door:
 
     async def _site(self, method, path, headers, length, reader, writer, keep):
         """The website, with its own key: POST /site/lookup {"code", "account"}, /site/allow {"code", "account"},
-        /site/machines {"account"}, /site/forget {"account", "name"}; and for signing in by email,
+        /site/machines {"account"}, /site/forget {"account", "name"}, /site/may-send {"account", "name",
+        "send"}; and for signing in by email,
         /site/email-code {"email", "address"} and /site/email-check {"email", "code", "address"}, where
         address is the network address of the person at the website."""
         token, sent = self.hosted.site_token, headers.get("authorization", "")
@@ -1591,7 +1660,7 @@ class Door:
             return await self._refuse(reader, writer, length, 401 if token else 404,
                                       "wrong or missing key" if token else "no such path")
         if method != "POST" or path not in ("/site/lookup", "/site/allow", "/site/machines", "/site/forget",
-                                            "/site/email-code", "/site/email-check"):
+                                            "/site/may-send", "/site/email-code", "/site/email-check"):
             return await self._refuse(reader, writer, length, 404, "no such path")
         body = await self._small_json(length, reader, writer)
         if body is None:
@@ -1618,12 +1687,14 @@ class Door:
                 elif not self.hosted.may_look(body.get("account"), now):
                     answer = (429, "too many codes looked up; wait an hour")
                 else:
-                    found = self.store.connect_lookup(body.get("code"))
+                    found = self.store.connect_lookup(body.get("code"), self.store._account(body.get("account")))
                     answer = found or (404, "no machine is waiting with that code; it may have expired")
             elif path == "/site/allow":
                 answer = self.store.connect_allow(body.get("code"), body.get("account"), body.get("label"))
             elif path == "/site/machines":
                 answer = self.store.account_machines(body.get("account"))
+            elif path == "/site/may-send":
+                answer = self.store.account_may_send(body.get("account"), body.get("name"), body.get("send"))
             else:
                 answer = self.store.account_forget(body.get("account"), body.get("name"))
         except (ValueError, TypeError) as e:

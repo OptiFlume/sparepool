@@ -10,8 +10,9 @@ On Windows, in PowerShell (Python 3.9 or later from python.org):
 
 It puts the code in a folder of this user's (~/.local/share/sparepool on a Mac,
 %LOCALAPPDATA%\\sparepool on Windows), a `sparepool` command beside it, and that
-command's folder on this user's PATH. Run it again to update; a machine that
-already starts sparepool at login is moved onto the new code and restarted.
+command's folder on this user's PATH. On a machine in no pool yet, run in a terminal, it then signs you
+in (`sparepool login`). Run it again to update; a machine that already starts sparepool at login is moved
+onto the new code and restarted.
 
 SPAREPOOL_REF=v0.2.0 picks a release or branch (default: the latest release).
 
@@ -22,6 +23,7 @@ one line brings a Mac into a pool and lends it:
 """
 import json
 import os
+import shlex
 import shutil
 import ssl
 import subprocess
@@ -166,10 +168,47 @@ def write_command(code, bin_dir):
     return path
 
 
+def in_this_window(bin_dir):
+    """Whether the window the installer runs in already finds commands in this folder."""
+    here = [os.path.normcase(os.path.normpath(p)) for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    return os.path.normcase(os.path.normpath(bin_dir)) in here
+
+
+def how_to_type(command, bin_dir):
+    """What to type for `sparepool` in this window: a changed PATH reaches only new windows."""
+    if in_this_window(bin_dir):
+        return "sparepool"
+    if sys.platform == "win32":
+        return '& "%s"' % command
+    home = os.path.expanduser("~")
+    if command.startswith(home + os.sep) and shlex.quote(command) == command:
+        return "~" + command[len(home):]
+    return shlex.quote(command)
+
+
+def saved_pool():
+    """The pool this machine already has written down, or None."""
+    home = os.path.expanduser(os.environ.get("SPAREPOOL_HOME", "~/.sparepool"))
+    try:
+        with open(os.path.join(home, "join.json")) as f:
+            return json.load(f).get("scheduler")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def then_run(asked, pool, in_a_terminal):
+    """The sparepool command to run once installed: the one asked for; otherwise, on a machine in no pool
+    with a person watching, sign in."""
+    if asked:
+        return asked
+    if pool is None and in_a_terminal:
+        return ["login"]
+    return None
+
+
 def on_path(bin_dir):
     """Put the command's folder on this user's PATH for new terminals. Returns what was changed, or None."""
-    here = [os.path.normcase(os.path.normpath(p)) for p in os.environ.get("PATH", "").split(os.pathsep) if p]
-    if os.path.normcase(os.path.normpath(bin_dir)) in here or os.environ.get("SPAREPOOL_NO_PATH"):
+    if in_this_window(bin_dir) or os.environ.get("SPAREPOOL_NO_PATH"):
         return None
     if sys.platform == "win32":
         return _windows_path(bin_dir)
@@ -249,18 +288,29 @@ def main():
     print("Installed %s: %s" % (version or "sparepool", command))
     changed = on_path(bin_dir)
     if changed:
-        print("Added %s to PATH in %s: open a new terminal to use `sparepool`." % (bin_dir, changed))
+        print("Added %s to PATH in %s: new windows know `sparepool`." % (bin_dir, changed))
+    typed = how_to_type(command, bin_dir)
+    if typed != "sparepool":
+        print("In this window, type %s for `sparepool`." % typed)
     moved = move_login_item(code)
     if moved:
         print("The agent that starts at login now runs this copy, and was restarted (%s)." % moved)
     if move_scheduler(code):
         print("The scheduler that starts at login now runs this copy, and was restarted.")
-    if sys.argv[1:]:                                       # `python3 - join CODE --lend`: do it now
-        print("$ sparepool " + " ".join(sys.argv[1:]), flush=True)
-        return subprocess.call([command] + sys.argv[1:])
-    if not moved:
-        print("Next: `sparepool create our-macs` for a group of your own machines, "
-              "or `sparepool join CODE` with a code you were given.")
+    pool = saved_pool()
+    run = then_run(sys.argv[1:], pool, sys.stdout.isatty())  # `python3 - join CODE --lend`: do it now
+    if run:
+        print("$ sparepool " + " ".join(run), flush=True)
+        try:
+            return subprocess.call([command] + run)
+        except KeyboardInterrupt:
+            return 1                                          # the command has said what it did
+    if pool:
+        print("This machine already has a pool saved (%s), so installing does not sign you in.\n"
+              "To connect it to your account instead: %s login --replace" % (pool, typed))
+    else:
+        print("Next: %s login (sign in on sparepool.dev), or %s join CODE with a code you were given."
+              % (typed, typed))
 
 
 if __name__ == "__main__":
