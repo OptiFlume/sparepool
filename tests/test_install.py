@@ -36,7 +36,7 @@ class Installer(unittest.TestCase):
     def test_install_then_update(self):
         said = self.install()
         self.assertIn("Installed sparepool ", said)
-        self.assertIn("sparepool create our-macs", said)
+        self.assertIn("login (sign in on sparepool.dev)", said)
         run = subprocess.run(self.command() + ["--version"], env=self.env, capture_output=True, text=True,
                              cwd=self.home)
         self.assertTrue(run.stdout.startswith("sparepool "), run.stdout + run.stderr)
@@ -44,6 +44,33 @@ class Installer(unittest.TestCase):
         base = os.path.join(self.home, "local" if sys.platform == "win32" else os.path.join("data"), "sparepool")
         self.assertIn("code", os.listdir(base))
         self.assertFalse([n for n in os.listdir(base) if n.endswith((".new", ".old"))])   # nothing left half-done
+
+    def test_the_hint_works_in_the_window_that_installed(self):
+        """A PATH the installer changes reaches only new windows, so the hint names the command in full."""
+        said = self.install()
+        full = '& "%s"' % self.command()[0] if sys.platform == "win32" else "~/.local/bin/sparepool"
+        self.assertIn("Next: %s login" % full, said)
+        bin_dir = os.path.dirname(self.command()[0])
+        said = self.install(PATH=bin_dir + os.pathsep + self.env.get("PATH", ""))
+        self.assertIn("Next: sparepool login", said)
+
+    def test_a_machine_with_a_pool_is_told_it_was_not_signed_in(self):
+        os.makedirs(self.env["SPAREPOOL_HOME"])
+        with open(os.path.join(self.env["SPAREPOOL_HOME"], "join.json"), "w") as f:
+            f.write('{"scheduler": "https://old.example:7878"}')
+        said = self.install(SPAREPOOL_NO_LOGIN="1")
+        self.assertIn("already has a pool saved (https://old.example:7878)", said)
+        self.assertIn("login --replace", said)
+        self.assertNotIn("Next:", said)
+
+    def test_what_runs_after_installing(self):
+        sys.path.insert(0, ROOT)
+        self.addCleanup(sys.path.remove, ROOT)
+        import install
+        self.assertEqual(install.then_run([], None, True), ["login"])      # new machine, a person: sign in
+        self.assertEqual(install.then_run([], None, False), None)          # a script: install only
+        self.assertEqual(install.then_run([], "https://x", True), None)    # never leaves a pool by itself
+        self.assertEqual(install.then_run(["join", "c"], "https://x", False), ["join", "c"])
 
     def test_started_inside_another_copy_of_sparepool(self):
         """A folder that holds a `sparepool` package (a clone of the source, an old copy) where the

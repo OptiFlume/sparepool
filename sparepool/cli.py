@@ -48,7 +48,7 @@ import time
 import urllib.error
 import webbrowser
 
-from . import __version__, capacity, door, login, policy, readings, selftest, ship
+from . import __version__, capacity, door, login, policy, readings, selftest, ship, signin
 from .adapters import pytest as pytest_adapter
 from .agent import Agent
 from .client import Client
@@ -236,7 +236,7 @@ def _this_machine():
     return name[:63]
 
 
-def _start(url, name, key, verify, no_login, group=None, lending=False):
+def _start(url, name, key, verify, no_login, group=None, lending=False, mine=False):
     """Write down the pool this machine is in, say hello, and start the agent at login, watching only
     (with lending, _join_extras then says it lends, so nothing here says it takes no work)."""
     _write_secret(_path("key"), key)
@@ -248,8 +248,9 @@ def _start(url, name, key, verify, no_login, group=None, lending=False):
     with open(_path("mode"), "w") as f:
         f.write("watch\n")                               # a new machine only reports until its owner says lend
     _client().pull(name, {"gb": 0, "cores": 0, "away": False, "held": "watching"}, capacity.machine(), take=False)
-    print("Once a minute it tells the pool's owner what it could lend, whether someone is using it, and "
-          "whether it is on battery; the scheduler keeps %d days of that." % (readings.KEEP_S // 86400))
+    print("Once a minute it tells %s what it could lend, whether someone is using it, and whether it is on "
+          "battery; %d days of that are kept." % ("your account" if mine else "the pool's owner",
+                                                 readings.KEEP_S // 86400))
     if no_login:
         print("Start it with: sparepool agent")
     else:
@@ -258,11 +259,11 @@ def _start(url, name, key, verify, no_login, group=None, lending=False):
         print("It takes no work yet. `sparepool lend` lets it; `sparepool pause` stops it; `sparepool leave` removes it.")
 
 
-def _already_in_a_pool(replace):
+def _already_in_a_pool(replace, instead=None):
     joined = _joined()
     if joined and not replace:
-        sys.exit("This machine is already in the pool at %s. Add --replace to leave it for this one."
-                 % joined.get("scheduler"))
+        sys.exit("This machine is already in the pool at %s. %s"
+                 % (joined.get("scheduler"), instead or "Add --replace to leave it for this one."))
 
 
 def create(a):
@@ -279,51 +280,102 @@ def create(a):
     print("Bring in another machine: sparepool invite NAME")
 
 
-def sign_in(a):
-    """`sparepool login`: connect this machine to your account in the browser. No code to carry."""
-    url = (a.at or os.environ.get("SPAREPOOL_COORDINATOR") or COORDINATOR).rstrip("/")
-    _already_in_a_pool(a.replace)
-    client = Client(url, "")
+def _ask_to_connect(client, url, a, port=None):
+    """Start a wait for this machine; with `port`, one that the browser's Allow returns to."""
+    ask = {"machine": a.name_here or _this_machine(), "os": sys.platform}
+    if port:
+        ask["port"] = port
     try:
-        wait = client.call("/connect", {"machine": a.name_here or _this_machine(), "os": sys.platform})
+        return client.call("/connect", ask)
     except urllib.error.HTTPError as e:
         sys.exit("Cannot connect: the coordinator refused (%s)." % _why(e))
     except OSError as e:
         sys.exit("Cannot reach %s (%s). Is this machine online?" % (url, e))
+
+
+def _poll_connect(client, wait, proof=None):
+    """One look at a wait: this machine's name and key, or {"waiting": True}."""
+    ask = {"secret": wait["secret"]}
+    if proof:
+        ask["proof"] = proof
+    try:
+        return client.call("/connect/poll", ask)
+    except urllib.error.HTTPError as e:
+        if e.code == 410:
+            sys.exit("The sign-in ran out before this machine was allowed. Run `sparepool login` again.")
+        if e.code != 429 and e.code < 500:            # 5xx: the coordinator is restarting; keep waiting
+            sys.exit("Cannot connect: %s" % _why(e))
+    except OSError:
+        pass                                          # a moment offline: keep waiting
+    return {"waiting": True}
+
+
+def _through_browser(client, url, a):
+    """Sign in with nothing to type: Allow in this machine's browser. None where that cannot be done."""
+    with signin.Listener() as listener:
+        wait = _ask_to_connect(client, url, a, listener.port)
+        if not wait.get("browser"):
+            return None                               # a coordinator from before browser sign-in
+        print("Opening your browser. Sign in there and press Allow.\n\nIf it did not open, go to this address "
+              "on this computer:\n\n    %s\n\n(Signing in from another device? Press Ctrl-C and run "
+              "`sparepool login --no-browser`.)" % wait["url"], flush=True)
+        try:
+            opened = webbrowser.open(wait["url"])
+        except Exception:
+            opened = False
+        if not opened:
+            print("\nNo browser could be opened here.", flush=True)
+            return None
+        deadline, proof = time.time() + wait.get("expires_in", 600), None
+        while time.time() < deadline:
+            proof = listener.proof(max(1, wait.get("interval", 3))) or proof
+            if proof:
+                answer = _poll_connect(client, wait, proof)
+                if not answer.get("waiting"):
+                    return answer
+    sys.exit("The sign-in ran out before this machine was allowed. Run `sparepool login` again.")
+
+
+def _by_typed_code(client, url, a):
+    """For a machine with no browser to hand: its owner types a short code on another device."""
+    wait = _ask_to_connect(client, url, a)
     print("To connect this machine, open\n\n    %s\n\nsign in, and enter this code:\n\n    %s\n\n"
           "Only enter a code this machine shows you: never one someone sent you." % (wait["url"], wait["code"]),
           flush=True)
-    if not a.no_browser:
-        try:
-            webbrowser.open(wait["url"])
-        except Exception:                                   # no browser here: the address above is enough
-            pass
     deadline = time.time() + wait.get("expires_in", 600)
+    while time.time() <= deadline:
+        time.sleep(max(1, wait.get("interval", 3)))
+        answer = _poll_connect(client, wait)
+        if not answer.get("waiting"):
+            return answer
+    sys.exit("The code ran out before this machine was allowed. Run `sparepool login` again.")
+
+
+def sign_in(a):
+    """`sparepool login`: connect this machine to your account in the browser."""
+    url = (a.at or os.environ.get("SPAREPOOL_COORDINATOR") or COORDINATOR).rstrip("/")
+    _already_in_a_pool(a.replace, "It is not signed in to your account. To leave that pool and connect it to "
+                                  "your account, run the same command with --replace.")
+    client = Client(url, "")
     try:
-        while True:
-            time.sleep(max(1, wait.get("interval", 3)))
-            try:
-                answer = client.call("/connect/poll", {"secret": wait["secret"]})
-            except urllib.error.HTTPError as e:
-                if e.code == 410:
-                    sys.exit("The code ran out before this machine was allowed. Run `sparepool login` again.")
-                if e.code != 429 and e.code < 500:            # 5xx: the coordinator is restarting; keep waiting
-                    sys.exit("Cannot connect: %s" % _why(e))
-                answer = {"waiting": True}
-            except OSError:
-                answer = {"waiting": True}                  # a moment offline: keep waiting
-            if not answer.get("waiting"):
-                break
-            if time.time() > deadline:
-                sys.exit("The code ran out before this machine was allowed. Run `sparepool login` again.")
+        answer = None
+        if not a.no_browser and signin.browser_here():
+            answer = _through_browser(client, url, a)
+        answer = answer or _by_typed_code(client, url, a)
     except KeyboardInterrupt:
         sys.exit("\nStopped waiting; nothing was changed on this machine.")
     os.makedirs(HOME, mode=0o700, exist_ok=True)
     if os.path.exists(_path("scheduler.pem")):
         os.unlink(_path("scheduler.pem"))                   # a hosted coordinator has a public certificate
-    print("Connected: this machine is %s, in the group of %s." % (answer["name"], answer.get("account") or "your account"))
+    print("Connected: %s is now one of your machines (signed in as %s)."
+          % (answer["name"], answer.get("account") or "your account"))
+    if answer.get("send") is True:
+        print("It runs your work, and it can send work too.")
+    elif answer.get("send") is False:                       # an older coordinator does not say
+        print("It runs your work. To send work from this machine too, switch that on at %s."
+              % answer.get("machines_url", "https://sparepool.dev/machines"))
     a.lend = not a.watch
-    _start(url, answer["name"], answer["key"], "ca", a.no_login, answer["group"], a.lend)
+    _start(url, answer["name"], answer["key"], "ca", a.no_login, answer["group"], a.lend, mine=True)
     _join_extras(a)
 
 
@@ -880,13 +932,13 @@ def main(argv=None):
     p.add_argument("name")
     p.set_defaults(run=forget)
 
-    p = sub.add_parser("login", help="connect this machine to your account: sign in in the browser, no code to carry")
+    p = sub.add_parser("login", help="connect this machine to your account: sign in in your browser")
     p.add_argument("--at", help="the coordinator's address (default: $SPAREPOOL_COORDINATOR, else %s)" % COORDINATOR)
     p.add_argument("--name-here", help="this machine's name in your group (default: its host name)")
     p.add_argument("--replace", action="store_true", help="leave the pool this machine is in for your group")
     p.add_argument("--no-login", action="store_true", help="do not start at login; run `sparepool agent` by hand")
     p.add_argument("--watch", action="store_true", help="only report what it could lend; lend later with `sparepool lend`")
-    p.add_argument("--no-browser", action="store_true", help="only print the page to open")
+    p.add_argument("--no-browser", action="store_true", help="sign in from another device: shows a code to type there")
     p.add_argument("--vm-slots", type=int, help="let this Mac run up to N VM pieces at once (needs Tart; at most 2)")
     p.set_defaults(run=sign_in)
 
@@ -1002,7 +1054,7 @@ def main(argv=None):
     try:
         return a.run(a) or 0
     except urllib.error.HTTPError as e:
-        sys.exit("The scheduler refused: %s" % e)
+        sys.exit("The scheduler refused (%d): %s" % (e.code, _why(e)))
     except OSError as e:
         sys.exit("Cannot reach the scheduler at %s (%s). Is `sparepool serve` running?"
                  % (getattr(a, "scheduler", None) or _joined().get("scheduler") or LOCAL, getattr(e, "reason", e)))

@@ -106,7 +106,9 @@ def state():
         answer["status"] = cli._client().status()
     except urllib.error.HTTPError as e:
         if e.code == 403:                 # a lend key may not see the pool: that is the design, not a fault
-            answer["note"] = "This machine lends to the pool; only machines that give it work see the whole pool."
+            why = cli._why(e)             # an account's coordinator says where its owner can change this
+            answer["note"] = (why[0].upper() + why[1:] + "." if "only runs work" in why else
+                              "This machine lends to the pool; only machines that give it work see the whole pool.")
         else:
             answer["error"] = "The scheduler refused: %s" % cli._why(e)
     except (OSError, ValueError) as e:

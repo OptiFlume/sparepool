@@ -24,13 +24,21 @@ a six-digit code sent by email (Cloudflare Email Service, from
 OptiFlume organisation). There are no passwords and no user table: the
 session is a signed cookie holding `email:ADDRESS` or `github:ID`.
 
-A machine runs `sparepool login`, which shows a code; its owner types that
-code on `/connect`, sees the machine's name and where it asked from, and
-clicks Allow. The Worker asks the coordinator with its own site key
-(`/site/lookup`, `/site/allow`, `/site/machines`, `/site/forget`); the
-machine's key goes from the coordinator to the machine only. The link never
-carries the code, and the page warns when the machine is on another network,
-so a code someone else sends cannot quietly put their machine in your group.
+A machine runs `sparepool login`, which opens `/connect?request=…` in its own
+browser; its owner presses Allow, and the browser returns a one-time proof to a
+port on that machine. Without the proof the waiting machine gets no key, so a
+link sent to someone else gives the sender nothing. With `--no-browser` the
+machine shows a code instead: its owner types it on `/connect`, sees where the
+machine asked from (the page warns when that is another network), and clicks
+Allow.
+
+Only an account's first machine may send work; the Allow page says which kind
+this one is, and `/machines` switches sending on (after a second page that says
+what it means) or off.
+
+The Worker asks the coordinator with its own site key (`/site/lookup`,
+`/site/allow`, `/site/machines`, `/site/forget`, `/site/may-send`); a machine's
+key goes from the coordinator to the machine only.
 
 The coordinator makes each sign-in code, keeps only a salted hash, and
 counts every guess and every limit under its one lock (`/site/email-code`,

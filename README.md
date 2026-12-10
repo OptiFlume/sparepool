@@ -50,7 +50,16 @@ On Windows, in PowerShell, with Python from python.org:
 irm https://raw.githubusercontent.com/OptiFlume/sparepool/main/install.py | py -
 ```
 
-**2. Make your group** on the machine you give work from:
+On a machine that is in no pool yet, the installer then runs `sparepool login`:
+your browser opens, you sign in and press **Allow**. That machine is now one of
+yours and lends. Your first machine can also send work; every later one only
+runs it, until you switch sending on at
+[sparepool.dev/machines](https://sparepool.dev/machines). Over SSH, or with no
+browser, `sparepool login --no-browser` prints a code to type instead. If you
+would rather not have an account, press Ctrl-C and make a group yourself, as
+below.
+
+**2. Without an account: make your group** on the machine you give work from:
 
 ```sh
 sparepool create our-macs
@@ -236,7 +245,9 @@ A piece is a command that runs on other machines, so a key that may give the
 pool work is trusted with every machine in it. Only the scheduler's owner
 holds one by default (`~/.sparepool/token`, or `~/.sparepool/key` for the
 machine that made a hosted group); `sparepool invite NAME --send` makes
-another, for your own laptop. A lend key also speaks only for the
+another, for your own laptop. With an account (`sparepool login`), your first
+machine gets a `send` key and every later one a `lend` key; the website switches
+one machine between the two. A lend key also speaks only for the
 machine it was made for: it cannot keep, end or report another machine's
 pieces. A stolen lend key gets one machine's share of work and nothing more.
 The rule is `key_may` in `policy.py`.
