@@ -1,0 +1,45 @@
+# sparepool.pkg on a Mac that has never had sparepool: install it as a person would, and see that it works.
+# By hand, it tries the one people download: gh workflow run mac-package.yml -f url=https://sparepool.dev/sparepool.pkg
+name: Mac package
+
+on:
+  pull_request:
+    paths: ["packaging/mac/**", "install.py", ".github/workflows/mac-package.yml"]
+  workflow_dispatch:
+    inputs:
+      url:
+        description: A published package to try, instead of building one
+        default: https://sparepool.dev/sparepool.pkg
+
+permissions:
+  contents: read
+
+jobs:
+  try:
+    name: Install and open
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Get the package
+        env:
+          URL: ${{ inputs.url }}
+        run: |
+          if [ -n "$URL" ]; then
+            curl -fsSL --proto '=https' -o sparepool.pkg "$URL"
+            spctl -a -vv -t install sparepool.pkg          # signed, and notarized by Apple
+          else
+            packaging/mac/build.sh 0.0.0 sparepool.pkg
+          fi
+      - name: Install it, with no administrator
+        run: |
+          ls ~/.local/bin/sparepool 2>/dev/null && exit 1
+          installer -pkg sparepool.pkg -target CurrentUserHomeDirectory
+      - name: Terminal opens and sets sparepool up
+        run: |
+          for _ in $(seq 60); do [ -x ~/.local/bin/sparepool ] && break; sleep 2; done
+          ~/.local/bin/sparepool --version
+      - name: It then waits for the person to press Allow in the browser
+        run: |
+          for _ in $(seq 30); do pgrep -fl "sparepool.* login" && exit 0; sleep 2; done
+          ps -Ao command | grep -i sparepool; exit 1
