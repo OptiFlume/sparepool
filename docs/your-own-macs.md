@@ -7,21 +7,24 @@ throwaway Tart VM.
 ## 1. The scheduler, on the Mac that stays on
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/OptiFlume/sparepool/main/install.py | python3 -
-sparepool serve --host 0.0.0.0 --at-login
+curl -fsSL https://sparepool.dev/install.py | python3 - start
 ```
 
 It runs now and from every login on; its log is `~/.sparepool/scheduler.log`.
 Nothing leaves your network. `sparepool serve --not-at-login` stops it for good.
 
-That Mac can lend too: join it like the others, below.
+That Mac lends too. For one that only keeps the queue:
+
+```sh
+sparepool serve --host 0.0.0.0 --at-login
+```
 
 ## 2. Each other Mac: one line in, one line out
 
 On the scheduler's Mac, make a code for the new Mac (it goes on your clipboard):
 
 ```sh
-sparepool key add kitchen-air
+sparepool invite kitchen-air
 ```
 
 On the new Mac:
@@ -34,7 +37,7 @@ That installs sparepool, joins, starts it at every login and lends at once.
 Drop `--lend` to only watch first.
 
 - `sparepool pause` hands everything back now; `sparepool lend` lends again.
-- `sparepool leave` takes the Mac out (and `sparepool key remove kitchen-air` on
+- `sparepool leave` takes the Mac out (and `sparepool forget kitchen-air` on
   the scheduler's Mac forgets its key).
 
 ## 3. Tart on the Macs that run VMs

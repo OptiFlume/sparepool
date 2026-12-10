@@ -1,5 +1,5 @@
 #!/bin/bash
-# What sparepool.pkg opens in Terminal: install sparepool, then sign in in the browser.
+# What sparepool.pkg opens in Terminal: install sparepool, then start a pool or join one.
 here="$(cd "$(dirname "$0")" && pwd)"
 clear
 echo "Setting up sparepool."

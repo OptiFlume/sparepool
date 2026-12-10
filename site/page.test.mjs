@@ -16,14 +16,15 @@ test("the Content-Security-Policy allows exactly the page's script", () => {
   assert.ok(read("./worker.js").includes(`script-src '${hash}'`), hash);
 });
 
-test("the home page leads to sign-in and to the install lines", () => {
+test("the home page leads to the install lines and to a pool of your own", () => {
   const html = read("./index.html");
   assert.match(html, /href="\/signin"/);
   assert.match(html, /curl -fsSL https:\/\/sparepool\.dev\/install\.py \| python3 -/);
   assert.match(html, /irm https:\/\/sparepool\.dev\/install\.py \| py -/);
   assert.match(html, /href="\/sparepool\.pkg"/);
   assert.match(html, /sparepool test/);
-  assert.doesNotMatch(html, /sparepool (create|invite|join) /);
+  assert.match(html, /sparepool invite NAME/);
+  assert.doesNotMatch(html, /sparepool (create|login)/);      // ours takes no new groups or accounts
   assert.doesNotMatch(html, /runs as you/i);          // the sandbox is the default since 0.5.0
 });
 

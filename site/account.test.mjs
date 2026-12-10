@@ -332,15 +332,20 @@ test("a next page is only one of ours", async () => {
   assert.match(r.text, /name="next" value="\/machines"/);
 });
 
-test("a new account's first page says how to add a machine", async () => {
+test("someone with no account is sent to a pool of their own, whichever way they came", async () => {
   const w = world();
   await signedIn(w);
-  const answer = async (url) => new Response(JSON.stringify(String(url).endsWith("/site/machines") ? { group: null, machines: [] } : {}));
-  const request = new Request("https://sparepool.dev/machines", { headers: { Cookie: [...w.jar].map(([k, v]) => k + "=" + v).join("; ") } });
-  const text = await (await account(request, w.env, answer)).text();
-  assert.match(text, /Add your first machine/);
-  assert.match(text, /href="\/sparepool\.pkg"/);
-  assert.match(text, /curl -fsSL https:\/\/sparepool\.dev\/install\.py/);
+  const ask = async (path, answer, init = {}) => {
+    const headers = { Cookie: [...w.jar].map(([k, v]) => k + "=" + v).join("; "), "Sec-Fetch-Site": "same-origin" };
+    return account(new Request("https://sparepool.dev" + path, { headers, ...init }), w.env, async () => answer);
+  };
+  const none = await ask("/machines", new Response(JSON.stringify({ group: null, machines: [] })));
+  const refused = await ask("/connect/allow", new Response(JSON.stringify({ error: "this coordinator takes no new groups" }), { status: 403 }),
+    { method: "POST", body: new URLSearchParams({ code: "KXQR-7JMD" }) });
+  for (const [page, status] of [[none, 200], [refused, 403]]) {
+    assert.equal(page.status, status);
+    assert.match(await page.text(), /No new accounts for now[^]*href="\/#start"/);
+  }
 });
 
 test("my machines says what each is doing", async () => {

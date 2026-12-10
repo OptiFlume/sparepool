@@ -99,12 +99,16 @@ function nextPath(text) {
 }
 
 // How a person adds a machine, wherever it is said.
-const ADD = `<div class="card"><h2>On a Mac</h2>
-<p><a class="button" href="/sparepool.pkg">Download for Mac</a></p>
-<p>Open it. Your browser then asks you to press <strong>Allow</strong>.</p>
-<h2>Or in a terminal</h2>
-<p>On a Mac:</p><pre>curl -fsSL https://sparepool.dev/install.py | python3 -</pre>
-<p>On Windows, in PowerShell:</p><pre>irm https://sparepool.dev/install.py | py -</pre></div>`;
+// Alone, the installer starts a pool on the machine itself; `login` is what joins it to an account.
+const ADD = `<div class="card">
+<p>On a Mac, in Terminal:</p><pre>curl -fsSL https://sparepool.dev/install.py | python3 - login</pre>
+<p>On Windows, in PowerShell:</p><pre>irm https://sparepool.dev/install.py | py - login</pre>
+<p>Your browser then asks you to press <strong>Allow</strong>.</p></div>`;
+
+// Existing accounts carry on; nobody new gets one (the coordinator is --closed).
+const CLOSED = `<h1>No new accounts for now</h1>
+<p>You do not need one: your machines can keep a pool themselves, and nothing passes through us.</p>
+<p class="actions"><a class="button" href="/#start">Set up your first Mac</a></p>`;
 
 // What a machine is doing, in a few words.
 function doing(m, now = Date.now() / 1000) {
@@ -304,7 +308,8 @@ async function route(request, env, fetcher) {
     const github = env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET
       ? `<p><a class="button" href="/auth/github?next=${encodeURIComponent(next)}">Sign in with GitHub</a></p><p class="or">or</p>` : "";
     return page("Sign in", `<h1>Sign in to sparepool</h1>
-<p class="quiet">Then your machines are one step away. No password: we email you a code${github ? ", or you use GitHub" : ""}.</p>
+<p class="quiet">For existing accounts. <a href="/#start">New here? You do not need one.</a></p>
+<p class="quiet">No password: we email you a code${github ? ", or you use GitHub" : ""}.</p>
 ${github}<form method="post" action="/signin/email" class="card">
 <input type="hidden" name="next" value="${esc(next)}">
 <label for="email">Email</label><input id="email" type="email" name="email" autocomplete="email" required>
@@ -460,6 +465,7 @@ ${ADD}
 
   if (path === "/connect/allow" && request.method === "POST") {
     const r = await coordinator(env, "/site/allow", { code: field("code"), account: who.a, label: who.l }, fetcher);
+    if (r.status === 403) return page("No new accounts", CLOSED, who, 403);
     if (r.status !== 200 || typeof r.json.name !== "string") return problem(r.json.error || "The coordinator did not answer.", who, r.status === 400 ? 400 : 502);
     const { port, proof } = r.json;
     if (port !== undefined) {
@@ -491,8 +497,7 @@ ${ADD}
 sparepool run "npm test"    # any command</pre>
 <p class="quiet">To see runs, pause a machine or set when it lends, type <code>sparepool ui</code> there.</p></div>
 <p class="actions"><a class="button" href="/connect">Add a machine</a></p>`
-      : `<h1>Add your first machine</h1><p>It lends the room you are not using, and runs your tests and builds.</p>${ADD}
-<p class="quiet">Is sparepool on it already? Run <code>sparepool login</code> there.</p>`, who);
+      : CLOSED, who);
   }
 
   if (path === "/machines/send" && request.method === "GET") {
