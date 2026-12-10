@@ -1336,13 +1336,17 @@ body{background:#111;color:#ddd}code{background:#222}}a{color:inherit}</style></
 <p>This is a sparepool coordinator. It hands work to the machines in each group: your own Macs and
 Windows PCs, run in their spare capacity and handed back the moment their owner needs them. Groups never
 see each other.</p>
-<p>Start a group of your own machines:</p>
-<p><code>curl -fsSL https://raw.githubusercontent.com/OptiFlume/sparepool/main/install.py | python3 -</code><br>
-then <code>sparepool create our-macs --at &lt;this address&gt;</code></p>
+%s
 <p><a href="https://github.com/OptiFlume/sparepool">sparepool on GitHub</a> (open source, Apache 2.0).
 Made by <a href="https://optiflume.ai/?utm_source=sparepool&amp;utm_medium=coordinator">OptiFlume</a>.</p>
 </body></html>
 """
+RUN_YOUR_OWN = "https://github.com/OptiFlume/sparepool#run-your-own-scheduler"
+CLOSED = "this coordinator takes no new groups; keep one on a machine of your own instead: " + RUN_YOUR_OWN
+CLOSED_PAGE = PAGE % ('<p>This one takes no new groups. <a href="%s">Keep one on a machine of your own</a>.</p>' % RUN_YOUR_OWN)
+PAGE = PAGE % """<p>Start a group of your own machines:</p>
+<p><code>curl -fsSL https://raw.githubusercontent.com/OptiFlume/sparepool/main/install.py | python3 -</code><br>
+then <code>sparepool create our-macs --at &lt;this address&gt;</code></p>"""
 
 
 class Hosted:
@@ -1350,7 +1354,9 @@ class Hosted:
 
     def __init__(self, groups_per_hour=3, requests_per_s=20.0, burst=200, pack_mb=500, behind_proxy=False,
                  results_mb=2048, site_token=None, connect_url="https://sparepool.dev/connect", connects_per_hour=20,
-                 codes_per_email=5, codes_per_address=20, guesses_per_address=60, lookups_per_account=60):
+                 codes_per_email=5, codes_per_address=20, guesses_per_address=60, lookups_per_account=60,
+                 closed=False):
+        self.closed = closed                        # no new groups: those it has carry on, and may add machines
         # The website's own key: it may ask who waits with a code, allow a machine for the person signed in
         # there, and list that person's machines. It never sees a machine's key. None: no website.
         self.site_token = site_token
@@ -1618,7 +1624,8 @@ class Door:
         if self.hosted and path.startswith("/site/"):
             return await self._site(method, path, headers, length, reader, writer, keep)
         if self.hosted and method == "GET" and path == "/" and not length:
-            await self._reply(writer, 200, PAGE.encode(), keep, content_type="text/html; charset=utf-8")
+            page = CLOSED_PAGE if self.hosted.closed else PAGE
+            await self._reply(writer, 200, page.encode(), keep, content_type="text/html; charset=utf-8")
             return True
         key, refused = self._who(method, path, headers)
         if refused:
@@ -1822,6 +1829,8 @@ class Door:
                 else:
                     found = self.store.connect_lookup(body.get("code"), self.store._account(body.get("account")))
                     answer = found or (404, "no machine is waiting with that code; it may have expired")
+            elif path == "/site/allow" and self.hosted.closed and not self.store.account_group(body.get("account")):
+                answer = (403, CLOSED)
             elif path == "/site/allow":
                 answer = self.store.connect_allow(body.get("code"), body.get("account"), body.get("label"))
             elif path == "/site/machines":
@@ -1847,6 +1856,9 @@ class Door:
             await self._reply(writer, 413, {"error": "request too large"}, keep=False)
             return False
         body = await reader.readexactly(length) if length else b""
+        if self.hosted.closed:
+            await self._reply(writer, 403, {"error": CLOSED}, keep)
+            return True
         address = self._address(writer, headers)
         if not self.hosted.may_make_group(address, time.time()):
             await self._reply(writer, 429, {"error": "too many new groups from this address; try in an hour"}, keep)

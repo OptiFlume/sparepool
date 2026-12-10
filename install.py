@@ -10,8 +10,8 @@ On Windows, in PowerShell (Python 3.9 or later from python.org):
 
 It puts the code in a folder of this user's (~/.local/share/sparepool on a Mac,
 %LOCALAPPDATA%\\sparepool on Windows), a `sparepool` command beside it, and that
-command's folder on this user's PATH. On a machine in no pool yet, run in a terminal, it then signs you
-in (`sparepool login`). Run it again to update; a machine that already starts sparepool at login is moved
+command's folder on this user's PATH. On a machine in no pool yet, run in a terminal, it then starts one
+(`sparepool start`). Run it again to update; a machine that already starts sparepool at login is moved
 onto the new code and restarted.
 
 SPAREPOOL_REF=v0.2.0 picks a release or branch (default: the latest release).
@@ -198,11 +198,11 @@ def saved_pool():
 
 def then_run(asked, pool, in_a_terminal):
     """The sparepool command to run once installed: the one asked for; otherwise, on a machine in no pool
-    with a person watching, sign in."""
+    with a person watching, start one or join one."""
     if asked:
         return asked
     if pool is None and in_a_terminal:
-        return ["login"]
+        return ["start"]
     return None
 
 
@@ -317,10 +317,9 @@ def main():
             return 1                                          # the command has said what it did
     if pool:
         print("This machine is already connected to %s: nothing more to do.\n"
-              "To connect it to another account instead: %s login --replace" % (pool, typed))
+              "To leave that pool for another: %s start --replace" % (pool, typed))
     else:
-        print("Next: %s login (sign in on sparepool.dev), or %s join CODE with a code you were given."
-              % (typed, typed))
+        print("Next: %s start (a pool of your own, or join one with a code)." % typed)
 
 
 if __name__ == "__main__":

@@ -36,7 +36,7 @@ class Installer(unittest.TestCase):
     def test_install_then_update(self):
         said = self.install()
         self.assertIn("Installed sparepool ", said)
-        self.assertIn("login (sign in on sparepool.dev)", said)
+        self.assertIn("start (a pool of your own", said)
         run = subprocess.run(self.command() + ["--version"], env=self.env, capture_output=True, text=True,
                              cwd=self.home)
         self.assertTrue(run.stdout.startswith("sparepool "), run.stdout + run.stderr)
@@ -49,10 +49,10 @@ class Installer(unittest.TestCase):
         """A PATH the installer changes reaches only new windows, so the hint names the command in full."""
         said = self.install()
         full = '& "%s"' % self.command()[0] if sys.platform == "win32" else "~/.local/bin/sparepool"
-        self.assertIn("Next: %s login" % full, said)
+        self.assertIn("Next: %s start" % full, said)
         bin_dir = os.path.dirname(self.command()[0])
         said = self.install(PATH=bin_dir + os.pathsep + self.env.get("PATH", ""))
-        self.assertIn("Next: sparepool login", said)
+        self.assertIn("Next: sparepool start", said)
 
     def test_a_machine_with_a_pool_is_told_it_was_not_signed_in(self):
         os.makedirs(self.env["SPAREPOOL_HOME"])
@@ -60,14 +60,14 @@ class Installer(unittest.TestCase):
             f.write('{"scheduler": "https://old.example:7878"}')
         said = self.install(SPAREPOOL_NO_LOGIN="1")
         self.assertIn("already connected to https://old.example:7878", said)
-        self.assertIn("login --replace", said)
+        self.assertIn("start --replace", said)
         self.assertNotIn("Next:", said)
 
     def test_what_runs_after_installing(self):
         sys.path.insert(0, ROOT)
         self.addCleanup(sys.path.remove, ROOT)
         import install
-        self.assertEqual(install.then_run([], None, True), ["login"])      # new machine, a person: sign in
+        self.assertEqual(install.then_run([], None, True), ["start"])      # new machine, a person: a pool
         self.assertEqual(install.then_run([], None, False), None)          # a script: install only
         self.assertEqual(install.then_run([], "https://x", True), None)    # never leaves a pool by itself
         self.assertEqual(install.then_run(["join", "c"], "https://x", False), ["join", "c"])

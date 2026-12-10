@@ -244,6 +244,26 @@ class EmailCodes(Connect):
             self.refused(lambda: self.site.call("/site/email-code", {"email": bad, "address": "1.2.3.4"}), 400)
 
 
+class Closed(Connect):
+    """A coordinator that takes no new groups: for an account it has, every test above still holds."""
+
+    def setUp(self):
+        super().setUp()
+        for account in ("email:you@example.com", "github:4242"):               # accounts from before it closed
+            self.pool.store.account_group(account, make=True)
+        self.pool.server.hosted.closed = True
+
+    def test_nobody_new_gets_a_group(self):
+        groups = len(self.pool.store._rows("select id from groups"))
+        wait = self.wait()
+        e = self.refused(lambda: self.allow(wait["code"], "email:new@example.com"), 403)
+        self.assertIn("no new groups", json.loads(e.read())["error"])
+        self.refused(lambda: self.machine.create_group("ours"), 403)
+        self.assertEqual(len(self.pool.store._rows("select id from groups")), groups)
+        self.assertIsNone(self.pool.store.account_group("email:new@example.com"))
+        self.assertEqual(self.allow(wait["code"])["name"], "air")              # refusing one spends no code
+
+
 class NoWebsite(unittest.TestCase):
     def test_a_coordinator_without_a_website_has_no_site_paths(self):
         pool = Pool(hosted=Hosted())

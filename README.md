@@ -32,23 +32,32 @@ else.
 
 ## Get started
 
-**1. Add a machine.** On a Mac, [download sparepool](https://sparepool.dev/sparepool.pkg)
+**1. Set up your first Mac**, one that is usually on. It keeps the pool: the
+queue, and the files your runs need. [Download sparepool](https://sparepool.dev/sparepool.pkg)
 and open it, or paste this into Terminal:
 
 ```sh
 curl -fsSL https://sparepool.dev/install.py | python3 -
 ```
 
-On Windows, in PowerShell, with Python from python.org:
+Press Return when it asks for a join code: this is the first.
+
+**2. Add your other machines.** On the first Mac, make a code for each one. It
+goes on your clipboard:
+
+```sh
+sparepool invite kitchen-air
+```
+
+On the other machine, install sparepool the same way and paste the code when it
+asks. On Windows, in PowerShell, with Python from python.org:
 
 ```powershell
 irm https://sparepool.dev/install.py | py -
 ```
 
-**2. Press Allow.** Your browser opens: sign in, and the machine is yours. Do
-the same on every machine you own. Your first one can send work; the others only
-run it, until you say otherwise at
-[sparepool.dev/machines](https://sparepool.dev/machines).
+Send a code as you would a password. An invited machine only runs work; add
+`--send` to let it send work too.
 
 **3. Run something**, in a project folder:
 
@@ -59,7 +68,7 @@ sparepool run "npm test"        # any command
 
 Each run gets a fresh Linux VM on one of your machines, with your project's
 git-tracked files in it, and the VM is deleted when it ends. A machine needs
-`sparepool sandbox`, once (signing in offers it): a Mac with Apple silicon, or
+`sparepool sandbox`, once (setting up offers it): a Mac with Apple silicon, or
 a Windows PC with an Intel or AMD processor.
 
 **That is all.** The rest, when you want it:
@@ -74,36 +83,21 @@ a Windows PC with an Intel or AMD processor.
 
 Paste the install line again to update.
 
-### Over SSH, or with no browser
+### Machines on different networks
 
-`sparepool login --no-browser` shows a code to type at
-[sparepool.dev/connect](https://sparepool.dev/connect) instead.
-
-### Without an account
-
-One machine makes a group; it then holds the group's owner key in
-`~/.sparepool/key`, and whoever holds that key owns the group.
+Your machines find the first Mac by its name on your home network. To add one
+somewhere else, put both on a private network such as Tailscale or WireGuard,
+and make the code with the first Mac's address there:
 
 ```sh
-sparepool create our-macs
-sparepool invite wifes-air          # its join code goes on your clipboard
+sparepool invite office-pc --url https://100.64.0.7:7878
 ```
 
-A join code holds that machine's key, so it goes on your clipboard and into a
-file only you can read (`~/.sparepool/invites/NAME.txt`), never onto the screen.
-Send it to that machine like a password, and there:
+### Want us to manage your tests?
 
-```sh
-curl -fsSL https://sparepool.dev/install.py | python3 - join CODE --lend
-```
-
-Without `--lend` the machine only **watches**: it reports what it could lend
-and runs nothing until its owner runs `sparepool lend`.
-
-Accounts and groups meet at `pool.sparepool.dev`, the coordinator OptiFlume runs
-at no cost. It runs on one Mac, so it can be down for a while; your machines
-wait and carry on when it is back. A project sent there can be at most 95 MB.
-To use another coordinator, add `--at https://...`.
+We can look after your test suite while you focus on other things.
+[Get in touch](https://github.com/OptiFlume/sparepool/issues/new). To keep a pool for a whole team, see
+[running a coordinator](deploy/README.md).
 
 ## Status
 
@@ -233,9 +227,8 @@ A piece is a command that runs on other machines, so a key that may give the
 pool work is trusted with every machine in it. Only the scheduler's owner
 holds one by default (`~/.sparepool/token`, or `~/.sparepool/key` for the
 machine that made a hosted group); `sparepool invite NAME --send` makes
-another, for your own laptop. With an account (`sparepool login`), your first
-machine gets a `send` key and every later one a `lend` key; the website switches
-one machine between the two. A lend key also speaks only for the
+another, for your own laptop. With an account (`sparepool login`), the
+website switches a machine between the two. A lend key also speaks only for the
 machine it was made for: it cannot keep, end or report another machine's
 pieces. A stolen lend key gets one machine's share of work and nothing more.
 The rule is `key_may` in `policy.py`.

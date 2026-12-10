@@ -127,8 +127,8 @@ class Commands(unittest.TestCase):
         self.assertIn("Say when it lends", str(refused.exception))
         self.assertIn("only while nobody is using it", self.say("schedule"))
 
-    def test_sparepool_alone_on_a_new_machine_says_to_sign_in(self):
-        self.assertIn("sparepool login", self.say())
+    def test_sparepool_alone_on_a_new_machine_says_to_start(self):
+        self.assertIn("sparepool start", self.say())
 
     def test_sparepool_alone_on_a_paused_machine(self):
         pool = Pool()
