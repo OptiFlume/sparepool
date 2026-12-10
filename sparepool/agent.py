@@ -390,7 +390,7 @@ class Agent:
         """What this machine's owner allows as of now: the part of its offer that is about where work runs."""
         allowed = policy.strangers_offer()
         allowed["direct"] = bool(policy.settings["allow_direct"])
-        if vms and time.time() >= self._no_vms_until:
+        if vms:
             allowed.update(self.vms.offer(policy.settings["vm_slots"], mine, booting,
                                           isolate=bool(policy.settings["only_vm"]),
                                           macos=bool(policy.settings["vm_macos"])))
@@ -421,7 +421,7 @@ class Agent:
         # A macOS VM counts against Apple's limit once it runs; until then (cloning, waiting) it is held here.
         booting = sum(1 for p in self.pieces if p.is_vm() and not p.box.vm_pid() and p.guest() == "darwin")
         booting += sum(1 for i in self.parked if i.get("vm") and vm.guest_of(i, self.vms) == "darwin")
-        offer.update(self._rules(True, mine, booting))
+        offer.update(self._rules(time.time() >= self._no_vms_until, mine, booting))
         got = False
         while len(self.pieces) < self.max_pieces:
             try:

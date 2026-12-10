@@ -323,6 +323,13 @@ class ChangedTheirMind(RealRule):
             self.assertEqual((self.started, agent.parked), ([], []))
             self.assertEqual(self.told, [("0123abcd-0", "cut_off", "this machine runs this work only in a sandbox")])
 
+    def test_a_vm_that_failed_to_start_sends_no_waiting_piece_away(self):
+        boxed = dict(self.DIRECT, vm='{"image": "ghcr.io/x/y"}')
+        agent = self.parked(boxed, "fetching")
+        agent.workspaces.state, agent.parked, agent._no_vms_until = lambda p: "ready", [boxed], time.time() + 600
+        agent._start_parked(ScriptedMeter().read(), [], True)
+        self.assertEqual((self.started, self.told), (["touch owned"], []))
+
     def test_while_it_is_fetched_nothing_is_decided(self):
         agent = self.parked(self.DIRECT, "fetching")
         self.assertEqual((self.started, self.told, len(agent.parked)), ([], [], 1))
@@ -443,7 +450,7 @@ class OwnersVM(unittest.TestCase):
             self.assertTrue(vm.is_remote(image), image)
 
 
-class Waiting(unittest.TestCase):
+class Waiting(RealRule):
     """A run that waits says what for."""
     PIECE = {"state": "waiting", "vm": '{"image": "ghcr.io/x/ubuntu", "guest": "linux"}', "os": "darwin",
              "need_gb": 2, "need_cores": 2}
@@ -471,6 +478,10 @@ class Waiting(unittest.TestCase):
 
     def test_for_a_system_or_an_owner_away(self):
         self.assertIn("no Windows PC", self.why(self.ROOM, pieces=[dict(self.PIECE, vm=None, direct=1, os="win32")]))
+        agents = [{"name": n, "offer": dict(self.ROOM, direct=d), "machine": {"os": o}, "seen": 100}
+                  for n, o, d in (("pc", "win32", False), ("mac", "darwin", True))]
+        self.assertIn("no Windows PC here allows work outside a sandbox", sandbox.why_waiting(
+            [dict(self.PIECE, vm=None, direct=1, os="win32")], {"agents": agents, "now": 110}))
         fast = [dict(self.PIECE, full_speed=1)]
         self.assertIn("nobody is using", self.why(self.ROOM, pieces=fast))
         self.assertEqual(self.why(dict(self.ROOM, away=True), pieces=fast), "")

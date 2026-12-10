@@ -74,6 +74,8 @@ def ready_name():
 # --- why a run waits -----------------------------------------------------------
 
 SYSTEMS = {"darwin": "Mac", "win32": "Windows PC", "linux": "Linux machine"}
+NOT_DIRECTLY = ("Waiting: no machine here allows work outside a sandbox. Its owner can, with "
+                "`sparepool config allow_direct=1`.")
 HERE_S = 300                     # a machine that asked for work this recently is here
 
 
@@ -92,8 +94,7 @@ def why_waiting(pieces, status):
         return "Waiting: no machine here has a sandbox ready. On a Mac that lends, run `sparepool sandbox`."
     allowing = [a for a in here if a["offer"].get("direct")]
     if len(boxed) < len(waiting) and not allowing:
-        return ("Waiting: no machine here allows work outside a sandbox. Its owner can, with "
-                "`sparepool config allow_direct=1`.")
+        return NOT_DIRECTLY
     if any(policy.suits(p, a["offer"], a.get("machine") or {}) for p in waiting for a in here):
         return ""
     p = waiting[0]
@@ -104,6 +105,8 @@ def why_waiting(pieces, status):
                 "`sparepool config vm_local=1`." % image)
     if p.get("os") and not any((a.get("machine") or {}).get("os") == p["os"] for a in here):
         return "Waiting: no %s is lending right now." % SYSTEMS.get(p["os"], p["os"])
+    if p.get("os") and not p.get("vm") and not any((a.get("machine") or {}).get("os") == p["os"] for a in allowing):
+        return NOT_DIRECTLY.replace("machine", SYSTEMS.get(p["os"], "machine"))
     if any(a["offer"]["gb"] >= p["need_gb"] and a["offer"]["cores"] >= p["need_cores"]
            for a in (able if p.get("vm") else allowing)):
         if p.get("vm") and all(a["offer"]["vm_slots"] < 1 for a in able):

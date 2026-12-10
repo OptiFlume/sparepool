@@ -494,7 +494,8 @@ class WhereItSendsYou(unittest.TestCase):
             self.assertFalse(signin.is_web_page(bad), bad)
             for through in (cli._through_browser, cli._by_typed_code):
                 client = mock.Mock()
-                client.call.return_value = {"browser": True, "url": bad, "code": "ABCD-1234", "secret": "s"}
+                client.call.return_value = {"browser": True, "url": bad, "code": "ABCD-1234", "secret": "s",
+                                            "expires_in": 0}
                 with mock.patch("webbrowser.open") as opened, self.assertRaisesRegex(SystemExit, "Nothing was opened"):
                     through(client, "https://pool.example.com", mock.Mock(name_here="mac"))
                 opened.assert_not_called()
