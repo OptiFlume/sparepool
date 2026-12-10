@@ -10,13 +10,13 @@
 //   git rev-list -n1 vX.Y.Z
 //   git show vX.Y.Z:install.py | shasum -a 256
 export const INSTALLER = {
-  release: "v0.7.0",
-  url: "https://raw.githubusercontent.com/OptiFlume/sparepool/4d20abc95dac8436fba47890da4366c088852bfa/install.py",
+  release: "v0.8.0",
+  url: "https://raw.githubusercontent.com/OptiFlume/sparepool/de13fddf1df4d322b5a881b9ad8811fff314d029/install.py",
   sha256: "5d0281018da3b30af4fb8a8cb9b9ac5c471cdd46d087e679f9785530c1e0d0ff",
 };
 
 // The Mac package: the same installer as a download (packaging/mac), signed and notarized, attached to a release.
-export const MAC_PACKAGE = "https://github.com/OptiFlume/sparepool/releases/download/v0.7.0/sparepool.pkg";
+export const MAC_PACKAGE = "https://github.com/OptiFlume/sparepool/releases/download/v0.8.0/sparepool.pkg";
 
 const TEXT = {
   "Content-Type": "text/plain; charset=utf-8",
