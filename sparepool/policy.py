@@ -267,10 +267,10 @@ def not_now(reading, clock=None):
     if when == "any time":
         return ""
     if when == "away":
-        return "" if owner_is_away(reading) else "in use: it lends only while nobody is using it"
+        return "" if owner_is_away(reading) else "someone is using it"
     if inside_hours(when, now_minutes() if clock is None else clock):
         return ""
-    return "outside its hours: it lends from %s to %s" % tuple(say_clock(t) for t in _hours(when))
+    return "outside its hours, %s to %s" % tuple(say_clock(t) for t in _hours(when))
 
 
 def say_now(mode, when, clock=None):

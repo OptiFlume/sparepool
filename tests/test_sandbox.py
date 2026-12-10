@@ -249,5 +249,25 @@ class TheOwnersOwnVms(RealRule):
         self.assertEqual(self.pool.client.job(job)["pieces"][0]["cut_offs"], 1)
 
 
+class Waiting(unittest.TestCase):
+    """A run that waits says what for."""
+    PIECE = {"state": "waiting", "vm": {"image": "x"}, "need_gb": 2, "need_cores": 2}
+
+    def why(self, *offers, pieces=None):
+        agents = [{"name": "mac-%d" % n, "offer": o, "seen": 100} for n, o in enumerate(offers)]
+        return sandbox.why_waiting(pieces or [self.PIECE], {"agents": agents, "now": 110})
+
+    def test_for_room(self):
+        self.assertEqual(self.why({"gb": 0, "cores": 1, "vm_slots": 2}, {"gb": 1.5, "cores": 4, "vm_slots": 2}),
+                         "Waiting for room: it needs 2 GB and 2 cores. mac-1, the roomiest machine here, has 1.5 GB "
+                         "and 4 cores to spare right now.")
+        self.assertEqual(self.why({"gb": 3, "cores": 4, "vm_slots": 2}), "")
+
+    def test_for_a_machine_or_a_sandbox_or_leave(self):
+        self.assertIn("no machine is lending", self.why({"gb": 9, "cores": 9, "vm_slots": 2, "held": "paused"}))
+        self.assertIn("sparepool sandbox", self.why({"gb": 9, "cores": 9}))
+        self.assertIn("allow_direct", self.why({"gb": 9, "cores": 9, "vm_slots": 2}, pieces=[dict(self.PIECE, vm=None)]))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -69,7 +69,7 @@ class Lending(unittest.TestCase):
             agent.step()
         self.assertEqual(self.state(job), "waiting")
         said = self.pool.client.status()["agents"][0]["offer"]["held"]
-        self.assertEqual(said, "outside its hours: it lends from 10 pm to 7 am")
+        self.assertEqual(said, "outside its hours, 10 pm to 7 am")
         with at(23):                                        # its hours began: it asks at once
             agent.step()
         self.assertEqual(self.state(job), "running")

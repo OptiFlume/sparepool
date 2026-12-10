@@ -93,5 +93,8 @@ def why_waiting(pieces, status):
     for p in waiting:
         if any(o["gb"] >= p["need_gb"] and o["cores"] >= p["need_cores"] for o in (able if p.get("vm") else allowing)):
             return ""
-    return "Waiting for room: it needs %g GB and %d cores, and no machine has that to spare right now." % (
-        waiting[0]["need_gb"], waiting[0]["need_cores"])
+    need = "Waiting for room: it needs %g GB and %d cores. " % (waiting[0]["need_gb"], waiting[0]["need_cores"])
+    most = max((a for a in status["agents"] if a.get("offer") in (able if boxed else allowing)),
+               key=lambda a: (a["offer"]["gb"], a["offer"]["cores"]))
+    return need + "%s, the roomiest machine here, has %g GB and %d cores to spare right now." % (
+        most["name"], most["offer"]["gb"], most["offer"]["cores"])

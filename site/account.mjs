@@ -172,7 +172,7 @@ h2 { font-size: 1.05rem; margin: 1.4rem 0 .5rem; }
 .card > h2:first-child { margin-top: 0; }
 pre { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: .82rem; background: var(--bg); border: 1px solid var(--line);
   border-radius: 10px; padding: .7rem .9rem; margin: 0 0 1rem; white-space: pre-wrap; overflow-wrap: anywhere; }
-td button { padding: .3rem .9rem; font-size: .85rem; }
+td button { padding: .3rem .9rem; font-size: .85rem; white-space: nowrap; }
 .signout { margin-top: 2.5rem; }
 .signout button { padding: .2rem .8rem; font-size: .85rem; margin-left: .4rem; }
 a { color: var(--sky); }

@@ -694,7 +694,7 @@ def _wait(client, job, every_s=2.0, say_every_s=30.0):
             return state, time.time() - began
         if time.time() - said >= say_every_s:
             said = time.time()
-            print("  %4d s: %s" % (said - began, _counts(state)), flush=True)
+            print("  %4d s: %s" % (said - began, _why_waiting(client, state) or _counts(state)), flush=True)
         time.sleep(every_s)
 
 
@@ -880,12 +880,17 @@ def _sandbox_piece(piece):
     piece.update(vm=vm_need, os="darwin", need_gb=gb, need_cores=cores)
 
 
+def _why_waiting(client, state, job=None):
+    """sandbox.why_waiting for a job, or "" if the scheduler cannot be asked: it is only a hint."""
+    try:
+        return sandbox.why_waiting((state or client.job(job))["pieces"], client.status())
+    except OSError:
+        return ""
+
+
 def _say_waiting(client, job):
     """If nothing here can run the job yet, say so on stderr, where it is in nobody's way."""
-    try:
-        why = sandbox.why_waiting(client.job(job)["pieces"], client.status())
-    except OSError:
-        return                                     # only a hint: the job is in either way
+    why = _why_waiting(client, None, job)
     if why:
         print(why, file=sys.stderr, flush=True)
 
