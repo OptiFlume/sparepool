@@ -5,7 +5,7 @@ import tempfile
 import time
 import unittest
 
-from sparepool import cli, policy, sandbox, vm
+from sparepool import cli, policy, sandbox, ship, vm
 from sparepool.agent import Agent
 from sparepool.scheduler import Store
 
@@ -175,7 +175,7 @@ class TheReviewsFindings(unittest.TestCase):
         folder = os.path.join(tempfile.mkdtemp(), "piece")
         os.makedirs(folder)
         with tarfile.open(packed) as tar:
-            skipped = cli._extract(tar, folder)
+            skipped = ship.extract_results(tar, folder)
         self.assertEqual(skipped, 3)                                        # ../, an absolute path and a link
         self.assertEqual(os.listdir(folder), ["ok"])
         self.assertFalse(os.path.exists(os.path.join(os.path.dirname(folder), "escape.txt")))
@@ -330,9 +330,9 @@ class TheThirdReviewsFindings(unittest.TestCase):
             def __init__(self, info, spec, work, out, agent, background=True, log_to=None):
                 captured["spec"] = vm.driver_spec(spec, "c", info["cmd"], work, out, "", background)
 
-        real = vm.make_box
-        self.addCleanup(setattr, vm, "make_box", real)
-        vm.make_box = lambda base: FakeBox
+        real = vm.make_box, vm.here
+        self.addCleanup(lambda: vars(vm).update(make_box=real[0], here=real[1]))
+        vm.make_box, vm.here = lambda base: FakeBox, lambda: vm        # a Mac's, on Windows too
         info = {"id": "1a2b3c4d-0", "cmd": "true", "need_gb": 2, "need_cores": 1, "isolate": True,
                 "linux_only": True, "vm": json.dumps({"image": "ghcr.io/cirruslabs/ubuntu:latest", "work": "/x"})}
         p = runner.Piece(info, agent="m")
@@ -504,9 +504,9 @@ class TheFourthReviewsFindings(unittest.TestCase):
             def __init__(self, info, spec, **kw):
                 captured.update(spec)
 
-        real = vm.make_box
-        self.addCleanup(setattr, vm, "make_box", real)
-        vm.make_box = lambda base: FakeBox
+        real = vm.make_box, vm.here
+        self.addCleanup(lambda: vars(vm).update(make_box=real[0], here=real[1]))
+        vm.make_box, vm.here = lambda base: FakeBox, lambda: vm        # a Mac's, on Windows too
         info = {"id": "1a2b3c4d-0", "cmd": "true", "need_gb": 1, "need_cores": 1,
                 "vm": json.dumps({"image": "i", "cpu": 64, "memory_gb": 64})}
         p = runner.Piece(info, agent="m")
@@ -525,7 +525,7 @@ class TheFourthReviewsFindings(unittest.TestCase):
             tar.addfile(t, io.BytesIO(data))
         packed.seek(0)
         with tarfile.open(fileobj=packed) as tar, self.assertRaises(OSError):
-            cli._extract(tar, tempfile.mkdtemp(), limit=1 << 20)
+            ship.extract_results(tar, tempfile.mkdtemp(), limit=1 << 20)
 
 
 class PacksStayInTheirFolder(unittest.TestCase):
@@ -534,7 +534,6 @@ class PacksStayInTheirFolder(unittest.TestCase):
     def unpack(self, *entries):
         import io
         import tarfile
-        from sparepool import ship
         packed = tempfile.NamedTemporaryFile(suffix=".tar", delete=False).name
         with tarfile.open(packed, "w") as tar:
             for name, kind, link in entries:

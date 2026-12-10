@@ -57,9 +57,10 @@ sparepool test                  # this project's tests (pytest)
 sparepool run "npm test"        # any command
 ```
 
-Each run gets a fresh Linux VM on one of your Macs, with your project's
-git-tracked files in it, and the VM is deleted when it ends. A Mac needs Apple
-silicon and `sparepool sandbox`, once (signing in offers it).
+Each run gets a fresh Linux VM on one of your machines, with your project's
+git-tracked files in it, and the VM is deleted when it ends. A machine needs
+`sparepool sandbox`, once (signing in offers it): a Mac with Apple silicon, or
+a Windows PC with an Intel or AMD processor.
 
 **That is all.** The rest, when you want it:
 
@@ -295,8 +296,9 @@ python3 -m sparepool submit --direct --cmd "..."       # on the machine itself, 
 
 - `--os`: the system a piece must run on. Left out, or `linux` or `any`: a
   Linux sandbox. `darwin`: a macOS one (about 33 GB the first time, and at
-  most two at once on a Mac). `win32`: a Windows PC, which has no sandbox yet,
-  so its owner must allow direct work. `here`: this machine's system.
+  most two at once on a Mac). `win32`: Windows itself, which no sandbox runs, so
+  it needs `--direct` and an owner who allows that. `here`: this machine's
+  system.
 - `--direct`: no sandbox. It goes only to machines whose owner ran
   `sparepool config allow_direct=1`, because it can read their files.
 - `--full-speed`: for work whose result depends on speed, such as tests with
@@ -337,6 +339,23 @@ sparepool submit --vm ghcr.io/cirruslabs/macos-sequoia-base:latest --ship --cwd 
   works for every piece, VM or not: `--results DIR` with `--wait`, or
   `sparepool results JOB` later. Each Mac sends at most `results_mb` (200 MB)
   per piece; the scheduler keeps results for a week.
+
+### On a Windows PC
+
+`sparepool sandbox` gets a PC ready: it installs [QEMU](https://www.qemu.org)
+with winget, fetches Ubuntu's own cloud image (about 600 MB) and puts pytest in
+it. Windows's hypervisor must be on; the command says how if it is not.
+
+- **What it runs:** the usual Linux sandbox, so a PC takes the same work as a
+  Mac. Its Linux is x86-64 and a Mac's is arm64. `--vm` images and macOS go to
+  Macs: Apple's licence allows macOS on Apple's own computers only.
+- **What it can reach:** the internet, the PC's network and programs listening
+  on the PC, even those that answer only to the PC itself, but not the PC's
+  files. A PC therefore takes no strangers' work.
+
+To make a PC **act as a Mac**, run `sparepool config act_as_mac=1` on it. What
+you send from it then runs on macOS, on one of your Macs, unless you add
+`--os any`. You need a Mac in your pool that lends.
 
 ## Lending to strangers
 
@@ -383,6 +402,7 @@ Each file is one part, and each part can be replaced without touching the rest.
 | --- | --- | --- |
 | `sparepool/policy.py` | **The rules**: what counts as spare, what to offer, which piece goes where, when to give room back. Numbers and the give-back rule are settings | More rules; later, a forecast per Mac |
 | `sparepool/sandbox.py` | Which sandbox a run gets, what a test suite needs inside it, and why a waiting run waits | Another kind of sandbox |
+| `sparepool/vm.py`, `sparepool/qemu.py` | The sandbox itself: a Tart VM on a Mac, a QEMU one on a Windows PC | |
 | `sparepool/hosts/` | **One file per system**: `mac.py` and `windows.py` read memory, processors, the owner's last key press, power and heat, and hold a piece (a process group on macOS, a Job Object on Windows) | `linux.py` |
 | `sparepool/capacity.py`, `sparepool/runner.py` | The same on every system: a reading, and one piece held, watched, frozen and ended | A stronger box (another user, a virtual machine), for work you did not write |
 | `sparepool/scheduler.py` | Groups, jobs, pieces, leases and keys in one SQLite file written ahead to a log (WAL), each group's waiting pieces also in memory by shape, behind a small HTTPS door that checks each key and keeps each group within its limits | Several schedulers, each owning a slice; other stores |
@@ -523,9 +543,9 @@ runs `sparepool selftest` and the whole suite on macOS and on Windows.
 - **Proof on a Windows PC in use.** `sparepool selftest` passes on GitHub's
   Windows machines on every pull request, but no Windows PC has yet lent while
   its owner worked on it.
-- **A sandbox on Windows.** Until there is one, a PC runs work as its user,
-  who must allow it. Also, a sandbox can still reach the home network it runs
-  on, except when lending to strangers.
+- **A sandbox cut off from the home network**, except when lending to strangers,
+  which only a Mac can. And one that runs Windows: until then, work that needs
+  Windows runs as the PC's user, who must allow it.
 - A machine that cannot set a project up still takes its pieces and fails them,
   where it should leave them for another machine.
 - Pieces ask for more memory than they use (1 GB asked, 0.14 GB typical in

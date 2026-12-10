@@ -15,6 +15,7 @@ import threading
 from . import ship
 
 READY = ".sparepool-ready"
+PACK = "pack.tar.gz"
 
 
 def is_sha(name):
@@ -23,8 +24,12 @@ def is_sha(name):
 
 
 class Workspaces:
-    def __init__(self, home, client, keep=5):
-        self.root = os.path.join(home, "work")
+    """`unpack=False` keeps each project as the pack itself, for a Windows PC's sandbox to unpack (qemu.py): a file
+    its sender named is then never made on the PC."""
+
+    def __init__(self, home, client, keep=5, unpack=True):
+        self.home, self.unpack = home, unpack
+        self.root = os.path.join(home, "work" if unpack else "packs")
         self.cache = os.path.join(home, "cache")      # survives from pack to pack: setups keep heavy things here
         self.client, self.keep = client, keep
         self._busy = {}                               # sha -> "fetching" or ("broken", why)
@@ -38,6 +43,10 @@ class Workspaces:
     def env(self):
         """Extra environment for setups and pieces that run in a workspace."""
         return {"SPAREPOOL_CACHE": self.cache}
+
+    def packed(self):
+        """Another place for the same scheduler's projects, which keeps them packed."""
+        return Workspaces(self.home, self.client, self.keep, unpack=False)
 
     def state(self, sha):
         """"missing", "fetching", "fetched" (unpacked, setup not done), "ready", or ("broken", why)."""
@@ -67,8 +76,11 @@ class Workspaces:
             if ship.sha256_of(tar_path) != sha:
                 raise ValueError("the pack that arrived is not the one that was sent")
             folder = tempfile.mkdtemp(dir=self.root)
-            with tarfile.open(tar_path) as tar:
-                ship.safe_extract(tar, folder)
+            if self.unpack:
+                with tarfile.open(tar_path) as tar:
+                    ship.safe_extract(tar, folder)
+            else:
+                os.replace(tar_path, os.path.join(folder, PACK))
             os.rename(folder, self.path(sha))
             self._prune(keep=sha)
             with self._lock:

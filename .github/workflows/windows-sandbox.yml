@@ -1,0 +1,39 @@
+name: Windows sandbox
+
+# A real Linux VM on a real Windows machine, for changes to what runs it.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/windows-sandbox.yml
+      - sparepool/agent.py
+      - sparepool/cli.py
+      - sparepool/hosts/windows.py
+      - sparepool/policy.py
+      - sparepool/qemu.py
+      - sparepool/runner.py
+      - sparepool/sandbox.py
+      - sparepool/ship.py
+      - sparepool/vm.py
+      - sparepool/workspace.py
+      - tests/windows_sandbox.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-sandbox-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  sandbox:
+    name: Windows sandbox
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m sparepool sandbox --yes
+      - run: python tests/windows_sandbox.py

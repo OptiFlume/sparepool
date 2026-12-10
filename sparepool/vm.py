@@ -71,7 +71,8 @@ def tart_home():
 
 def _run(args, timeout=60):
     try:
-        return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        return subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=timeout,
+                              creationflags=NO_WINDOW)
     except (OSError, subprocess.TimeoutExpired) as e:
         return subprocess.CompletedProcess(args, 1, "", str(e))
 
@@ -91,6 +92,7 @@ def is_remote(image):
     return is_registry_image(image)
 
 
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)     # on Windows, else a window opens for what is started
 SETUP_FAILED = 97                # the driver's exit code when the VM itself could not be made ready
 SPEC_KEYS = ("image", "cpu", "memory_gb", "guest", "insecure")   # all a job may say about its VM
 
@@ -118,6 +120,14 @@ def clone_name(agent, piece_id):
 def is_my_clone(name, agent):
     """Is this one of this agent's clones? Exactly: agent "mac" never sweeps "mac-mini"'s."""
     return re.fullmatch(re.escape(clone_name(agent, "")) + r"[0-9a-f]{8}-[0-9]+", name) is not None
+
+
+def here():
+    """What runs sandboxes on this machine: this module with Tart, or qemu.py on Windows."""
+    if sys.platform == "win32":
+        from . import qemu
+        return qemu
+    return sys.modules[__name__]
 
 
 # --- what this Mac has ------------------------------------------------------
