@@ -148,12 +148,14 @@ class Agent:
         self._note_minute(reading, usage)
 
         mode = self.mode()
-        if mode != self._last_mode:               # the owner's switch acts at once, whatever the pace was
-            self._last_mode, self._ask_wait, self._next_ask = mode, 0.0, 0.0
-        held = "watching" if mode == "watch" else "paused" if mode == "pause" else ""
+        held = "watching" if mode == "watch" else "paused" if mode == "pause" else policy.not_now(reading)
+        if (mode, held) != self._last_mode:       # the owner's switch, or schedule, acts at once
+            self._last_mode, self._ask_wait, self._next_ask = (mode, held), 0.0, 0.0
         if held:
             if self.pieces or self.parked:
-                self._hand_back("the owner %s" % ("paused lending" if mode == "pause" else "switched to watching"))
+                self._hand_back("the owner paused lending" if mode == "pause" else
+                                "the owner switched to watching" if mode == "watch" else
+                                "this machine's schedule stopped it lending")
                 self._next_ask = 0.0
             if time.time() < self._next_ask:
                 return reading, held
@@ -390,12 +392,13 @@ class Agent:
         booting = sum(1 for p in self.pieces if p.is_vm() and not p.box.vm_pid() and p.guest() == "darwin")
         booting += sum(1 for i in self.parked if i.get("vm") and vm.guest_of(i, self.vms) == "darwin")
         offer.update(policy.strangers_offer())
+        offer["direct"] = bool(policy.settings["allow_direct"])
         if time.time() >= self._no_vms_until:
             offer.update(self.vms.offer(policy.settings["vm_slots"], mine, booting,
                                         isolate=bool(policy.settings["only_vm"]),
                                         macos=bool(policy.settings["vm_macos"])))
-            if policy.settings["only_vm"]:
-                offer.pop("vm_images", None)      # the owner's own VMs are not for strangers, nor their names
+            if policy.settings["only_vm"] or not policy.settings["vm_local"]:
+                offer.pop("vm_images", None)      # the owner's own VMs, and their names, are theirs
         got = False
         while len(self.pieces) < self.max_pieces:
             try:
@@ -422,6 +425,17 @@ class Agent:
                 # The scheduler is not trusted to keep this Mac's rule: it is checked here again, and a
                 # scheduler that breaks it is not asked again for a while.
                 self._tell(info["id"], "cut_off", "this Mac runs others' work only in a VM it trusts")
+                self._next_ask = time.time() + self.ask_max_s
+                return
+            if info.get("vm") and not policy.settings["vm_local"] and not vm.is_remote(vm.spec_of(info).get("image", "")):
+                # A copy of the owner's own VM would hand over whatever is signed in or saved inside it.
+                self._tell(info["id"], "cut_off", "this machine does not lend its own VMs")
+                self._next_ask = time.time() + self.ask_max_s
+                return
+            if (not info.get("vm") or info.get("setup")) and not policy.may_run_directly(info, offer, self.machine):
+                # This machine's rule, so it is kept here too: an older scheduler does not know it. A setup
+                # command runs on the machine itself, whatever the piece it is for runs in.
+                self._tell(info["id"], "cut_off", "this machine runs this work only in a sandbox")
                 self._next_ask = time.time() + self.ask_max_s
                 return
             if info.get("bundle"):

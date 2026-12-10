@@ -26,7 +26,7 @@ for repo in https://github.com/you/service-a https://github.com/you/service-b; d
   name=$(basename "$repo")
   cmds+=(--cmd "$P cd \"\$(mktemp -d)\" && git clone -q --depth 1 $repo repo && cd repo && uvx pip-audit -r requirements.txt --no-deps --disable-pip --format json -o \"\$SPAREPOOL_OUT/$name.json\"")
 done
-sparepool submit --os darwin --name pip-audit --need-gb 1 "${cmds[@]}" --wait --results ./out
+sparepool submit --direct --os darwin --name pip-audit --need-gb 1 "${cmds[@]}" --wait --results ./out
 ```
 
 - Each lending machine needs `git` and [uv](https://docs.astral.sh/uv/)
@@ -43,7 +43,7 @@ sparepool submit --os darwin --name pip-audit --need-gb 1 "${cmds[@]}" --wait --
 
 ```sh
 P='export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH";'
-sparepool submit --os darwin --name npm-audit --need-gb 1 \
+sparepool submit --direct --os darwin --name npm-audit --need-gb 1 \
   --cmd "$P cd \"\$(mktemp -d)\" && git clone -q --depth 1 https://github.com/you/web repo && cd repo && npm audit --json > \"\$SPAREPOOL_OUT/web-npm.json\"" \
   --wait --results ./out
 ```
@@ -59,7 +59,7 @@ ecosystems (npm, PyPI, Go, Cargo, Maven and more) against the OSV database:
 
 ```sh
 P='export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH";'
-sparepool submit --os darwin --name osv --need-gb 1 \
+sparepool submit --direct --os darwin --name osv --need-gb 1 \
   --cmd "$P cd \"\$(mktemp -d)\" && git clone -q --depth 1 https://github.com/you/service-a repo && osv-scanner scan source --recursive --format json --output \"\$SPAREPOOL_OUT/service-a.json\" repo" \
   --wait --results ./out
 ```
@@ -76,7 +76,7 @@ Windows, with the command rewritten for `cmd.exe`). One piece per fuzz target,
 ten minutes each:
 
 ```sh
-sparepool submit --ship --cwd . --os darwin --name fuzz --need-gb 2 --cores 2 --limit-s 900 \
+sparepool submit --ship --cwd . --direct --os darwin --name fuzz --need-gb 2 --cores 2 --limit-s 900 \
   --cmd 'export PATH="/usr/local/go/bin:/opt/homebrew/bin:$PATH"; go test -run=^$ -fuzz=^FuzzParse$ -fuzztime=10m ./parser; s=$?; cp -R parser/testdata "$SPAREPOOL_OUT/" 2>/dev/null; exit $s' \
   --cmd 'export PATH="/usr/local/go/bin:/opt/homebrew/bin:$PATH"; go test -run=^$ -fuzz=^FuzzDecode$ -fuzztime=10m ./codec; s=$?; cp -R codec/testdata "$SPAREPOOL_OUT/" 2>/dev/null; exit $s' \
   --wait --results ./out

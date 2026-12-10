@@ -13,7 +13,7 @@ sources: [README](README.md#what-it-replaces-and-what-that-costs).
 **Ran here.** The image built on the agent and `docker run` printed its output.
 
 ```sh
-sparepool submit --ship --cwd . --os darwin --name docker-build --need-gb 1 \
+sparepool submit --ship --cwd . --direct --os darwin --name docker-build --need-gb 1 \
   --cmd 'export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"; docker build -q -t myapp:pool . && docker run --rm myapp:pool > "$SPAREPOOL_OUT/run.txt"' \
   --wait --results ./out
 ```
@@ -33,7 +33,7 @@ sparepool submit --ship --cwd . --os darwin --name docker-build --need-gb 1 \
 **Xcode app: not run here** (no app project in the test).
 
 ```sh
-sparepool submit --ship --cwd . --os darwin --name swift-build --need-gb 2 --cores 2 \
+sparepool submit --ship --cwd . --direct --os darwin --name swift-build --need-gb 2 --cores 2 \
   --cmd 'swift build -c release && cp "$(swift build -c release --show-bin-path)/hello" "$SPAREPOOL_OUT/"' \
   --wait --results ./out
 ```
@@ -41,7 +41,7 @@ sparepool submit --ship --cwd . --os darwin --name swift-build --need-gb 2 --cor
 For an app, the same with `xcodebuild`, one piece per scheme or destination:
 
 ```sh
-sparepool submit --ship --cwd . --os darwin --name ios-build --need-gb 4 --cores 4 \
+sparepool submit --ship --cwd . --direct --os darwin --name ios-build --need-gb 4 --cores 4 \
   --cmd 'xcodebuild -scheme MyApp -destination "generic/platform=iOS Simulator" -derivedDataPath "$SPAREPOOL_CACHE/dd" build' \
   --wait
 ```
@@ -59,7 +59,7 @@ sparepool submit --ship --cwd . --os darwin --name ios-build --need-gb 4 --cores
 **Ran here.** `demo-0.1.0-py3-none-any.whl` came back in `./out`.
 
 ```sh
-sparepool submit --ship --cwd . --os darwin --name wheel --need-gb 1 \
+sparepool submit --ship --cwd . --direct --os darwin --name wheel --need-gb 1 \
   --setup 'python3 -m venv .venv && .venv/bin/python -m pip install -q --upgrade pip build' \
   --cmd '.venv/bin/python -m build --wheel --outdir "$SPAREPOOL_OUT" .' \
   --wait --results ./out
@@ -72,7 +72,7 @@ sparepool submit --ship --cwd . --os darwin --name wheel --need-gb 1 \
   the test):
 
   ```sh
-  sparepool submit --ship --cwd . --os win32 --name wheel-win --need-gb 1 \
+  sparepool submit --ship --cwd . --direct --os win32 --name wheel-win --need-gb 1 \
     --setup 'python3 -m venv .venv && .venv\Scripts\python -m pip install -q --upgrade pip build' \
     --cmd '.venv\Scripts\python -m build --wheel --outdir %SPAREPOOL_OUT% .' \
     --wait --results ./out

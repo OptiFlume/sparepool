@@ -1,5 +1,9 @@
 ## What this changes and why
 
+## How to see it yourself
+
+Up to three steps, each with what you should see.
+
 ## How you checked it
 
 - [ ] `python3 -m unittest discover -s tests -t .` passes on a Mac

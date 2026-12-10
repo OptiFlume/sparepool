@@ -1,4 +1,14 @@
-"""The commands.
+"""The everyday commands:
+
+    sparepool                        how this machine stands, and what to do next
+    sparepool login                  connect this machine: sign in in your browser
+    sparepool test                   run this project's tests (pytest) on your machines
+    sparepool run "COMMAND"          run any command on your machines, with this folder
+    sparepool schedule               when this machine lends: any time, away, or 10pm-7am
+    sparepool pause | lend           stop lending, or start again
+    sparepool ui                     all of it on a page in your browser
+
+Everything else.
 
 Your own machines, with an account on sparepool.dev:
     sparepool login                  sign in in the browser; this machine joins your group and lends
@@ -15,14 +25,16 @@ On the machine that runs the scheduler:
     sparepool key list | remove NAME the keys, and taking one away
     sparepool submit --cmd "..."     give the pool a job (one --cmd per piece)
     sparepool pytest --cwd DIR       give the pool a test suite, cut into pieces
-    sparepool submit --vm IMAGE ...  each piece in a throwaway Tart VM on a lending Mac
+    sparepool submit --vm IMAGE ...  each piece in a sandbox of your choice (default: a throwaway Linux VM)
+    sparepool submit --direct ...    outside a sandbox, on machines whose owner allows that
     sparepool results JOB            download what the pieces wrote to $SPAREPOOL_OUT
     sparepool status [JOB]           what the pool, or one job, is doing
 
 On a machine that lends (its owner's commands):
     sparepool selftest               prove this machine's layer works
     sparepool join CODE              join the pool; starts at login, watching only
-    sparepool join CODE --lend --vm-slots 1   join and lend at once, VMs included
+    sparepool join CODE --lend       join and lend at once
+    sparepool sandbox                get this Mac ready to run work in a sandbox
     sparepool lend | watch | pause   lend, only report, or hand everything back
     sparepool leave                  stop, and no longer start at login
     sparepool capacity               what this machine could lend right now
@@ -35,6 +47,7 @@ On any machine:
 import argparse
 import json
 import os
+import platform
 import re
 import secrets
 import shlex
@@ -48,7 +61,7 @@ import time
 import urllib.error
 import webbrowser
 
-from . import __version__, capacity, door, login, policy, readings, selftest, ship
+from . import __version__, capacity, door, login, policy, readings, sandbox, selftest, ship, signin, vm
 from .adapters import pytest as pytest_adapter
 from .agent import Agent
 from .client import Client
@@ -99,8 +112,8 @@ def _client(url=None):
     elif os.path.exists(_path("key")):
         key = open(_path("key")).read().strip()            # a joined machine's own key
     elif not joined and not os.path.exists(_path("token")):
-        sys.exit("This machine is in no pool yet: `sparepool join CODE` with a code you were given, "
-                 "or `sparepool create NAME` for a group of your own.")
+        sys.exit("This machine is not connected yet. Run `sparepool login` to connect it to your account "
+                 "(or `sparepool join CODE`, with a code you were given).")
     else:
         key = _token()                                    # the scheduler's machine: the owner's key
     if joined.get("verify") == "ca" and url == joined.get("scheduler"):
@@ -236,7 +249,7 @@ def _this_machine():
     return name[:63]
 
 
-def _start(url, name, key, verify, no_login, group=None, lending=False):
+def _start(url, name, key, verify, no_login, group=None, lending=False, mine=False):
     """Write down the pool this machine is in, say hello, and start the agent at login, watching only
     (with lending, _join_extras then says it lends, so nothing here says it takes no work)."""
     _write_secret(_path("key"), key)
@@ -248,8 +261,9 @@ def _start(url, name, key, verify, no_login, group=None, lending=False):
     with open(_path("mode"), "w") as f:
         f.write("watch\n")                               # a new machine only reports until its owner says lend
     _client().pull(name, {"gb": 0, "cores": 0, "away": False, "held": "watching"}, capacity.machine(), take=False)
-    print("Once a minute it tells the pool's owner what it could lend, whether someone is using it, and "
-          "whether it is on battery; the scheduler keeps %d days of that." % (readings.KEEP_S // 86400))
+    print("Once a minute it tells %s what it could lend, whether someone is using it, and whether it is on "
+          "battery; %d days of that are kept." % ("your account" if mine else "the pool's owner",
+                                                 readings.KEEP_S // 86400))
     if no_login:
         print("Start it with: sparepool agent")
     else:
@@ -258,11 +272,11 @@ def _start(url, name, key, verify, no_login, group=None, lending=False):
         print("It takes no work yet. `sparepool lend` lets it; `sparepool pause` stops it; `sparepool leave` removes it.")
 
 
-def _already_in_a_pool(replace):
+def _already_in_a_pool(replace, instead=None):
     joined = _joined()
     if joined and not replace:
-        sys.exit("This machine is already in the pool at %s. Add --replace to leave it for this one."
-                 % joined.get("scheduler"))
+        sys.exit("This machine is already in the pool at %s. %s"
+                 % (joined.get("scheduler"), instead or "Add --replace to leave it for this one."))
 
 
 def create(a):
@@ -279,51 +293,102 @@ def create(a):
     print("Bring in another machine: sparepool invite NAME")
 
 
-def sign_in(a):
-    """`sparepool login`: connect this machine to your account in the browser. No code to carry."""
-    url = (a.at or os.environ.get("SPAREPOOL_COORDINATOR") or COORDINATOR).rstrip("/")
-    _already_in_a_pool(a.replace)
-    client = Client(url, "")
+def _ask_to_connect(client, url, a, port=None):
+    """Start a wait for this machine; with `port`, one that the browser's Allow returns to."""
+    ask = {"machine": a.name_here or _this_machine(), "os": sys.platform}
+    if port:
+        ask["port"] = port
     try:
-        wait = client.call("/connect", {"machine": a.name_here or _this_machine(), "os": sys.platform})
+        return client.call("/connect", ask)
     except urllib.error.HTTPError as e:
         sys.exit("Cannot connect: the coordinator refused (%s)." % _why(e))
     except OSError as e:
         sys.exit("Cannot reach %s (%s). Is this machine online?" % (url, e))
+
+
+def _poll_connect(client, wait, proof=None):
+    """One look at a wait: this machine's name and key, or {"waiting": True}."""
+    ask = {"secret": wait["secret"]}
+    if proof:
+        ask["proof"] = proof
+    try:
+        return client.call("/connect/poll", ask)
+    except urllib.error.HTTPError as e:
+        if e.code == 410:
+            sys.exit("The sign-in ran out before this machine was allowed. Run `sparepool login` again.")
+        if e.code != 429 and e.code < 500:            # 5xx: the coordinator is restarting; keep waiting
+            sys.exit("Cannot connect: %s" % _why(e))
+    except OSError:
+        pass                                          # a moment offline: keep waiting
+    return {"waiting": True}
+
+
+def _through_browser(client, url, a):
+    """Sign in with nothing to type: Allow in this machine's browser. None where that cannot be done."""
+    with signin.Listener() as listener:
+        wait = _ask_to_connect(client, url, a, listener.port)
+        if not wait.get("browser"):
+            return None                               # a coordinator from before browser sign-in
+        print("Opening your browser. Sign in there and press Allow.\n\nIf it did not open, go to this address "
+              "on this computer:\n\n    %s\n\n(Signing in from another device? Press Ctrl-C and run "
+              "`sparepool login --no-browser`.)" % wait["url"], flush=True)
+        try:
+            opened = webbrowser.open(wait["url"])
+        except Exception:
+            opened = False
+        if not opened:
+            print("\nNo browser could be opened here.", flush=True)
+            return None
+        deadline, proof = time.time() + wait.get("expires_in", 600), None
+        while time.time() < deadline:
+            proof = listener.proof(max(1, wait.get("interval", 3))) or proof
+            if proof:
+                answer = _poll_connect(client, wait, proof)
+                if not answer.get("waiting"):
+                    return answer
+    sys.exit("The sign-in ran out before this machine was allowed. Run `sparepool login` again.")
+
+
+def _by_typed_code(client, url, a):
+    """For a machine with no browser to hand: its owner types a short code on another device."""
+    wait = _ask_to_connect(client, url, a)
     print("To connect this machine, open\n\n    %s\n\nsign in, and enter this code:\n\n    %s\n\n"
           "Only enter a code this machine shows you: never one someone sent you." % (wait["url"], wait["code"]),
           flush=True)
-    if not a.no_browser:
-        try:
-            webbrowser.open(wait["url"])
-        except Exception:                                   # no browser here: the address above is enough
-            pass
     deadline = time.time() + wait.get("expires_in", 600)
+    while time.time() <= deadline:
+        time.sleep(max(1, wait.get("interval", 3)))
+        answer = _poll_connect(client, wait)
+        if not answer.get("waiting"):
+            return answer
+    sys.exit("The code ran out before this machine was allowed. Run `sparepool login` again.")
+
+
+def sign_in(a):
+    """`sparepool login`: connect this machine to your account in the browser."""
+    url = (a.at or os.environ.get("SPAREPOOL_COORDINATOR") or COORDINATOR).rstrip("/")
+    _already_in_a_pool(a.replace, "To connect it to your account instead, or to another one, run the same "
+                                  "command with --replace.")
+    client = Client(url, "")
     try:
-        while True:
-            time.sleep(max(1, wait.get("interval", 3)))
-            try:
-                answer = client.call("/connect/poll", {"secret": wait["secret"]})
-            except urllib.error.HTTPError as e:
-                if e.code == 410:
-                    sys.exit("The code ran out before this machine was allowed. Run `sparepool login` again.")
-                if e.code != 429 and e.code < 500:            # 5xx: the coordinator is restarting; keep waiting
-                    sys.exit("Cannot connect: %s" % _why(e))
-                answer = {"waiting": True}
-            except OSError:
-                answer = {"waiting": True}                  # a moment offline: keep waiting
-            if not answer.get("waiting"):
-                break
-            if time.time() > deadline:
-                sys.exit("The code ran out before this machine was allowed. Run `sparepool login` again.")
+        answer = None
+        if not a.no_browser and signin.browser_here():
+            answer = _through_browser(client, url, a)
+        answer = answer or _by_typed_code(client, url, a)
     except KeyboardInterrupt:
         sys.exit("\nStopped waiting; nothing was changed on this machine.")
     os.makedirs(HOME, mode=0o700, exist_ok=True)
     if os.path.exists(_path("scheduler.pem")):
         os.unlink(_path("scheduler.pem"))                   # a hosted coordinator has a public certificate
-    print("Connected: this machine is %s, in the group of %s." % (answer["name"], answer.get("account") or "your account"))
+    print("Connected: %s is now one of your machines (signed in as %s)."
+          % (answer["name"], answer.get("account") or "your account"))
+    if answer.get("send") is True:
+        print("It runs your work, and it can send work too.")
+    elif answer.get("send") is False:                       # an older coordinator does not say
+        print("It runs your work. To send work from this machine too, switch that on at %s."
+              % answer.get("machines_url", "https://sparepool.dev/machines"))
     a.lend = not a.watch
-    _start(url, answer["name"], answer["key"], "ca", a.no_login, answer["group"], a.lend)
+    _start(url, answer["name"], answer["key"], "ca", a.no_login, answer["group"], a.lend, mine=True)
     _join_extras(a)
 
 
@@ -441,7 +506,6 @@ def join(a):
 def _join_extras(a):
     """join and create: --vm-slots, --strangers and --lend, so a Mac is ready in one command."""
     if getattr(a, "strangers", False):
-        from . import vm
         policy.save(_path("config.json"), {"only_vm": 1, "vm_macos": 0,
                                            "vm_slots": a.vm_slots if a.vm_slots is not None else 1})
         print("Strangers: their work runs here only inside a throwaway Linux VM (images from %s), cut off from "
@@ -455,9 +519,97 @@ def _join_extras(a):
     if getattr(a, "lend", False):
         write_mode("lend")
         print("Lending now: work runs when this machine has room. `sparepool pause` stops it.")
+        _offer_sandbox() or _say_sandbox()
+
+
+def _offer_sandbox(ask=input):
+    """A Mac that starts lending, can have a sandbox and has none ready: offer to set it up now.
+    Returns whether it asked."""
+    if sys.platform != "darwin" or platform.machine() != "arm64" or vm.ready():
+        return False
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return False
+    print("\nWork runs in a sandbox, a throwaway Linux VM. This Mac needs one first: about 5 GB to download, once.")
+    try:
+        answer = ask("Set it up now? [Y/n] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        answer = "n"
+    if answer in ("", "y", "yes"):
+        try:
+            set_up_sandbox(argparse.Namespace(yes=False))     # it asks again before installing Tart
+        except (SystemExit, KeyboardInterrupt) as e:          # this machine is connected whatever came of it
+            print("%s\nTo try again: sparepool sandbox" % (e if isinstance(e, SystemExit) else ""))
+    else:
+        print("Run `sparepool sandbox` when you want it.")
+    return True
+
+
+def here(a):
+    """`sparepool` on its own: how this machine stands, and what to do next."""
+    joined = _joined()
+    if not joined and not os.path.exists(_path("token")):
+        print("This machine is not connected yet.\n\n"
+              "    sparepool login       sign in in your browser\n\n"
+              "It then lends the room you are not using to your other machines, and you can run work on them.")
+        return
+    mode = read_mode()
+    name = joined.get("name") or _this_machine()
+    print("%s %s" % (name, {"lend": "lends %s. %s" % (policy.say_when(policy.settings["lend_when"]),
+                                                      policy.say_now(mode, policy.settings["lend_when"])),
+                            "watch": "is connected and takes no work yet. `sparepool lend` starts it.",
+                            "pause": "is paused. `sparepool lend` starts it again."}[mode]))
+    if mode == "lend":
+        _say_sandbox()
+    try:
+        s = _client().status()
+        others = [m for m in s["agents"] if m["name"] != name and s["now"] - m["seen"] < sandbox.HERE_S]
+        print("%d other machine%s of yours %s here. Running now: %d." % (
+            len(others), "" if len(others) == 1 else "s", "is" if len(others) == 1 else "are",
+            s["pieces"].get("running", 0)))
+        print("\nIn a project folder:\n"
+              "    sparepool test              run its tests\n"
+              "    sparepool run \"COMMAND\"     run any command")
+    except urllib.error.HTTPError as e:
+        if e.code != 403:
+            raise
+        print("It runs your work. To send work from it too, switch that on at https://sparepool.dev/machines."
+              if joined.get("verify") == "ca" else "It runs work. Ask the pool's owner for a key that also sends.")
+    except (OSError, SystemExit):
+        print("The pool cannot be reached right now; this machine keeps trying.")
+    print("\n    sparepool schedule          change when it lends\n"
+          "    sparepool ui                see all of it on a page\n"
+          "    sparepool --help            every command")
+
+
+def schedule(a):
+    """`sparepool schedule [WHEN]`: show or set when this machine lends."""
+    said = " ".join(a.when)
+    if said:
+        os.makedirs(HOME, mode=0o700, exist_ok=True)
+        try:
+            policy.save(_path("config.json"), {"lend_when": said})
+        except ValueError as e:
+            sys.exit(str(e)[0].upper() + str(e)[1:] + ".")
+        policy.follow(_path("config.json"))
+    when = policy.settings["lend_when"]
+    print("This machine lends %s. %s" % (policy.say_when(when), policy.say_now(read_mode(), when)))
+    if not said:
+        print("Change it:  sparepool schedule any-time\n"
+              "            sparepool schedule away          only while nobody is using it\n"
+              "            sparepool schedule 10pm-7am      only between those hours")
 
 
 MODES = ("lend", "watch", "pause")
+
+
+def read_mode():
+    """What this machine's owner chose: the agent's own reading of the file."""
+    try:
+        with open(_path("mode")) as f:
+            mode = f.read().strip()
+    except OSError:
+        return "lend"                                     # the agent's own default with no mode file
+    return mode if mode in MODES else "pause"             # unreadable: the safe side, as the agent takes it
 
 
 def write_mode(mode):
@@ -478,6 +630,45 @@ def set_mode(a):
     print({"lend": "Lending: work runs when this machine has room, behind you while you work.",
            "watch": "Watching: no work runs; this machine only reports what it could lend.",
            "pause": "Paused: any work running here is handed back, and none is taken."}[a.mode])
+    if a.mode == "lend":
+        _say_sandbox()
+
+
+def _say_sandbox():
+    """On a Mac that lends and has no sandbox yet, the one thing left to do."""
+    if sys.platform == "darwin" and not vm.tart():
+        print("One more step: `sparepool sandbox`. Work runs in a sandbox, and this Mac has none yet.")
+    elif sys.platform == "darwin" and not vm.ready():
+        print("`sparepool sandbox` gets a Linux VM ready here, so runs start sooner.")
+
+
+def set_up_sandbox(a):
+    """Tart, the Linux image, and a Mac that offers them."""
+    if sys.platform != "darwin" or platform.machine() != "arm64":
+        sys.exit("Only a Mac with Apple silicon has a sandbox for now. Any other machine runs work directly, "
+                 "once its owner allows it: sparepool config allow_direct=1")
+    if not vm.tart():
+        brew = shutil.which("brew") or "/opt/homebrew/bin/brew"
+        if not os.access(brew, os.X_OK):
+            sys.exit("This needs Tart, which Homebrew installs. Get Homebrew from https://brew.sh, then run this again.")
+        if not a.yes:
+            if not sys.stdin.isatty():
+                sys.exit("This would install Tart (https://tart.run) with Homebrew. Run it with --yes to go ahead.")
+            if input("Install Tart, which runs the sandbox, with Homebrew? [y/N] ").strip().lower() not in ("y", "yes"):
+                sys.exit("Nothing was installed.")
+        if subprocess.call([brew, "install", "openai/tools/tart"]) != 0 or not vm.tart():
+            sys.exit("Homebrew could not install Tart.")
+    print("Fetching the Linux image (about 5 GB the first time)...", flush=True)
+    if subprocess.call([vm.tart(), "pull", sandbox.IMAGES["linux"]]) != 0:
+        sys.exit("Could not fetch %s." % sandbox.IMAGES["linux"])
+    print("Putting pytest in it, so runs start sooner (about a minute)...", flush=True)
+    problem = vm.make_ready()
+    if problem:
+        print("That did not work, so each run will do it: %s" % problem)
+    policy.follow(_path("config.json"))
+    if policy.settings["vm_slots"] < 1:
+        policy.save(_path("config.json"), {"vm_slots": policy.DEFAULTS["vm_slots"]})
+    print("Ready: work runs here in a throwaway Linux VM, deleted when it ends.")
 
 
 def leave(a):
@@ -496,14 +687,21 @@ def _counts(job):
 
 def _wait(client, job, every_s=2.0, say_every_s=30.0):
     """Wait for a job, saying how it stands now and then. Returns (final state, seconds waited)."""
-    began = said = time.time()
+    began = said = heard = time.time()
     while True:
-        state = client.job(job)
+        try:
+            state = client.job(job)
+            heard = time.time()
+        except OSError as e:                              # a coordinator that restarts, a network that drops
+            if 400 <= getattr(e, "code", 500) < 500 or time.time() - heard > 300:
+                raise
+            time.sleep(every_s)
+            continue
         if state["done"]:
             return state, time.time() - began
         if time.time() - said >= say_every_s:
             said = time.time()
-            print("  %4d s: %s" % (said - began, _counts(state)), flush=True)
+            print("  %4d s: %s" % (said - began, _why_waiting(client, state) or _counts(state)), flush=True)
         time.sleep(every_s)
 
 
@@ -536,13 +734,13 @@ def _print_summary(job, wall_s):
     if peaks:
         print("  memory per piece: most %.2f GB, typical %.2f GB" % (peaks[0], peaks[len(peaks) // 2]))
     for p in sorted(ran, key=lambda p: -p["seconds"])[:5]:
-        print("  slow: %5.0f s  %.2f GB  %s" % (p["seconds"], p["peak_gb"] or 0.0, " ".join(pytest_adapter.files_of(p)) or p["cmd"][:60]))
+        print("  slow: %5.0f s  %.2f GB  %s" % (p["seconds"], p["peak_gb"] or 0.0, " ".join(pytest_adapter.files_of(p)) or sandbox.command(p["cmd"])[:60]))
     for p in pieces:
         if p["state"] == "flaky":
-            print("  FLAKY %s: %s" % (" ".join(pytest_adapter.files_of(p)) or p["cmd"][:60], _runs(p)))
+            print("  FLAKY %s: %s" % (" ".join(pytest_adapter.files_of(p)) or sandbox.command(p["cmd"])[:60], _runs(p)))
     for p in pieces:
         if p["state"] == "failed":
-            print("  FAILED %s (%s) %s" % (" ".join(pytest_adapter.files_of(p)) or p["cmd"][:60],
+            print("  FAILED %s (%s) %s" % (" ".join(pytest_adapter.files_of(p)) or sandbox.command(p["cmd"])[:60],
                                           "exit %s" % p["exit_code"] if p["exit_code"] is not None else "no exit code", p["note"] or ""))
             if len(p.get("attempts") or []) > 1:
                 print("      runs: " + _runs(p))
@@ -568,7 +766,7 @@ def _print_job(job):
             extra.append("runs: " + _runs(p))
         if p.get("copy_agent"):
             extra.append("second run on " + p["copy_agent"])
-        print("  %-12s %-8s %s   %s" % (p["id"], p["state"], p["cmd"][:50], "; ".join(extra)))
+        print("  %-12s %-8s %s   %s" % (p["id"], p["state"], sandbox.command(p["cmd"])[:50], "; ".join(extra)))
 
 
 def _os_need(value):
@@ -591,17 +789,25 @@ def _ship(client, cwd):
     return sha, inside
 
 
+NO_WINDOWS_SANDBOX = ("A Windows PC has no sandbox yet. To run on one itself, where its owner allows that, "
+                      "add --direct (in a job file, \"direct\": true).")
+
+
 def _vm_need(a):
-    """--vm IMAGE: the VM a piece runs in, sized by --need-gb and --cores. None without --vm."""
-    if not getattr(a, "vm", None):
-        return None
-    from .vm import guess_guest
-    return {"image": a.vm, "insecure": bool(getattr(a, "vm_insecure", False)),
-            "guest": getattr(a, "vm_guest", None) or guess_guest(a.vm)}
+    """The VM each piece runs in: --vm IMAGE, else the usual sandbox. None: on the machine itself (--direct)."""
+    if a.vm and a.direct:
+        sys.exit("--vm asks for a sandbox and --direct for none: give one of them.")
+    if not a.vm:
+        if not a.direct and _os_need(a.os) == "win32":
+            sys.exit(NO_WINDOWS_SANDBOX)
+        return None if a.direct else sandbox.vm_for(_os_need(a.os))
+    return {"image": a.vm, "insecure": a.vm_insecure, "guest": a.vm_guest or vm.guess_guest(a.vm)}
 
 
 def _sizes(a, vm_need):
     """--need-gb and --cores, or their defaults: a VM needs more room than a command."""
+    if vm_need and not a.vm:
+        return sandbox.size(vm_need, a.need_gb, a.cores)
     gb = a.need_gb if a.need_gb is not None else (4.0 if vm_need else 1.0)
     cores = a.cores if a.cores is not None else (2 if vm_need else 1)
     return gb, cores
@@ -675,7 +881,37 @@ def results(a):
     print("%d of %d pieces sent results back%s" % (got, len(job["pieces"]), "; in " + to if got else ""))
 
 
-def submit(a):
+def _sandbox_piece(piece):
+    """Put a job file's piece in the usual sandbox, unless it names its own or asks for none."""
+    if _os_need(piece.get("os")) == "win32" and not (piece.get("vm") or piece.get("direct")):
+        sys.exit(NO_WINDOWS_SANDBOX)
+    vm_need = None if piece.get("vm") or piece.get("direct") else sandbox.vm_for(_os_need(piece.get("os")))
+    if not vm_need:
+        return
+    if piece.get("cwd"):
+        sys.exit("A sandbox cannot see the folder %s on the machine. For a piece that needs it, add "
+                 "\"direct\": true to the job file." % piece["cwd"])
+    gb, cores = sandbox.size(vm_need, piece.get("need_gb"), piece.get("need_cores"))
+    piece.update(vm=vm_need, os="darwin", need_gb=gb, need_cores=cores)
+
+
+def _why_waiting(client, state, job=None):
+    """sandbox.why_waiting for a job, or "" if the scheduler cannot be asked: it is only a hint."""
+    try:
+        return sandbox.why_waiting((state or client.job(job))["pieces"], client.status())
+    except OSError:
+        return ""
+
+
+def _say_waiting(client, job):
+    """If nothing here can run the job yet, say so on stderr, where it is in nobody's way."""
+    why = _why_waiting(client, None, job)
+    if why:
+        print(why, file=sys.stderr, flush=True)
+
+
+def _send_job(a):
+    """Make the job that submit's arguments describe, and send it. Returns (client, job id)."""
     client = _client(a.scheduler)
     bundle, setup = None, None
     retries = a.retries
@@ -683,13 +919,13 @@ def submit(a):
         spec = json.load(open(a.file))
         name, pieces = spec.get("name", a.name), spec["pieces"]
         retries = spec.get("retries", retries)
+        for p in pieces:
+            _sandbox_piece(p)
     else:
         name, cwd = a.name, a.cwd
         vm_need = _vm_need(a)
-        if a.ship:
-            bundle, cwd = _ship(client, os.path.abspath(a.cwd or "."))
-        elif vm_need and cwd:
-            sys.exit("--cwd with --vm: the VM sees only a shipped project. Add --ship.")
+        if a.ship or (vm_need and cwd):            # a sandbox sees a project only if it is sent along
+            bundle, cwd = _ship(client, os.path.abspath(cwd or "."))
         gb, cores = _sizes(a, vm_need)
         cmds = a.cmd
         if vm_need and a.setup:
@@ -698,14 +934,20 @@ def submit(a):
             setup = a.setup
         pieces = [{"cmd": c, "cwd": cwd, "need_gb": gb, "need_cores": cores, "est_s": a.est_s,
                    "limit_s": a.limit_s, "os": "darwin" if vm_need else _os_need(a.os), "full_speed": a.full_speed,
-                   "vm": vm_need} for c in cmds]
+                   "vm": vm_need, "direct": a.direct} for c in cmds]
     if not pieces:
         sys.exit("Nothing to run: give --cmd once per piece, or a job file.")
     try:
         job = client.submit(name, pieces, bundle, setup, retries)
     except ValueError as e:
         sys.exit(str(e))
+    return client, job
+
+
+def submit(a):
+    client, job = _send_job(a)
     print(job)
+    _say_waiting(client, job)
     if a.wait:
         state, _ = _wait(client, job)
         _print_job(state)
@@ -713,6 +955,44 @@ def submit(a):
             got = fetch_results(client, state, os.path.abspath(a.results))
             print("results from %d pieces in %s" % (got, os.path.abspath(a.results)))
         return 0 if state["counts"].get("failed", 0) == 0 else 1
+
+
+def run_command(a):
+    """`sparepool run "COMMAND"`: this folder and one command, in a sandbox on one of your machines, and wait."""
+    here = os.getcwd()
+    asked = argparse.Namespace(scheduler=a.scheduler, file=None, name=" ".join(a.words)[:60], cmd=[" ".join(a.words)],
+                               cwd=here if _in_git(here) else None, vm=a.vm, vm_insecure=False, vm_guest=None, direct=a.direct,
+                               os=a.os, ship=False, setup=None, need_gb=a.need_gb, cores=a.cores, est_s=60, limit_s=0,
+                               full_speed=False, retries=0)
+    if asked.cwd is None:
+        print("This folder is not a git project, so its files are not sent: the command runs in an empty one.",
+              file=sys.stderr)
+    elif a.direct:
+        asked.ship = True
+    client, job = _send_job(asked)
+    print("Sent. Waiting for it to finish (Ctrl-C stops waiting; `sparepool status %s` shows it)." % job, flush=True)
+    _say_waiting(client, job)
+    state, wall_s = _wait(client, job)
+    piece = state["pieces"][0]
+    if piece["output"]:
+        print(piece["output"].rstrip())
+    ok = piece["state"] in ("ok", "flaky")
+    print("\n%s on %s in %.0f s.%s" % ("Passed" if ok else "Failed", piece["agent"] or "no machine", wall_s,
+                                      "" if ok else " " + (piece["note"] or "Exit code %s." % piece["exit_code"])))
+    return 0 if ok else piece["exit_code"] if isinstance(piece["exit_code"], int) and 0 < piece["exit_code"] < 256 else 1
+
+
+def _in_git(folder):
+    try:
+        return subprocess.run(["git", "-C", folder, "rev-parse", "--show-toplevel"], capture_output=True).returncode == 0
+    except OSError:
+        return False
+
+
+def run_tests(a):
+    """`sparepool test`: pytest, with the defaults, and wait."""
+    a.wait = True
+    return run_pytest(a)
 
 
 def run_pytest(a):
@@ -723,17 +1003,30 @@ def run_pytest(a):
         sys.exit("No test files (test_*.py) under %s in %s." % (", ".join(a.paths or ["tests"]), cwd))
     seconds = pytest_adapter.seconds_from_junit(a.junit, cwd) if a.junit else {}
     seconds.update(pytest_adapter.recall(HOME, cwd))             # our own runs know better than an old report
-    pieces = pytest_adapter.pieces(cwd, a.python, files, seconds, a.target_s, a.need_gb, a.cores,
-                                   shlex.split(a.pytest_args), a.limit_s, _os_need(a.os), a.full_speed)
+    vm_need = _vm_need(a)
+    if vm_need and os.path.isabs(a.python):
+        sys.exit("--python %s is on this machine, and a sandbox cannot see it. Leave it out, or add --direct." % a.python)
+    os_need = "darwin" if vm_need else _os_need(a.os or "here")
+    gb, cores = _sizes(a, vm_need)
+    target_s = a.target_s if a.target_s is not None else 240 if vm_need else 60    # a VM takes a while to get ready
+    pieces = pytest_adapter.pieces(cwd, a.python, files, seconds, target_s, gb, cores,
+                                   shlex.split(a.pytest_args), a.limit_s, os_need, a.full_speed)
+    for p in pieces:
+        p.update(direct=a.direct, vm=vm_need)
+        if vm_need:
+            p["cmd"] = sandbox.prepared(a.setup or sandbox.PYTEST, p["cmd"])
+            p["timed"] = False                     # the time known is the tests', without getting the VM ready
+            p["limit_s"] = a.limit_s or max(1800.0, p["limit_s"])
     bundle = None
-    if a.ship:
+    if a.ship or vm_need:
         bundle, inside = _ship(client, cwd)
         for p in pieces:
             p["cwd"] = inside                      # each Mac runs it in its own copy of the project
-    job = client.submit(a.name or "pytest " + os.path.basename(cwd), pieces, bundle, a.setup if bundle else None,
-                        a.retries)
+    job = client.submit(a.name or "pytest " + os.path.basename(cwd), pieces, bundle,
+                        a.setup if bundle and not vm_need else None, a.retries)
     print("%s: %d test files in %d pieces, %d with a known time (expected work %.0f s)" % (
         job, len(files), len(pieces), sum(1 for f in files if f in seconds), sum(p["est_s"] for p in pieces)), flush=True)
+    _say_waiting(client, job)
     if a.wait:
         state, wall_s = _wait(client, job)
         _print_summary(state, wall_s)
@@ -747,7 +1040,8 @@ def run_pytest(a):
 def status(a):
     client = _client(a.scheduler)
     if a.job:
-        return _print_job(client.job(a.job))
+        _print_job(client.job(a.job))
+        return _say_waiting(client, a.job)
     s = client.status()
     if s.get("group"):
         print("group %s (%s)" % (s["group"]["name"], s["group"]["id"]))
@@ -817,10 +1111,70 @@ def config(a):
     print("A running agent picks up a change within a few seconds.")
 
 
-def main(argv=None):
+def _sandbox_args(p):
+    """submit and pytest: which sandbox, or none."""
+    p.add_argument("--vm", metavar="IMAGE", help="the sandbox each piece runs in: a Tart image, e.g. "
+                   "ghcr.io/cirruslabs/macos-sequoia-base:latest (default: a throwaway Linux VM)")
+    p.add_argument("--vm-insecure", action="store_true", help="pull --vm over plain HTTP (a registry on your LAN)")
+    p.add_argument("--vm-guest", choices=["darwin", "linux"],
+                   help="what the --vm image runs (default: guessed from its name; macOS VMs are limited to 2 a Mac)")
+    p.add_argument("--direct", action="store_true",
+                   help="run on the machine itself, outside a sandbox, where its owner allows that")
+
+
+def _pytest_args(p):
+    p.add_argument("paths", nargs="*", help="test folders or files, relative to --cwd (default: tests)")
+    p.add_argument("--cwd", default=".", help="the project folder, sent along (with --direct: only with --ship)")
+    p.add_argument("--python", default="python3", help="the Python that has pytest and the project's libraries")
+    p.add_argument("--pytest-args", default="", help='extra arguments for every piece, e.g. "--timeout=600"')
+    p.add_argument("--junit", help="junit.xml from an earlier run, for how long each file takes")
+    p.add_argument("--target-s", type=float,
+                   help="group short test files into pieces about this long (default 240; with --direct 60; 0: one "
+                        "file per piece)")
+    p.add_argument("--limit-s", type=float, default=0,
+                   help="stop a piece as hung after this long (0: five times its expected length, at least 600)")
+    p.add_argument("--ship", action="store_true",
+                   help="send the project (its git-tracked files, as they are now) so any Mac can run it; "
+                        "then --python is a path inside the project or a command every Mac has")
+    p.add_argument("--setup", help="with --ship: a command each Mac runs once in its copy before any piece")
+    p.add_argument("--need-gb", type=float, help="memory one piece needs (default: Linux 2, macOS 4, --direct 1)")
+    p.add_argument("--cores", type=int, help="cores one piece needs (default 2; with --direct 1)")
+    _sandbox_args(p)
+    p.add_argument("--results", metavar="DIR", help="with --wait: download what pieces wrote to $SPAREPOOL_OUT")
+    p.add_argument("--os", help="the system it must run on: linux (default; with --direct, here), darwin (a macOS "
+                   "sandbox), here, any, win32 (no sandbox there yet)")
+    p.add_argument("--full-speed", action="store_true", help="only where the owner is away, never behind them")
+    p.add_argument("--scheduler")
+    p.add_argument("--name")
+    p.add_argument("--wait", action="store_true", help="wait for the job and print how it went")
+    p.add_argument("--retries", type=int, default=1,
+                   help="run a failed piece again, on another machine, up to N times (default 1); a piece that "
+                        "fails and then passes is reported as flaky")
+
+
+def parser():
+    """Every command and its options."""
     ap = argparse.ArgumentParser(prog="sparepool", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version="sparepool " + __version__)
-    sub = ap.add_subparsers(dest="command", required=True)
+    sub = ap.add_subparsers(dest="command", metavar="COMMAND")
+    ap.set_defaults(run=here)
+
+    p = sub.add_parser("test", help="run this project's tests (pytest) on your machines, and wait")
+    _pytest_args(p)
+    p.set_defaults(run=run_tests)
+
+    p = sub.add_parser("run", help="run a command on your machines, with this folder, and wait")
+    p.add_argument("words", nargs="+", metavar="COMMAND", help='in quotes, e.g. "npm test"')
+    _sandbox_args(p)
+    p.add_argument("--os", default="any", help="darwin for a macOS sandbox (default: Linux)")
+    p.add_argument("--need-gb", type=float, help="memory it needs (default: Linux 2, macOS 4, --direct 1)")
+    p.add_argument("--cores", type=int, help="cores it needs (default 2; with --direct 1)")
+    p.add_argument("--scheduler")
+    p.set_defaults(run=run_command)
+
+    p = sub.add_parser("schedule", help="show or set when this machine lends")
+    p.add_argument("when", nargs="*", help="any-time, away (only while nobody is using it), or hours such as 10pm-7am")
+    p.set_defaults(run=schedule)
 
     p = sub.add_parser("serve", help="run the scheduler on this machine")
     p.add_argument("--host", default="127.0.0.1", help="0.0.0.0 lets other machines on the network reach it")
@@ -880,13 +1234,13 @@ def main(argv=None):
     p.add_argument("name")
     p.set_defaults(run=forget)
 
-    p = sub.add_parser("login", help="connect this machine to your account: sign in in the browser, no code to carry")
+    p = sub.add_parser("login", help="connect this machine to your account: sign in in your browser")
     p.add_argument("--at", help="the coordinator's address (default: $SPAREPOOL_COORDINATOR, else %s)" % COORDINATOR)
     p.add_argument("--name-here", help="this machine's name in your group (default: its host name)")
     p.add_argument("--replace", action="store_true", help="leave the pool this machine is in for your group")
     p.add_argument("--no-login", action="store_true", help="do not start at login; run `sparepool agent` by hand")
     p.add_argument("--watch", action="store_true", help="only report what it could lend; lend later with `sparepool lend`")
-    p.add_argument("--no-browser", action="store_true", help="only print the page to open")
+    p.add_argument("--no-browser", action="store_true", help="sign in from another device: shows a code to type there")
     p.add_argument("--vm-slots", type=int, help="let this Mac run up to N VM pieces at once (needs Tart; at most 2)")
     p.set_defaults(run=sign_in)
 
@@ -905,6 +1259,10 @@ def main(argv=None):
         p = sub.add_parser(mode, help=text)
         p.set_defaults(run=set_mode, mode=mode)
 
+    p = sub.add_parser("sandbox", help="get this Mac ready to run work in a sandbox (installs Tart)")
+    p.add_argument("--yes", action="store_true", help="install Tart without asking")
+    p.set_defaults(run=set_up_sandbox)
+
     p = sub.add_parser("leave", help="stop the agent and no longer start it at login")
     p.set_defaults(run=leave)
 
@@ -921,21 +1279,19 @@ def main(argv=None):
     p.add_argument("--scheduler")
     p.add_argument("--name", default="job")
     p.add_argument("--cmd", action="append", default=[], help="one piece of work; repeat for more")
-    p.add_argument("--cwd", help="folder to run in (must exist on the Mac that runs it)")
-    p.add_argument("--need-gb", type=float, help="memory one piece needs (default 1; with --vm 4, the VM's size)")
-    p.add_argument("--cores", type=int, help="cores one piece needs (default 1; with --vm 2, the VM's size)")
+    p.add_argument("--cwd", help="your project's folder, sent along (with --direct and no --ship: a folder on "
+                   "the machine that runs it)")
+    p.add_argument("--need-gb", type=float, help="memory one piece needs (default: Linux 2, macOS 4, --direct 1)")
+    p.add_argument("--cores", type=int, help="cores one piece needs (default 2; with --direct 1)")
     p.add_argument("--est-s", type=float, default=60, help="roughly how long one piece takes")
-    p.add_argument("--vm", metavar="IMAGE", help="run each piece in a throwaway Tart VM of this image, e.g. "
-                   "ghcr.io/cirruslabs/macos-sequoia-base:latest or a local VM's name")
-    p.add_argument("--vm-insecure", action="store_true", help="pull --vm over plain HTTP (a registry on your LAN)")
-    p.add_argument("--vm-guest", choices=["darwin", "linux"],
-                   help="what the --vm image runs (default: guessed from its name; macOS VMs are limited to 2 a Mac)")
+    _sandbox_args(p)
     p.add_argument("--results", metavar="DIR", help="with --wait: download what pieces wrote to $SPAREPOOL_OUT")
     p.add_argument("--limit-s", type=float, default=0, help="stop a piece as failed after this long (0: no limit)")
     p.add_argument("--ship", action="store_true",
                    help="send the project at --cwd (its git-tracked files, as they are now) so any Mac can run it")
     p.add_argument("--setup", help="with --ship: a command each Mac runs once in its copy before any piece")
-    p.add_argument("--os", default="any", help="the system it must run on: any (default), here, darwin, win32, linux")
+    p.add_argument("--os", default="any", help="the system it must run on: any (default: Linux), here, darwin (a macOS "
+                   "sandbox), linux, win32 (no sandbox there yet)")
     p.add_argument("--full-speed", action="store_true", help="only where the owner is away, never behind them")
     p.add_argument("--wait", action="store_true", help="wait for the job and print how it went")
     p.add_argument("--retries", type=int, default=0,
@@ -943,30 +1299,7 @@ def main(argv=None):
     p.set_defaults(run=submit)
 
     p = sub.add_parser("pytest", help="give the pool a test suite, cut into pieces")
-    p.add_argument("paths", nargs="*", help="test folders or files, relative to --cwd (default: tests)")
-    p.add_argument("--cwd", default=".", help="the project folder (must exist on every Mac that runs a piece)")
-    p.add_argument("--python", default="python3", help="the Python that has pytest and the project's libraries")
-    p.add_argument("--pytest-args", default="", help='extra arguments for every piece, e.g. "--timeout=600"')
-    p.add_argument("--junit", help="junit.xml from an earlier run, for how long each file takes")
-    p.add_argument("--target-s", type=float, default=60,
-                   help="group short test files into pieces about this long (0: one file per piece)")
-    p.add_argument("--limit-s", type=float, default=0,
-                   help="stop a piece as hung after this long (0: five times its expected length, at least 600)")
-    p.add_argument("--ship", action="store_true",
-                   help="send the project (its git-tracked files, as they are now) so any Mac can run it; "
-                        "then --python is a path inside the project or a command every Mac has")
-    p.add_argument("--setup", help="with --ship: a command each Mac runs once in its copy before any piece")
-    p.add_argument("--need-gb", type=float, default=1.0)
-    p.add_argument("--cores", type=int, default=1)
-    p.add_argument("--results", metavar="DIR", help="with --wait: download what pieces wrote to $SPAREPOOL_OUT")
-    p.add_argument("--os", default="here", help="the system it must run on: here (default), any, darwin, win32, linux")
-    p.add_argument("--full-speed", action="store_true", help="only where the owner is away, never behind them")
-    p.add_argument("--scheduler")
-    p.add_argument("--name")
-    p.add_argument("--wait", action="store_true", help="wait for the job and print how it went")
-    p.add_argument("--retries", type=int, default=1,
-                   help="run a failed piece again, on another machine, up to N times (default 1); a piece that "
-                        "fails and then passes is reported as flaky")
+    _pytest_args(p)
     p.set_defaults(run=run_pytest)
 
     p = sub.add_parser("results", help="download what a job's pieces wrote to $SPAREPOOL_OUT")
@@ -995,14 +1328,22 @@ def main(argv=None):
     p.add_argument("--reset", action="store_true", help="back to the defaults")
     p.set_defaults(run=config)
 
-    a = ap.parse_args(argv)
+    return ap
+
+
+def main(argv=None):
+    a = parser().parse_args(argv)
     problem = policy.follow(os.path.join(HOME, "config.json"))
     if problem.startswith("settings file"):
         print(problem, file=sys.stderr)
     try:
         return a.run(a) or 0
+    except KeyboardInterrupt:
+        sys.exit("\nStopped.")
     except urllib.error.HTTPError as e:
-        sys.exit("The scheduler refused: %s" % e)
+        sys.exit("The scheduler refused (%d): %s" % (e.code, _why(e)))
     except OSError as e:
-        sys.exit("Cannot reach the scheduler at %s (%s). Is `sparepool serve` running?"
-                 % (getattr(a, "scheduler", None) or _joined().get("scheduler") or LOCAL, getattr(e, "reason", e)))
+        url = getattr(a, "scheduler", None) or _joined().get("scheduler") or LOCAL
+        sys.exit("Cannot reach the pool at %s (%s). %s" % (
+            url, getattr(e, "reason", e), "Is `sparepool serve` running?" if url == LOCAL else
+            "Check that this machine is online, then try again."))

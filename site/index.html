@@ -3,121 +3,178 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>sparepool: the machines you already own, doing the work you pay vendors for</title>
-<meta name="description" content="Builds, tests, evals on local models, security scans, load tests and uptime checks, run on the spare room of the Macs and PCs you already own. Open source, no account.">
-<meta property="og:title" content="sparepool: the machines you already own, doing the work you pay vendors for">
-<meta property="og:description" content="From first test to after deploy, on the spare room of machines you already own. Open source, no account.">
+<title>sparepool: your spare machines, put to work</title>
+<meta name="description" content="Run tests, builds, evals and checks on the spare room of the Macs and PCs you already own. Open source.">
+<meta property="og:title" content="sparepool: your spare machines, put to work">
+<meta property="og:description" content="Run tests, builds, evals and checks on the spare room of the Macs and PCs you already own. Open source.">
 <meta property="og:url" content="https://sparepool.dev/">
-<meta name="theme-color" content="#2f6f4f">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232f6f4f'/%3E%3Crect x='7' y='17' width='4' height='8' rx='1' fill='%23cfe6d8'/%3E%3Crect x='14' y='11' width='4' height='14' rx='1' fill='%23fff'/%3E%3Crect x='21' y='7' width='4' height='18' rx='1' fill='%23cfe6d8'/%3E%3C/svg%3E">
+<meta name="theme-color" content="#0b0d12">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b0d12'/%3E%3Crect x='7' y='7' width='8' height='8' rx='2' fill='%233b4253'/%3E%3Crect x='17' y='7' width='8' height='8' rx='2' fill='%237ee0b0'/%3E%3Crect x='7' y='17' width='8' height='8' rx='2' fill='%237ee0b0'/%3E%3Crect x='17' y='17' width='8' height='8' rx='2' fill='%237ee0b0'/%3E%3C/svg%3E">
 <style>
-:root { --bg:#fbfbfa; --fg:#1d1d1b; --quiet:#5f5f5a; --line:#e4e3df; --card:#fff; --accent:#2f6f4f; --accent-fg:#fff; --soft:#e7f1eb; --code:#f2f1ee; }
-@media (prefers-color-scheme: dark) { :root { --bg:#141413; --fg:#ecebe7; --quiet:#a3a29c; --line:#2c2c2a; --card:#1c1c1a; --accent:#6fbf94; --accent-fg:#0e1a13; --soft:#1d2b23; --code:#232321; } }
+:root { --bg:#0b0d12; --panel:#12151d; --fg:#f2efe7; --quiet:#a2a7b4; --line:#242936; --grid:#ffffff08;
+  --spare:#7ee0b0; --sky:#8db9ff; --busy:#3b4253; --free:#1a1f2a; --btn:#f2efe7; --btn-fg:#0b0d12; }
+@media (prefers-color-scheme: light) { :root { --bg:#fbfbfa; --panel:#fff; --fg:#14161b; --quiet:#5a606d; --line:#e3e4e8;
+  --grid:#0b0d1208; --spare:#17815a; --sky:#2760c4; --busy:#b9bec9; --free:#eceef2; --btn:#14161b; --btn-fg:#fbfbfa; } }
 * { box-sizing: border-box; }
-html { -webkit-text-size-adjust: 100%; }
-body { margin: 0; background: var(--bg); color: var(--fg); font: 17px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; }
-.wrap { max-width: 56rem; margin: 0 auto; padding: 0 1.25rem; }
-nav { display: flex; justify-content: space-between; align-items: center; padding: 1.25rem 0; }
-nav .name { font-weight: 700; font-size: 1.1rem; letter-spacing: -0.01em; color: inherit; text-decoration: none; }
-nav a { color: var(--quiet); text-decoration: none; margin-left: 1.25rem; font-size: .95rem; }
+html { -webkit-text-size-adjust: 100%; scroll-behavior: smooth; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 17px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif;
+  background-image: linear-gradient(var(--grid) 1px, transparent 1px), linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+  background-size: 28px 28px; }
+.wrap { max-width: 64rem; margin: 0 auto; padding: 0 1.25rem; }
+a { color: var(--sky); text-underline-offset: 3px; }
+a:focus-visible, button:focus-visible, input:focus-visible + label { outline: 2px solid var(--sky); outline-offset: 3px; }
+h1, h2 { font-family: ui-serif, "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif; font-weight: 500; }
+nav { display: flex; align-items: center; gap: 1.5rem; padding: 1.25rem 0; font-size: .95rem; }
+nav a { color: var(--quiet); text-decoration: none; }
 nav a:hover { color: var(--fg); }
-.hero { padding: 3.5rem 0 2.5rem; }
-h1 { font-size: clamp(2rem, 5vw, 3.1rem); line-height: 1.1; letter-spacing: -0.025em; margin: 0 0 1rem; max-width: 18ch; }
-.lede { font-size: 1.2rem; color: var(--quiet); max-width: 38rem; margin: 0 0 2rem; }
-pre, code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
-pre { background: var(--code); border: 1px solid var(--line); border-radius: 10px; padding: .9rem 1.1rem; overflow-x: auto; font-size: .88rem; line-height: 1.55; margin: 0; }
-pre .c { color: var(--quiet); }
-.label { font-size: .8rem; text-transform: uppercase; letter-spacing: .06em; color: var(--quiet); margin: 1.25rem 0 .4rem; }
-section { padding: 2.75rem 0; border-top: 1px solid var(--line); }
-h2 { font-size: 1.5rem; letter-spacing: -0.015em; margin: 0 0 1.25rem; }
-.steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); gap: 1rem; counter-reset: step; }
-.step { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 1.1rem 1.2rem; }
-.step h3 { margin: 0 0 .35rem; font-size: 1.02rem; }
-.step h3::before { counter-increment: step; content: counter(step); display: inline-grid; place-items: center; width: 1.5rem; height: 1.5rem; border-radius: 50%; background: var(--soft); color: var(--accent); font-size: .85rem; margin-right: .5rem; }
-.step p { margin: 0 0 .75rem; color: var(--quiet); font-size: .95rem; }
-.step pre { font-size: .8rem; padding: .6rem .8rem; white-space: pre-wrap; word-break: break-word; }
-.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: 1.5rem 2rem; }
-.grid h3 { font-size: 1.02rem; margin: 0 0 .3rem; }
-.grid p { margin: 0; color: var(--quiet); font-size: .97rem; }
-.note { background: var(--soft); border-radius: 12px; padding: 1rem 1.2rem; }
-.note p { margin: 0; }
-a { color: var(--accent); }
-.cta { display: inline-block; background: var(--accent); color: var(--accent-fg); text-decoration: none; padding: .6rem 1.1rem; border-radius: 8px; font-weight: 600; margin-right: .75rem; }
-.cta.plain { background: transparent; color: var(--fg); border: 1px solid var(--line); }
-footer { border-top: 1px solid var(--line); padding: 1.75rem 0 3rem; color: var(--quiet); font-size: .9rem; display: flex; flex-wrap: wrap; justify-content: space-between; gap: .75rem; }
+nav .name { display: flex; align-items: center; gap: .55rem; margin-right: auto; color: var(--fg); font-weight: 700; }
+nav .name .mark { display: grid; grid-template-columns: 6px 6px; gap: 2px; }
+nav .name .mark i { width: 6px; height: 6px; background: var(--spare); border-radius: 1px; }
+nav .name .mark i:first-child { background: var(--busy); }
+nav .signin { border: 1px solid var(--line); border-radius: 999px; padding: .35rem 1rem; color: var(--fg); background: var(--panel); }
+.hero { text-align: center; padding: 4.5rem 0 3rem; }
+h1 { font-size: clamp(2.7rem, 8.2vw, 5.4rem); line-height: 1.02; letter-spacing: -.02em; margin: 0 0 1.4rem; }
+h1 em { display: block; background: linear-gradient(95deg, var(--spare), var(--sky)); -webkit-background-clip: text;
+  background-clip: text; color: transparent; padding-bottom: .08em; }
+.lede { font-size: 1.22rem; color: var(--quiet); max-width: 36rem; margin: 0 auto 2rem; }
+.actions { display: flex; flex-wrap: wrap; justify-content: center; gap: .75rem; }
+.button { border-radius: 999px; padding: .8rem 1.7rem; font-weight: 600; text-decoration: none; background: var(--btn);
+  color: var(--btn-fg); border: 1px solid var(--btn); }
+.button.plain { background: var(--panel); color: var(--fg); border-color: var(--line); }
+figure { margin: 4rem 0 0; }
+.fleet { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1rem; }
+.machine { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 1rem 1rem .8rem; text-align: left; }
+.cells { display: grid; grid-template-columns: repeat(8, 1fr); gap: 4px; }
+.cells i { aspect-ratio: 1; border-radius: 3px; background: var(--free); }
+.cells i.u { background: var(--busy); }
+.cells i.w { background: var(--spare); animation: land .5s ease-out both; }
+@keyframes land { from { background: var(--free); transform: translateY(-5px); } }
+.machine p { margin: .75rem 0 0; line-height: 1.35; }
+.machine strong { display: block; }
+.machine span { color: var(--quiet); font-size: .88rem; }
+figcaption { display: flex; flex-wrap: wrap; justify-content: center; gap: 1.25rem; margin-top: 1rem; font-size: .88rem; color: var(--quiet); }
+figcaption i { display: inline-block; width: .7rem; height: .7rem; border-radius: 2px; margin-right: .4rem; background: var(--spare); }
+figcaption .u i { background: var(--busy); }
+figcaption .f i { background: var(--free); border: 1px solid var(--line); }
+section { padding: 5rem 0 0; }
+h2 { font-size: clamp(2rem, 4.5vw, 2.9rem); line-height: 1.12; text-align: center; margin: 0 0 2rem; }
+.install { background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 1.25rem; max-width: 46rem; margin: 0 auto; }
+.install > input { position: absolute; opacity: 0; }
+.install > label { display: inline-block; cursor: pointer; padding: .35rem 1rem; border-radius: 999px; color: var(--quiet); font-size: .95rem; }
+.install > input:checked + label { background: var(--free); color: var(--fg); }
+.term { display: none; margin-top: .9rem; align-items: center; gap: .75rem; background: var(--bg); border: 1px solid var(--line);
+  border-radius: 10px; padding: .8rem .8rem .8rem 1rem; }
+.pick { display: none; margin: .9rem 0 0; align-items: center; flex-wrap: wrap; gap: .8rem; color: var(--quiet); font-size: .95rem; }
+#mac:checked ~ .pick.mac { display: flex; }
+#mac:checked ~ .term.mac, #win:checked ~ .term.win { display: flex; }
+code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: .88em; }
+.term code { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.term button { font: inherit; font-size: .85rem; cursor: pointer; background: transparent; color: var(--fg); border: 1px solid var(--line); border-radius: 8px; padding: .3rem .8rem; }
+ol.steps { list-style: none; margin: 2.25rem auto 0; padding: 0; max-width: 46rem; counter-reset: s; }
+ol.steps li { counter-increment: s; display: grid; grid-template-columns: 2.5rem 1fr; padding: .9rem 0; border-top: 1px solid var(--line); }
+ol.steps li::before { content: counter(s); font-family: ui-serif, "Iowan Old Style", Georgia, serif; font-size: 1.6rem; line-height: 1.2; color: var(--spare); }
+ol.steps p { margin: 0; color: var(--quiet); }
+ol.steps strong { color: var(--fg); display: block; }
+.flow { display: grid; grid-template-columns: repeat(4, 1fr); gap: 2.25rem; }
+.flow div { position: relative; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 1.1rem; }
+.flow div + div::before { content: ""; position: absolute; left: -2.25rem; top: 50%; width: 2.25rem; height: 2px;
+  background: linear-gradient(90deg, transparent, var(--spare)); }
+.flow h3, .list h3 { font-size: 1.02rem; margin: 0 0 .3rem; }
+.flow p, .list p { margin: 0; color: var(--quiet); font-size: .95rem; }
+.list { display: grid; grid-template-columns: repeat(3, 1fr); column-gap: 2rem; }
+.list div { border-top: 1px solid var(--line); padding: 1.1rem 0 1.4rem; }
+.list h3 a { color: var(--fg); text-decoration-color: var(--spare); }
+.center { text-align: center; color: var(--quiet); max-width: 40rem; margin: 1.5rem auto 0; }
+footer { margin-top: 6rem; border-top: 1px solid var(--line); padding: 1.75rem 0 3rem; color: var(--quiet); font-size: .9rem;
+  display: flex; flex-wrap: wrap; justify-content: space-between; gap: .75rem; }
 footer a { color: inherit; }
+@media (max-width: 52rem) { .flow { grid-template-columns: 1fr; gap: 1.5rem; }
+  .flow div + div::before { left: 50%; top: -1.5rem; width: 2px; height: 1.5rem; background: linear-gradient(transparent, var(--spare)); }
+  .list { grid-template-columns: 1fr 1fr; } }
+@media (max-width: 36rem) { .fleet, .list { grid-template-columns: 1fr; } nav a.wide { display: none; } .hero { padding-top: 2.5rem; } }
+@media (prefers-reduced-motion: reduce) { .cells i.w { animation: none; } html { scroll-behavior: auto; } }
 </style>
 </head>
 <body>
 <div class="wrap">
   <nav>
-    <a class="name" href="/">sparepool</a>
-    <span><a href="#stages">Recipes</a><a href="#how">How it works</a><a href="#trust">Trust</a><a href="https://github.com/OptiFlume/sparepool">GitHub</a></span>
+    <a class="name" href="/"><span class="mark"><i></i><i></i><i></i><i></i></span>sparepool</a>
+    <a class="wide" href="#how">How it works</a>
+    <a class="wide" href="#uses">What to run</a>
+    <a class="wide" href="https://github.com/OptiFlume/sparepool">GitHub</a>
+    <a class="signin" href="/signin">Sign in</a>
   </nav>
 
   <header class="hero">
-    <h1>The machines you already own, doing the work you pay vendors for.</h1>
-    <p class="lede">From first test to after deploy. Writing code got fast; building, testing, evals, security checks and monitoring still take hours and vendor bills. sparepool runs that work on the spare room of your Macs and PCs, and gives the room back the moment someone needs their machine. Open source, no account.</p>
-    <a class="cta" href="#start">Get started</a><a class="cta plain" href="https://github.com/OptiFlume/sparepool">Read the code</a>
-    <p class="label">Install on macOS (Python 3.9+ is already there)</p>
-    <pre>curl -fsSL https://sparepool.dev/install.py | python3 -</pre>
-    <p class="label">Install on Windows (PowerShell, Python from python.org)</p>
-    <pre>irm https://sparepool.dev/install.py | py -</pre>
+    <h1>Your spare machines, <em>put to work.</em></h1>
+    <p class="lede">Run tests, builds and evals on the Macs and PCs you already own. Each one lends only the room you are not using, and takes it back when you need it.</p>
+    <p class="actions"><a class="button" href="#start">Add a machine</a><a class="button plain" href="https://github.com/OptiFlume/sparepool">Read the code</a></p>
+    <figure>
+      <div class="fleet" aria-hidden="true">
+      <div class="machine"><div class="cells"><i class="u"></i><i class="u"></i><i class="u"></i><i class="u"></i><i class="u"></i><i class="u"></i><i class="w" style="animation-delay:278ms"></i><i class="w" style="animation-delay:306ms"></i><i class="u"></i><i class="u"></i><i class="u"></i><i class="u"></i><i class="u"></i><i class="w" style="animation-delay:334ms"></i><i class="w" style="animation-delay:362ms"></i><i></i><i class="u"></i><i class="u"></i><i class="u"></i><i class="u"></i><i class="w" style="animation-delay:390ms"></i><i class="w" style="animation-delay:418ms"></i><i></i><i></i><i class="u"></i><i class="u"></i><i class="u"></i><i class="w" style="animation-delay:446ms"></i><i></i><i></i><i></i><i></i></div><p><strong>MacBook</strong><span>you are working on it</span></p></div>
+      <div class="machine"><div class="cells"><i class="u"></i><i class="u"></i><i class="w" style="animation-delay:474ms"></i><i class="w" style="animation-delay:502ms"></i><i class="w" style="animation-delay:530ms"></i><i class="w" style="animation-delay:558ms"></i><i class="w" style="animation-delay:586ms"></i><i class="w" style="animation-delay:614ms"></i><i class="u"></i><i class="w" style="animation-delay:642ms"></i><i class="w" style="animation-delay:670ms"></i><i class="w" style="animation-delay:698ms"></i><i class="w" style="animation-delay:726ms"></i><i class="w" style="animation-delay:754ms"></i><i class="w" style="animation-delay:782ms"></i><i class="w" style="animation-delay:810ms"></i><i class="w" style="animation-delay:838ms"></i><i class="w" style="animation-delay:866ms"></i><i class="w" style="animation-delay:894ms"></i><i class="w" style="animation-delay:922ms"></i><i class="w" style="animation-delay:950ms"></i><i class="w" style="animation-delay:978ms"></i><i class="w" style="animation-delay:1006ms"></i><i class="w" style="animation-delay:1034ms"></i><i class="w" style="animation-delay:1062ms"></i><i class="w" style="animation-delay:1090ms"></i><i class="w" style="animation-delay:1118ms"></i><i class="w" style="animation-delay:1146ms"></i><i class="w" style="animation-delay:1174ms"></i><i class="w" style="animation-delay:1202ms"></i><i></i><i></i></div><p><strong>Mac mini</strong><span>nobody at the keyboard</span></p></div>
+      <div class="machine"><div class="cells"><i class="u"></i><i class="w" style="animation-delay:1230ms"></i><i class="w" style="animation-delay:1258ms"></i><i class="w" style="animation-delay:1286ms"></i><i class="w" style="animation-delay:1314ms"></i><i class="w" style="animation-delay:1342ms"></i><i class="w" style="animation-delay:1370ms"></i><i class="w" style="animation-delay:1398ms"></i><i class="w" style="animation-delay:1426ms"></i><i class="w" style="animation-delay:1454ms"></i><i class="w" style="animation-delay:1482ms"></i><i class="w" style="animation-delay:1510ms"></i><i class="w" style="animation-delay:1538ms"></i><i class="w" style="animation-delay:1566ms"></i><i class="w" style="animation-delay:1594ms"></i><i class="w" style="animation-delay:1622ms"></i><i class="w" style="animation-delay:1650ms"></i><i class="w" style="animation-delay:1678ms"></i><i class="w" style="animation-delay:1706ms"></i><i class="w" style="animation-delay:1734ms"></i><i class="w" style="animation-delay:1762ms"></i><i></i><i></i><i></i><i class="w" style="animation-delay:1790ms"></i><i class="w" style="animation-delay:1818ms"></i><i></i><i></i><i></i><i></i><i></i><i></i></div><p><strong>Windows PC</strong><span>idle</span></p></div>
+      </div>
+      <figcaption><span class="u"><i></i>you are using it</span><span><i></i>running your work</span><span class="f"><i></i>free</span></figcaption>
+    </figure>
   </header>
 
-  <section id="stages">
-    <h2>From first test to after deploy</h2>
-    <div class="grid">
-      <div><h3>Build</h3><p>Docker images, Swift and Xcode builds, Python wheels, on a spare Mac instead of a paid build minute. <a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/build.md">Recipe</a></p></div>
-      <div><h3>Test</h3><p>A test suite cut into pieces by how long each file takes; Playwright in Chromium, Firefox and WebKit; a matrix across macOS versions in throwaway VMs. <a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/test.md">Recipe</a></p></div>
-      <div><h3>AI evals on local models</h3><p>Batches of prompts through Ollama or MLX on idle Apple Silicon. Prompts and answers go only to your pool's machines and the scheduler you use; run your own scheduler to keep them all at home. <a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/evals.md">Recipe</a></p></div>
-      <div><h3>Security</h3><p>pip-audit, npm audit and osv-scanner across every repository, and a fuzzer on the idle hours. <a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/security.md">Recipe</a></p></div>
-      <div><h3>Launch</h3><p>A load test of your own site from several of your machines before it goes live. <a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/launch.md">Recipe</a></p></div>
-      <div><h3>After deploy</h3><p>Uptime, TLS and DNS checks of your own endpoints from your machines, on a schedule. <a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/after-deploy.md">Recipe</a></p></div>
-    </div>
-    <p>Each recipe says what it replaces and that vendor's list price, with a link to the source: <a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/README.md">the costs side by side</a>.</p>
-  </section>
-
   <section id="start">
-    <h2>Three commands to a pool</h2>
-    <div class="steps">
-      <div class="step"><h3>Make a group</h3><p>On the machine you work from. It joins the group and holds its owner key.</p><pre>sparepool create our-macs</pre></div>
-      <div class="step"><h3>Invite your machines</h3><p>Each gets its own join code, on your clipboard, never on screen.</p><pre>sparepool invite kitchen-air
-<span class="c"># on that machine:</span>
-sparepool join &lt;code&gt;</pre></div>
-      <div class="step"><h3>Run your checks</h3><p>Your project travels with the job, so the machines need nothing but sparepool.</p><pre>sparepool pytest --ship --wait</pre></div>
+    <h2>Add a machine in a minute</h2>
+    <div class="install">
+      <input type="radio" name="os" id="mac" checked><label for="mac">macOS</label>
+      <input type="radio" name="os" id="win"><label for="win">Windows</label>
+      <p class="pick mac"><a class="button" href="/sparepool.pkg">Download for Mac</a> <span>or paste this into Terminal:</span></p>
+      <div class="term mac"><code id="cmd-mac">curl -fsSL https://sparepool.dev/install.py | python3 -</code><button type="button" data-copy="cmd-mac">Copy</button></div>
+      <div class="term win"><code id="cmd-win">irm https://sparepool.dev/install.py | py -</code><button type="button" data-copy="cmd-win">Copy</button></div>
     </div>
-    <p>Prefer clicking? <code>sparepool ui</code> opens a page in your browser with Lend, Watch and Pause, every machine in the group, and each job's output.</p>
+    <ol class="steps">
+      <li><p><strong>Install</strong>Open the download, or paste the line. On Windows it needs Python from python.org.</p></li>
+      <li><p><strong>Press Allow</strong>Your browser opens. Sign in, and the machine is yours. Do the same on every machine you own.</p></li>
+      <li><p><strong>Run your tests</strong>In a project folder, type <code>sparepool test</code>, or <code>sparepool run "npm test"</code> for any command. Each run gets a fresh Linux machine, and your files travel with it.</p></li>
+    </ol>
   </section>
 
   <section id="how">
     <h2>How it works</h2>
-    <div class="grid">
-      <div><h3>It measures what is spare</h3><p>Each machine reads its own memory, processors, power and whether its owner is at the keyboard, and offers only what it can lend right now.</p></div>
-      <div><h3>It gives room back at once</h3><p>When the owner needs their machine, running work is frozen or handed back, and another machine picks it up.</p></div>
-      <div><h3>It cuts work into pieces</h3><p>A test suite is split into small pieces that run anywhere in the group and can safely run again.</p></div>
-      <div><h3>New machines only watch</h3><p>A machine that joins reports what it could lend and runs nothing, until its own owner runs <code>sparepool lend</code>.</p></div>
+    <div class="flow">
+      <div><h3>You send work</h3><p>A test suite or a list of commands, with the project it needs.</p></div>
+      <div><h3>It is cut into pieces</h3><p>Small ones, each safe to run again somewhere else.</p></div>
+      <div><h3>Your machines take them</h3><p>As many as fit in the memory and processors they have spare.</p></div>
+      <div><h3>Results come back</h3><p>If you need a machine, its piece is paused or moves to another.</p></div>
     </div>
   </section>
 
-  <section id="trust">
-    <h2>Two kinds of pool</h2>
-    <div class="grid">
-      <div><h3>Friends pool</h3><p>You and people you trust, with their agreement. It runs any work. This is sparepool today.</p></div>
-      <div><h3>Public pool, coming</h3><p>Strangers' machines. It starts with only a built-in menu of checks (HTTP, TLS, DNS) of targets the sender has proven it owns. A stranger's machine can see what is sent to it, so your code and secrets never go there.</p></div>
+  <section id="uses">
+    <h2>From first test to after deploy</h2>
+    <div class="list">
+      <div><h3><a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/build.md">Build</a></h3><p>Docker images, Swift and Xcode builds and Python wheels on a spare Mac, not a paid build minute.</p></div>
+      <div><h3><a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/test.md">Test</a></h3><p>A test suite cut into pieces by how long each file takes, Playwright in three browsers, a matrix of macOS versions.</p></div>
+      <div><h3><a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/evals.md">AI evals</a></h3><p>Batches of prompts through Ollama or MLX on idle Apple Silicon. Prompts and answers stay on your machines and the scheduler you use.</p></div>
+      <div><h3><a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/security.md">Security</a></h3><p>pip-audit, npm audit and osv-scanner across every repository, and a fuzzer in the idle hours.</p></div>
+      <div><h3><a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/launch.md">Launch</a></h3><p>A load test of your own site from several of your machines before it goes live.</p></div>
+      <div><h3><a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/after-deploy.md">After deploy</a></h3><p>Uptime, TLS and DNS checks of your own endpoints, on a schedule.</p></div>
     </div>
-    <div class="note" style="margin-top:1.5rem"><p>A piece runs as the machine's user and can read what that user can, so run only work you wrote, on machines whose owners agreed. Every machine has its own key, every connection is encrypted, and groups never see each other.</p></div>
-    <div class="grid" style="margin-top:1.5rem">
-      <div><h3>A hosted coordinator</h3><p>Groups meet at <code>pool.sparepool.dev</code>, run by OptiFlume at no cost on one machine, so it can be down at times. Machines wait and carry on.</p></div>
-      <div><h3>Or run your own</h3><p>Put the scheduler on one of your own Macs and nothing leaves your network. <a href="https://github.com/OptiFlume/sparepool#run-your-own-scheduler">How</a>.</p></div>
-      <div><h3>Open source</h3><p>Apache 2.0, Python's standard library only, macOS and Windows. Contributions welcome.</p></div>
+    <p class="center">Each recipe says what it replaces and that vendor's list price: <a href="https://github.com/OptiFlume/sparepool/blob/main/docs/recipes/README.md">the costs side by side</a>.</p>
+  </section>
+
+  <section id="trust">
+    <h2>Your machines, your rules</h2>
+    <div class="list">
+      <div><h3>In a sandbox</h3><p>Work runs in a throwaway Linux machine on your Mac, deleted when it ends. It cannot see your files. Needs a Mac with Apple silicon, for now.</p></div>
+      <div><h3>You choose when</h3><p>Any time it has room, only when you are away, or only at night. <code>sparepool pause</code> stops a machine at once.</p></div>
+      <div><h3>Private by account</h3><p>Every machine has its own key, and accounts never see each other. Your first machine sends work; the others only run it until you <a href="/machines">say so</a>.</p></div>
+      <div><h3>Hosted or your own</h3><p>Machines meet at <code>pool.sparepool.dev</code>, one server that can be down at times. Or <a href="https://github.com/OptiFlume/sparepool#run-your-own-scheduler">run your own</a>.</p></div>
+      <div><h3>Without an account</h3><p>The command line can still make a pool with join codes. <a href="https://github.com/OptiFlume/sparepool#readme">Read how</a>.</p></div>
+      <div><h3>Open source</h3><p>Apache 2.0, Python's standard library only, macOS and Windows.</p></div>
     </div>
   </section>
 
   <footer>
-    <span>sparepool · Apache 2.0 · <a href="https://github.com/OptiFlume/sparepool">github.com/OptiFlume/sparepool</a></span>
+    <span>sparepool, Apache 2.0. <a href="https://github.com/OptiFlume/sparepool">github.com/OptiFlume/sparepool</a></span>
     <span>Made by <a href="https://optiflume.ai/?utm_source=sparepool&amp;utm_medium=site">OptiFlume</a></span>
   </footer>
 </div>
+<script>for (const b of document.querySelectorAll("button[data-copy]")) b.addEventListener("click", () => navigator.clipboard.writeText(document.getElementById(b.dataset.copy).textContent.trim()).then(() => { b.textContent = "Copied"; setTimeout(() => { b.textContent = "Copy"; }, 1600); }));</script>
 </body>
 </html>

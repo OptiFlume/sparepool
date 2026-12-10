@@ -37,7 +37,7 @@ One piece per machine you want sending load (here three):
 
 ```sh
 C='export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"; TARGET=https://staging.your-site.example; uvx locust -f locustfile.py --headless -u 50 -r 10 -t 2m --host "$TARGET" --csv "$SPAREPOOL_OUT/run" --only-summary'
-sparepool submit --ship --cwd . --os darwin --name load-test --need-gb 1 --full-speed --cmd "$C" --cmd "$C" --cmd "$C" --wait --results ./out
+sparepool submit --ship --cwd . --direct --os darwin --name load-test --need-gb 1 --full-speed --cmd "$C" --cmd "$C" --cmd "$C" --wait --results ./out
 ```
 
 - `--full-speed` sends the pieces only to machines whose owner is away, so the
@@ -69,7 +69,7 @@ export default function () {
 
 ```sh
 C='export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"; k6 run -e TARGET=https://staging.your-site.example --summary-export "$SPAREPOOL_OUT/summary.json" script.js'
-sparepool submit --ship --cwd . --os darwin --name k6 --need-gb 1 --full-speed --cmd "$C" --cmd "$C" --wait --results ./out
+sparepool submit --ship --cwd . --direct --os darwin --name k6 --need-gb 1 --full-speed --cmd "$C" --cmd "$C" --wait --results ./out
 ```
 
 Install k6 on each lending Mac: `brew install k6`.

@@ -12,6 +12,7 @@ the change up within seconds. Settings belong to the Mac they are set on.
 import json
 import os
 import re
+import time
 
 DEFAULTS = {
     "cache_share": 0.5,       # share of the file cache counted as lendable
@@ -25,7 +26,10 @@ DEFAULTS = {
     "cool_down_s": 60.0,      # after giving room back, wait this long before asking for more work
     "lend_on_battery": 0,     # 1: a laptop lends on battery too; 0: only on mains power
     "max_heat": 1,            # lend up to this heat (0 nominal, 1 fair, 2 serious); above it, work freezes
-    "vm_slots": 0,            # VM pieces this Mac may run at once (0: none; at most 2 macOS VMs run on a Mac)
+    "lend_when": "any time",  # or "away" (only while nobody uses it), or hours: "22:00-07:00" (`sparepool schedule`)
+    "vm_slots": 2,            # sandboxed (VM) pieces this Mac may run at once, if it has Tart (0: none)
+    "vm_local": 0,            # 1: senders may also name one of this Mac's own VMs, with whatever is inside it
+    "allow_direct": 0,        # 1: work may run on this machine itself, outside a sandbox, if its sender asks
     "results_mb": 200,        # the most a piece may send back from $SPAREPOOL_OUT
     # For pools with people you do not know (`sparepool join CODE --strangers` sets all three):
     "only_vm": 0,             # 1: run work only inside a throwaway VM, cut off from this home's network
@@ -48,6 +52,9 @@ def _checked(changes):
             if value not in GIVE_BACK:
                 raise ValueError("unknown give-back rule %r (known: %s)" % (value, ", ".join(sorted(GIVE_BACK))))
             out[name] = value
+            continue
+        if name == "lend_when":
+            out[name] = read_when(value)
             continue
         if isinstance(DEFAULTS[name], str):
             out[name] = str(value).strip()
@@ -187,6 +194,100 @@ def offer(reading, machine, running):
     return {"gb": round(max(0.0, lendable_gb(reading) - promised), 2), "cores": max(0, int(cores)), "away": away}
 
 
+# --- when this machine lends: its schedule ---------------------------------
+
+def read_when(text):
+    """A schedule as its owner may type it, in the form it is kept in: "any time", "away" or "22:00-07:00"."""
+    said = " ".join(str(text).strip().lower().replace("-", " - ").replace("–", " - ").split())
+    if said in ("any time", "anytime", "any - time", "always"):
+        return "any time"
+    if said in ("away", "when away", "when i am away", "only away"):
+        return "away"
+    if said in ("night", "nights", "at night"):
+        return "22:00-07:00"
+    clock = r"(noon|midnight|\d{1,2}(?::\d\d)? ?(?:am|pm)?)"
+    hours = re.fullmatch("(?:from )?%s (?:-|to|until) %s" % (clock, clock), said)
+    if not hours:
+        raise ValueError("say when it lends: any-time, away, nights, or hours such as 22:00-07:00 or 10pm-7am")
+    start, end = (_minutes(t) for t in hours.groups())
+    if start == end:
+        raise ValueError("those hours start and end at the same time; for all day, say any-time")
+    return "%02d:%02d-%02d:%02d" % (start // 60, start % 60, end // 60, end % 60)
+
+
+def _minutes(clock):
+    """Minutes since midnight of "22:00", "10pm" or "noon"."""
+    if clock in ("noon", "midnight"):
+        return 720 if clock == "noon" else 0
+    h, m, half = re.fullmatch(r"(\d{1,2})(?::(\d\d))? ?(am|pm)?", clock).groups()
+    h, m = int(h), int(m or 0)
+    if half and not 1 <= h <= 12 or h > 24 or m > 59 or (h == 24 and m):
+        raise ValueError("%r is not a time of day" % clock)
+    if half:
+        h = h % 12 + (12 if half == "pm" else 0)
+    return (h % 24) * 60 + m
+
+
+def say_clock(minutes):
+    """"10 pm", "7:30 am", "noon", "midnight"."""
+    if minutes in (0, 720):
+        return "noon" if minutes else "midnight"
+    h, m = divmod(minutes, 60)
+    return "%d%s %s" % (h % 12 or 12, ":%02d" % m if m else "", "am" if h < 12 else "pm")
+
+
+def _hours(when):
+    return tuple(int(t[:2]) * 60 + int(t[3:]) for t in when.split("-"))
+
+
+def say_when(when):
+    """The schedule in words that finish "This machine lends ..."."""
+    if when == "any time":
+        return "any time it has room"
+    if when == "away":
+        return "only while nobody is using it"
+    start, end = _hours(when)
+    return "every day from %s to %s" % (say_clock(start), say_clock(end))
+
+
+def inside_hours(when, clock):
+    """Whether this time of day (minutes since midnight, the machine's own) is inside hours like "22:00-07:00"."""
+    start, end = _hours(when)
+    return start <= clock < end if start < end else clock >= start or clock < end
+
+
+def now_minutes():
+    here = time.localtime()
+    return here.tm_hour * 60 + here.tm_min
+
+
+def not_now(reading, clock=None):
+    """Why this machine's schedule keeps it from lending right now, or ""."""
+    when = settings["lend_when"]
+    if when == "any time":
+        return ""
+    if when == "away":
+        return "" if owner_is_away(reading) else "someone is using it"
+    if inside_hours(when, now_minutes() if clock is None else clock):
+        return ""
+    return "outside its hours, %s to %s" % tuple(say_clock(t) for t in _hours(when))
+
+
+def say_now(mode, when, clock=None):
+    """One sentence on how the schedule stands this minute."""
+    if mode != "lend":
+        return "Lending is off, so nothing runs whatever the schedule says."
+    if when == "any time":
+        return "It is lending now."
+    if when == "away":
+        return "It starts when nobody has touched it for %d minutes, and stops when someone does." % (
+            settings["away_after_s"] // 60)
+    start, end = _hours(when)
+    if inside_hours(when, now_minutes() if clock is None else clock):
+        return "It is lending now, until %s." % say_clock(end)
+    return "It is not lending now. It starts at %s." % say_clock(start)
+
+
 # --- when to give room back ----------------------------------------------
 
 def _frozen_too_long(running):
@@ -294,6 +395,39 @@ def strangers_offer():
             "vm_registries": [r.strip() for r in settings["vm_registries"].split(",") if r.strip()]}
 
 
+def may_run_directly(piece, offer, machine):
+    """May this piece, which asks for no sandbox, run on the machine itself?
+
+    The sandbox is the rule. Running directly needs the owner's yes every time
+    (offer["direct"], `sparepool config allow_direct=1`): a direct run can read
+    their files, and sparepool cannot yet tell their own work from a friend's.
+    It also needs a reason: the sender asked (piece["direct"]), or the work must
+    run on Windows, which has no sandbox here. Strangers' work never gets this
+    far: only_vm refuses it first.
+    """
+    if not offer.get("direct"):
+        return False
+    return bool(piece.get("direct")) or piece.get("os") == "win32"
+
+
+REGISTRY_IMAGE = re.compile(
+    r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9-]+)+(?::\d{1,5})?|[a-z0-9][a-z0-9-]*:\d{1,5})"   # a host with a dot or a port
+    r"(?:/[a-z0-9]+(?:[._-]+[a-z0-9]+)*)+"                                                        # /org/name: never . or ..
+    r"(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?(?:@sha256:[0-9a-f]{64})?")
+
+
+def is_registry_image(image):
+    """An image in a registry, e.g. ghcr.io/org/name:tag, which any Mac with Tart can pull. A slash alone
+    proves nothing: to Tart, "my-vm/" and "x/../my-vm" are the Mac owner's own VM called my-vm."""
+    return isinstance(image, str) and REGISTRY_IMAGE.fullmatch(image) is not None
+
+
+def says_where(piece):
+    """Whether a piece says where it may run: in a sandbox, or directly on a machine whose owner allows it.
+    A sparepool from before sandboxes says neither, and no machine would ever take it."""
+    return bool(piece.get("vm") or piece.get("direct") or piece.get("os") == "win32")
+
+
 def suits(piece, offer, machine):
     """Can this machine run this piece now? Its system must match, full-speed work needs the owner away,
     and a VM piece needs a free VM slot and its image (or an image in a registry, which it can pull)."""
@@ -303,6 +437,8 @@ def suits(piece, offer, machine):
         return False
     if offer.get("only_vm") and (not piece.get("vm") or piece.get("setup")):
         return False                       # others' work only inside a VM, and no setup on the Mac itself
+    if not piece.get("vm") and not may_run_directly(piece, offer, machine):
+        return False
     if piece.get("vm"):
         spec = json.loads(piece["vm"]) if isinstance(piece["vm"], str) else piece["vm"]
         if offer.get("vm_slots", 0) < 1:
@@ -315,7 +451,7 @@ def suits(piece, offer, machine):
                 return False
             guest = guess_guest(image)
         else:
-            if "/" not in image and image not in local:
+            if not is_registry_image(image) and image not in local:
                 return False               # a local image only where it is; a registry image anywhere
             guest = local.get(image) or spec.get("guest") or "darwin"
         if guest == "darwin" and offer.get("macos_free", 0) < 1:

@@ -28,7 +28,7 @@ library only) into a folder with a `prompts.jsonl` of one
 `{"id": ..., "prompt": ..., "expect": ...}` per line, and commit both.
 
 ```sh
-sparepool submit --ship --cwd . --os darwin --name evals --need-gb 2 \
+sparepool submit --ship --cwd . --direct --os darwin --name evals --need-gb 2 \
   --cmd 'python3 ollama_eval.py prompts.jsonl 0 3' \
   --cmd 'python3 ollama_eval.py prompts.jsonl 1 3' \
   --cmd 'python3 ollama_eval.py prompts.jsonl 2 3' \
@@ -54,7 +54,7 @@ model and the machine.
 The same idea with Apple's MLX, which runs models on the Mac's GPU, one prompt per piece:
 
 ```sh
-sparepool submit --ship --cwd . --os darwin --name evals-mlx --need-gb 4 \
+sparepool submit --ship --cwd . --direct --os darwin --name evals-mlx --need-gb 4 \
   --setup 'python3 -m venv .venv && .venv/bin/pip install -q mlx-lm' \
   --cmd '.venv/bin/mlx_lm.generate --model mlx-community/Qwen2.5-0.5B-Instruct-4bit --prompt "$(sed -n 1p prompts.txt)" > "$SPAREPOOL_OUT/1.txt"' \
   --cmd '.venv/bin/mlx_lm.generate --model mlx-community/Qwen2.5-0.5B-Instruct-4bit --prompt "$(sed -n 2p prompts.txt)" > "$SPAREPOOL_OUT/2.txt"' \

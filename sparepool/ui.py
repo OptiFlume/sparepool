@@ -23,7 +23,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import __version__
-from . import cli
+from . import cli, policy
 
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui")
 FILES = {"/": ("index.html", "text/html; charset=utf-8"),
@@ -66,13 +66,11 @@ def _tail_lines(path, n):
     return lines
 
 
-def _mode():
-    try:
-        with open(cli._path("mode")) as f:
-            mode = f.read().strip()
-    except OSError:
-        return "lend"                     # the agent's own default with no mode file
-    return mode if mode in cli.MODES else "lend"
+def _schedule():
+    """When this machine lends, as its owner set it (`sparepool schedule`)."""
+    policy.follow(cli._path("config.json"))
+    when = policy.settings["lend_when"]
+    return {"when": when, "says": policy.say_when(when), "now": policy.say_now(cli.read_mode(), when)}
 
 
 def _pool_url():
@@ -91,22 +89,25 @@ def state():
     answer = {
         "version": __version__,
         "now": now,
-        "machine": {"name": joined.get("name") or cli._this_machine(), "mode": _mode(),
+        "machine": {"name": joined.get("name") or cli._this_machine(), "mode": cli.read_mode(),
                     "runs_scheduler": not joined and url is not None,
                     "minutes": [l for l in lines if now - l.get("t", 0) < 3600]},
+        "schedule": _schedule(),
         "pool": {"url": url, "group": joined.get("group"), "joined": bool(joined)},
         "status": None,
         "note": None,                     # how things are, not a fault
         "error": None,
     }
     if url is None:
-        answer["error"] = "This machine is in no pool yet."
+        answer["error"] = "This machine is not connected yet. Run `sparepool login` in a terminal."
         return answer
     try:
         answer["status"] = cli._client().status()
     except urllib.error.HTTPError as e:
         if e.code == 403:                 # a lend key may not see the pool: that is the design, not a fault
-            answer["note"] = "This machine lends to the pool; only machines that give it work see the whole pool."
+            why = cli._why(e)             # an account's coordinator says where its owner can change this
+            answer["note"] = (why[0].upper() + why[1:] + "." if "only runs work" in why else
+                              "This machine lends to the pool; only machines that give it work see the whole pool.")
         else:
             answer["error"] = "The scheduler refused: %s" % cli._why(e)
     except (OSError, ValueError) as e:
@@ -133,6 +134,13 @@ def act(path, body):
             raise Refused(400, "A mode is lend, watch or pause.")
         cli.write_mode(mode)
         return {"mode": mode}
+    if path == "/api/schedule":
+        try:
+            os.makedirs(cli.HOME, mode=0o700, exist_ok=True)
+            policy.save(cli._path("config.json"), {"lend_when": str(body.get("when"))})
+        except ValueError as e:
+            raise Refused(400, str(e)[0].upper() + str(e)[1:] + ".")
+        return _schedule()
     if path == "/api/invite":
         name = _check_name(body.get("name"))
         try:

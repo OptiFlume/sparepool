@@ -97,7 +97,7 @@ def pieces(cwd, python, files, seconds=None, target_s=0, need_gb=1.0, need_cores
 
 def files_of(piece):
     """The test files a piece runs, read back from its command."""
-    return [a for a in shlex.split(piece["cmd"]) if a.endswith(".py")]
+    return [a for a in shlex.split(piece["cmd"].rsplit("-m pytest", 1)[-1]) if a.endswith(".py")]
 
 
 # --- remembering how long each file took --------------------------------
@@ -116,11 +116,12 @@ def recall(home, cwd):
 
 
 def remember(home, cwd, job):
-    """Keep how long each file took, from pieces that ran one file and passed or failed normally."""
+    """Keep how long each file took, from pieces that ran one file and passed or failed normally. A piece in
+    a VM says nothing: most of its time went on getting the VM ready."""
     learned = {}
     for p in job["pieces"]:
         ran = files_of(p)
-        if len(ran) == 1 and p["seconds"] is not None and not p["note"]:
+        if len(ran) == 1 and p["seconds"] is not None and not p["note"] and not p.get("vm"):
             learned[ran[0]] = p["seconds"]
     if not learned:
         return 0

@@ -5,7 +5,7 @@ import tempfile
 import time
 import unittest
 
-from sparepool import cli, policy, vm
+from sparepool import cli, policy, sandbox, vm
 from sparepool.agent import Agent
 from sparepool.scheduler import Store
 
@@ -380,6 +380,16 @@ class TheFourthReviewsDriver(unittest.TestCase):
     def setUp(self):
         policy.reset()
         self.addCleanup(policy.reset)
+        before = os.environ.get("TART_HOME")                  # never the VMs this Mac really has
+        self.addCleanup(lambda: os.environ.pop("TART_HOME") if before is None
+                        else os.environ.update(TART_HOME=before))
+        os.environ["TART_HOME"] = tempfile.mkdtemp()
+
+    def has_vm(self, name):
+        os.makedirs(os.path.join(os.environ["TART_HOME"], "vms", name))
+
+    def asked(self, log, word):
+        return [line.split()[1:] for line in open(log) if line.split()[0] == word]
 
     def fake_tart(self, os_name="linux", clone_ok=True):
         """A tart that records what it is asked, so the driver can run without VMs."""
@@ -391,7 +401,7 @@ class TheFourthReviewsDriver(unittest.TestCase):
                     + 'case "$1" in\n'
                     + '  clone) exit %d;;\n' % (0 if clone_ok else 1)
                     + '  get) echo \'{"OS": "%s"}\';;\n' % os_name
-                    + '  run) sleep 30;;\n'
+                    + '  run) sleep 1;;\n'
                     + "esac\nexit 0\n")
         os.chmod(script, 0o755)
         real = vm.tart
@@ -425,6 +435,49 @@ class TheFourthReviewsDriver(unittest.TestCase):
         self.assertEqual(self.calls(log)[-2:], ["stop", "delete"])   # and its own clone is cleaned up
         self.assertIn("only Linux", open(path[:-len(".vm.json")] + ".vm.failed").read())
 
+    def test_the_ready_made_vm_is_copied_when_there_is_one(self):
+        log = self.fake_tart(os_name="darwin")                # so it stops right after the copy
+        self.drive(linux_only=True)
+        self.assertEqual(self.asked(log, "clone")[0][0], sandbox.IMAGES["linux"])
+        self.has_vm(sandbox.ready_name())
+        os.unlink(log)
+        self.drive(linux_only=True)
+        self.assertEqual([c[0] for c in self.asked(log, "clone")], [sandbox.ready_name()])
+
+    def test_another_image_is_never_swapped_for_it(self):
+        self.has_vm(sandbox.ready_name())
+        log = self.fake_tart(os_name="darwin")
+        self.drive(linux_only=True, image="ghcr.io/cirruslabs/debian:latest")
+        self.assertEqual([c[0] for c in self.asked(log, "clone")], ["ghcr.io/cirruslabs/debian:latest"])
+
+    def test_a_ready_made_vm_that_cannot_be_copied_gives_way_to_the_image(self):
+        self.has_vm(sandbox.ready_name())
+        log = self.fake_tart(clone_ok=False)
+        self.drive()
+        self.assertEqual([c[0] for c in self.asked(log, "clone")], [sandbox.ready_name(), sandbox.IMAGES["linux"]])
+
+    def test_making_one_takes_its_name_only_when_done_and_removes_the_last(self):
+        self.has_vm("sparepool-ready-0123456789ab")
+        self.has_vm("sparepool-ready-01234567-0")             # a clone of an agent that happens to be named "ready"
+        log = self.fake_tart()
+        self.assertEqual(vm.make_ready(), "")
+        made = sandbox.ready_name()
+        making = made.replace("ready", "making")
+        self.assertEqual(self.asked(log, "rename"), [[making, made]])
+        self.assertEqual(sorted(set(c[0] for c in self.asked(log, "delete"))),
+                         sorted([making, "sparepool-ready-0123456789ab"]))
+        self.assertIsNone(vm.ready())                         # (the fake tart makes no folder)
+
+    def test_making_one_that_fails_leaves_the_last_one_be(self):
+        self.has_vm("sparepool-ready-0123456789ab")
+        log = self.fake_tart(clone_ok=False)
+        self.assertTrue(vm.make_ready())
+        self.assertNotIn(["sparepool-ready-0123456789ab"], self.asked(log, "delete"))
+        self.assertEqual(self.asked(log, "rename"), [])
+
+    def test_its_name_is_not_offered_nor_swept(self):
+        self.assertTrue(sandbox.ready_name().startswith(vm.PREFIX))      # Inventory.images leaves these out
+        self.assertFalse(vm.is_my_clone(sandbox.ready_name(), "ready"))
 
 
 class TheFourthReviewsFindings(unittest.TestCase):

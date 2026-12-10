@@ -8,14 +8,14 @@ import threading
 import unittest
 from unittest import mock
 
-from sparepool import cli, ui
+from sparepool import cli, policy, ui
 from sparepool.client import Client
 from sparepool.scheduler import Hosted
 
 from .helpers import TRUE, Pool
 
 
-class Page(unittest.TestCase):
+class PageTest(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.home, True)
@@ -64,6 +64,8 @@ class Page(unittest.TestCase):
 
     # --- who may use it ------------------------------------------------------------
 
+
+class Page(PageTest):
     def test_the_api_needs_this_runs_secret(self):
         self.join_group()
         self.assertEqual(self.ask("GET", "/api/state", secret="")[0], 403)
@@ -121,7 +123,7 @@ class Page(unittest.TestCase):
     def test_a_machine_in_no_pool_says_so(self):
         status, s, _ = self.ask("GET", "/api/state")
         self.assertEqual(status, 200)
-        self.assertEqual(s["error"], "This machine is in no pool yet.")
+        self.assertIn("not connected yet. Run `sparepool login`", s["error"])
 
     def test_a_job_and_its_output(self):
         made = self.join_group()
@@ -191,3 +193,37 @@ class Page(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Schedule(PageTest):
+    def test_the_page_sets_when_this_machine_lends(self):
+        self.addCleanup(policy.reset)
+        self.join_group()
+        self.assertEqual(self.ask("GET", "/api/state")[1]["schedule"]["when"], "any time")
+        status, said, _ = self.ask("POST", "/api/schedule", {"when": "22:00-07:00"})
+        self.assertEqual((status, said["when"], said["says"]), (200, "22:00-07:00", "every day from 10 pm to 7 am"))
+        self.assertEqual(self.ask("GET", "/api/state")[1]["schedule"]["when"], "22:00-07:00")
+        with open(cli._path("config.json")) as f:
+            self.assertEqual(json.load(f), {"lend_when": "22:00-07:00"})     # what the agent reads
+
+    def test_one_it_cannot_read_is_refused_and_nothing_changes(self):
+        self.addCleanup(policy.reset)
+        self.join_group()
+        for bad in ("sometimes", "", None, "9am-9am"):
+            status, said, _ = self.ask("POST", "/api/schedule", {"when": bad})
+            self.assertEqual(status, 400, bad)
+        self.assertEqual(self.ask("GET", "/api/state")[1]["schedule"]["when"], "any time")
+
+    def test_the_page_hears_how_each_run_stands(self):
+        made = self.join_group()
+        own = Client(self.url, made["key"])
+        job = own.submit("suite", [{"cmd": TRUE, "direct": True} for _ in range(3)])
+        offer = {"gb": 8, "cores": 8, "away": True, "direct": True}
+        got = own.pull("studio", offer, {})
+        own.done("studio", got["id"], "ok", exit_code=0)
+        own.pull("studio", offer, {})
+        status = self.ask("GET", "/api/state")[1]["status"]
+        shown = status["jobs"][0]
+        self.assertEqual((shown["id"], shown["counts"]), (job, {"ok": 1, "running": 1, "waiting": 1}))
+        self.assertEqual((shown["machines"], shown["running_on"]), (1, 1))
+        self.assertEqual(status["agents"][0]["working"], 1)
