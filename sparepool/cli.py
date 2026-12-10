@@ -1251,7 +1251,8 @@ def _queue_add(a, client):
     if given and len(picked) > 1:
         sys.exit("Give what=value for one test at a time.")
     waiting = {(j["about"]["project"], j["about"]["test"], j["about"].get("version"), json.dumps(j["about"].get("given")),
-                j["about"].get("folder")): j["id"] for j in client.queue()["going"] if j.get("about") and not j["counts"].get("running")}
+                j["about"].get("folder")): j["id"]
+               for j in client.queue()["going"] if j.get("about") and not j["counts"].get("running")}
     for project, name, test, folder in picked:
         called = "%s/%s" % (project, name)
         place = test.get("in", "sandbox")
@@ -1286,8 +1287,8 @@ def _queue_add(a, client):
                         new, " is" if new == 1 else "s are"), file=sys.stderr)
                 shipped[folder] = _ship(client, folder)
             bundle, piece["cwd"] = shipped[folder]
-        about = {"project": project, "test": name, "folder": test["folder"] if place == "folder" else None, "proves": test["proves"], "version": commit, "changed": changed,
-                 "given": given or None}
+        about = {"project": project, "test": name, "folder": test["folder"] if place == "folder" else None,
+                 "proves": test["proves"], "version": commit, "changed": changed, "given": given or None}
         try:
             job = client.submit(called, [piece], bundle, None, test.get("retries", 0), about)
         except ValueError as e:
