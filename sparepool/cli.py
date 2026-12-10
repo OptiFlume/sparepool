@@ -581,7 +581,8 @@ def join(a):
         _start(code["u"], code["n"], code["k"], "pin" if code["f"] else "ca", a.no_login, lending=getattr(a, "lend", False))
     except urllib.error.HTTPError as e:
         sys.exit("Cannot join: the coordinator refused (%s)." % _why(e))
-    print("Joined %s as %s: the door and the key work." % (code["u"], code["n"]))
+    joined = _joined()                                    # not the code, which holds the key
+    print("Joined %s as %s: the door and the key work." % (joined["scheduler"], joined["name"]))
     _join_extras(a)
 
 
