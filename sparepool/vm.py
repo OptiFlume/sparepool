@@ -120,6 +120,14 @@ def is_my_clone(name, agent):
     return re.fullmatch(re.escape(clone_name(agent, "")) + r"[0-9a-f]{8}-[0-9]+", name) is not None
 
 
+def here():
+    """What runs sandboxes on this machine: this module with Tart, or qemu.py on Windows."""
+    if sys.platform == "win32":
+        from . import qemu
+        return qemu
+    return sys.modules[__name__]
+
+
 # --- what this Mac has ------------------------------------------------------
 
 class Inventory:

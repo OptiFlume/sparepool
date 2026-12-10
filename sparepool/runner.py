@@ -85,7 +85,7 @@ class Piece:
                 spec["isolate"] = True
                 spec.pop("insecure", None)
                 spec["linux_only"] = bool(info.get("linux_only"))
-            self.box = vm.make_box(need().Box)(info, spec, work=info.get("work"), out=self.results,
+            self.box = vm.here().make_box(need().Box)(info, spec, work=info.get("work"), out=self.results,
                                                agent=agent, background=background, log_to=self._out)
         else:
             self.box = need().Box(info["cmd"], cwd=info.get("cwd"),

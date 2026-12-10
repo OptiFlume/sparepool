@@ -8,6 +8,7 @@ owner's own checkout is never touched, on this Mac or any other.
 import os
 import re
 import shutil
+import sys
 import tarfile
 import tempfile
 import threading
@@ -15,6 +16,7 @@ import threading
 from . import ship
 
 READY = ".sparepool-ready"
+PACK = ".sparepool-pack.tar.gz"     # on Windows: the pack itself, for a sandbox to unpack (qemu.py)
 
 
 def is_sha(name):
@@ -69,6 +71,8 @@ class Workspaces:
             folder = tempfile.mkdtemp(dir=self.root)
             with tarfile.open(tar_path) as tar:
                 ship.safe_extract(tar, folder)
+            if sys.platform == "win32":
+                os.replace(tar_path, os.path.join(folder, PACK))
             os.rename(folder, self.path(sha))
             self._prune(keep=sha)
             with self._lock:

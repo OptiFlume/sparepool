@@ -5,7 +5,7 @@ import tempfile
 import time
 import unittest
 
-from sparepool import cli, policy, sandbox, vm
+from sparepool import cli, policy, sandbox, ship, vm
 from sparepool.agent import Agent
 from sparepool.scheduler import Store
 
@@ -175,7 +175,7 @@ class TheReviewsFindings(unittest.TestCase):
         folder = os.path.join(tempfile.mkdtemp(), "piece")
         os.makedirs(folder)
         with tarfile.open(packed) as tar:
-            skipped = cli._extract(tar, folder)
+            skipped = ship.extract_results(tar, folder)
         self.assertEqual(skipped, 3)                                        # ../, an absolute path and a link
         self.assertEqual(os.listdir(folder), ["ok"])
         self.assertFalse(os.path.exists(os.path.join(os.path.dirname(folder), "escape.txt")))
@@ -525,7 +525,7 @@ class TheFourthReviewsFindings(unittest.TestCase):
             tar.addfile(t, io.BytesIO(data))
         packed.seek(0)
         with tarfile.open(fileobj=packed) as tar, self.assertRaises(OSError):
-            cli._extract(tar, tempfile.mkdtemp(), limit=1 << 20)
+            ship.extract_results(tar, tempfile.mkdtemp(), limit=1 << 20)
 
 
 class PacksStayInTheirFolder(unittest.TestCase):
@@ -534,7 +534,6 @@ class PacksStayInTheirFolder(unittest.TestCase):
     def unpack(self, *entries):
         import io
         import tarfile
-        from sparepool import ship
         packed = tempfile.NamedTemporaryFile(suffix=".tar", delete=False).name
         with tarfile.open(packed, "w") as tar:
             for name, kind, link in entries:

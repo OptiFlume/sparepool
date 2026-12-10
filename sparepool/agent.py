@@ -45,7 +45,7 @@ class Agent:
         self.yield_rule = yield_rule or policy.should_yield
         self.log = log or (lambda *a: print(time.strftime("%H:%M:%S"), *a, file=sys.stderr, flush=True))
         self.workspaces = workspaces  # where shipped projects are kept; None = this agent takes none
-        self.vms = vm.Inventory()     # the Tart images on this Mac, and how many VMs run (vm_slots > 0 only)
+        self.vms = vm.here().Inventory()     # the sandboxes this machine has (vm_slots > 0 only)
         self._no_vms_until = 0.0      # after a VM would not start here: offer none for a while
         self.pieces = []            # runner.Piece: the work, and any setup, running on this Mac now
         self.parked = []            # pieces taken from the scheduler whose project is not ready here yet
@@ -408,6 +408,8 @@ class Agent:
             return "this machine does not lend its own VMs"
         if info.get("vm") and offer.get("vm_slots", 0) < 1:
             return "this machine has no sandbox to run it in"
+        if info.get("vm") and "vm_only" in offer and vm.spec_of(info).get("image") not in offer["vm_only"]:
+            return "this machine's sandbox cannot run that image"
         if (not info.get("vm") or info.get("setup")) and not policy.may_run_directly(info, offer, self.machine):
             # A setup command runs on the machine itself, whatever the piece it is for runs in.
             return "this machine runs this work only in a sandbox"
@@ -475,7 +477,7 @@ class Agent:
     # --- running until told to stop -----------------------------------
 
     def run(self):
-        vm.sweep(self.name, self.log)             # VMs an earlier run left behind (a crash, a power cut)
+        vm.here().sweep(self.name, self.log)             # VMs an earlier run left behind (a crash, a power cut)
         self.log("agent %s: %s, %s GB, %s cores%s" % (
             self.name, self.machine["model"], self.machine["memory_gb"], self.machine["cores"],
             "" if self.mode() == "lend" else ", %s (takes no work)" % self.mode()))

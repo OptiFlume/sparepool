@@ -1,4 +1,4 @@
-"""The sandbox a run gets when its sender names none: a throwaway Linux VM on a Mac.
+"""The sandbox a run gets when its sender names none: a throwaway Linux VM, on a Mac or a Windows PC.
 
 What a run may do without one is the machine's to say (policy.may_run_directly). This file says
 which VM, how big, what a test suite needs inside it, and why a run that is waiting waits.
@@ -15,11 +15,17 @@ LEAST_GB = {"linux": 1.0, "darwin": 4.0}                 # less than this and th
 
 def vm_for(os_need):
     """The VM for work that must run on this system (None: any). Linux, unless the work asks for a Mac.
-    None for Windows work: there is no Windows sandbox yet."""
+    None for Windows work: there is no sandbox that runs Windows."""
     if os_need == "win32":
         return None
     guest = "darwin" if os_need == "darwin" else "linux"
     return {"image": IMAGES[guest], "guest": guest}
+
+
+def host_of(vm):
+    """The system a machine must have to run this VM; None: any with a sandbox. A Windows PC's runs the usual
+    Linux image and no other, and macOS runs only on a Mac: Apple's licence allows it on nothing else."""
+    return None if vm == vm_for(None) else "darwin"
 
 
 def size(vm, gb=None, cores=None):
@@ -91,7 +97,7 @@ def why_waiting(pieces, status):
     boxed = [p for p in waiting if p.get("vm")]
     able = [a for a in here if "vm_slots" in a["offer"]]
     if boxed and not able:
-        return "Waiting: no machine here has a sandbox ready. On a Mac that lends, run `sparepool sandbox`."
+        return "Waiting: no machine here has a sandbox ready. On a machine that lends, run `sparepool sandbox`."
     allowing = [a for a in here if a["offer"].get("direct")]
     if len(boxed) < len(waiting) and not allowing:
         return NOT_DIRECTLY

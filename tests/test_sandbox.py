@@ -131,7 +131,7 @@ class Sent(unittest.TestCase):
     def test_a_run_goes_in_a_linux_vm_unless_it_says_otherwise(self):
         piece, spec = self.piece("submit", "--cmd", "true")
         self.assertEqual(spec, sandbox.vm_for(None))
-        self.assertEqual((spec["guest"], piece["os"], piece["direct"]), ("linux", "darwin", 0))
+        self.assertEqual((spec["guest"], piece["os"], piece["direct"]), ("linux", None, 0))
         self.assertEqual((piece["need_gb"], piece["need_cores"]), (2.0, 2))
 
     def test_asking_for_a_mac_gets_a_macos_vm(self):

@@ -34,7 +34,7 @@ On a machine that lends (its owner's commands):
     sparepool selftest               prove this machine's layer works
     sparepool join CODE              join the pool; starts at login, watching only
     sparepool join CODE --lend       join and lend at once
-    sparepool sandbox                get this Mac ready to run work in a sandbox
+    sparepool sandbox                get this machine ready to run work in a sandbox
     sparepool lend | watch | pause   lend, only report, or hand everything back
     sparepool leave                  stop, and no longer start at login
     sparepool capacity               what this machine could lend right now
@@ -514,7 +514,10 @@ def _join_extras(a):
                                            "vm_slots": a.vm_slots if a.vm_slots is not None else 1})
         print("Strangers: their work runs here only inside a throwaway Linux VM (images from %s), cut off from "
               "this home's network; nothing reaches this Mac's files." % policy.settings["vm_registries"])
-        if not vm.tart() or not vm.softnet():
+        if sys.platform == "win32":
+            print("  A Windows PC's sandbox cannot be cut off from your network yet, so this one takes no work in this "
+                  "pool.")
+        elif not vm.tart() or not vm.softnet():
             print("  Not ready yet: this needs Tart and Softnet (see \"Lending to strangers\" in the README). "
                   "Until then this Mac takes no work in this pool.")
     elif getattr(a, "vm_slots", None) is not None:
@@ -527,20 +530,21 @@ def _join_extras(a):
 
 
 def _offer_sandbox(ask=input):
-    """A Mac that starts lending, can have a sandbox and has none ready: offer to set it up now.
+    """A machine that starts lending, can have a sandbox and has none ready: offer to set it up now.
     Returns whether it asked."""
-    if sys.platform != "darwin" or platform.machine() != "arm64" or vm.ready():
+    if not _can_have_sandbox() or vm.here().ready():
         return False
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         return False
-    print("\nWork runs in a sandbox, a throwaway Linux VM. This Mac needs one first: about 5 GB to download, once.")
+    print("\nWork runs in a sandbox, a throwaway Linux VM. This %s needs one first: about %s to download, once."
+          % (("PC", "800 MB") if sys.platform == "win32" else ("Mac", "5 GB")))
     try:
         answer = ask("Set it up now? [Y/n] ").strip().lower()
     except (EOFError, KeyboardInterrupt):
         answer = "n"
     if answer in ("", "y", "yes"):
         try:
-            set_up_sandbox(argparse.Namespace(yes=False))     # it asks again before installing Tart
+            set_up_sandbox(argparse.Namespace(yes=False))     # it asks again before installing Tart or QEMU
         except (SystemExit, KeyboardInterrupt) as e:          # this machine is connected whatever came of it
             print("%s\nTo try again: sparepool sandbox" % (e if isinstance(e, SystemExit) else ""))
     else:
@@ -639,18 +643,66 @@ def set_mode(a):
 
 
 def _say_sandbox():
-    """On a Mac that lends and has no sandbox yet, the one thing left to do."""
+    """On a machine that lends and has no sandbox yet, the one thing left to do."""
+    if sys.platform == "win32" and _can_have_sandbox() and not vm.here().ready():
+        print("One more step: `sparepool sandbox`. Work runs in a sandbox, and this PC has none yet.")
     if sys.platform == "darwin" and not vm.tart():
         print("One more step: `sparepool sandbox`. Work runs in a sandbox, and this Mac has none yet.")
     elif sys.platform == "darwin" and not vm.ready():
         print("`sparepool sandbox` gets a Linux VM ready here, so runs start sooner.")
 
 
+def _can_have_sandbox():
+    return (sys.platform, platform.machine().upper()) in (("darwin", "ARM64"), ("win32", "AMD64"))
+
+
 def set_up_sandbox(a):
-    """Tart, the Linux image, and a Mac that offers them."""
-    if sys.platform != "darwin" or platform.machine() != "arm64":
-        sys.exit("Only a Mac with Apple silicon has a sandbox for now. Any other machine runs work directly, "
-                 "once its owner allows it: sparepool config allow_direct=1")
+    """Tart or QEMU, the Linux image, and a machine that offers them."""
+    if not _can_have_sandbox():
+        sys.exit("Only a Mac with Apple silicon or a Windows PC (Intel or AMD) has a sandbox for now. Any other machine "
+                 "runs work directly, once its owner allows it: sparepool config allow_direct=1")
+    if sys.platform == "win32":
+        _set_up_windows(a)
+    else:
+        _set_up_mac(a)
+    policy.follow(_path("config.json"))
+    if policy.settings["vm_slots"] < 1:
+        policy.save(_path("config.json"), {"vm_slots": policy.DEFAULTS["vm_slots"]})
+    print("Ready: work runs here in a throwaway Linux VM, deleted when it ends.")
+
+
+HYPERVISOR_OFF = """Windows's own hypervisor is off, and the sandbox needs it. To switch it on, open PowerShell as
+administrator and run this, then restart the PC:
+
+    Enable-WindowsOptionalFeature -Online -All -FeatureName HypervisorPlatform
+
+Then run `sparepool sandbox` again. If it still says this, virtualization is off in the PC's BIOS settings."""
+
+
+def _set_up_windows(a):
+    box = vm.here()
+    if not box.hypervisor():
+        sys.exit(HYPERVISOR_OFF)
+    if not box.qemu():
+        if not shutil.which("winget"):
+            sys.exit("This needs QEMU. Install it from https://www.qemu.org/download/#windows, then run this again.")
+        if not a.yes:
+            if not sys.stdin.isatty():
+                sys.exit("This would install QEMU (https://www.qemu.org) with winget. Run it with --yes to go ahead.")
+            if input("Install QEMU, which runs the sandbox, with winget? [y/N] ").strip().lower() not in ("y", "yes"):
+                sys.exit("Nothing was installed.")
+        if subprocess.call(["winget", "install", "--exact", "--id", "SoftwareFreedomConservancy.QEMU",
+                            "--source", "winget"] + (["--accept-source-agreements", "--accept-package-agreements",
+                                                      "--disable-interactivity"] if a.yes else [])) != 0 or not box.qemu():
+            sys.exit("winget could not install QEMU.")
+    print("Fetching the Linux image (about 600 MB)...", flush=True)
+    problem = box.make_ready()
+    if problem:
+        sys.exit("The sandbox could not be made: %s" % problem)
+    print("Work in it can use this PC's network, and programs listening on this PC, but not its files.")
+
+
+def _set_up_mac(a):
     if not vm.tart():
         brew = shutil.which("brew") or "/opt/homebrew/bin/brew"
         if not os.access(brew, os.X_OK):
@@ -669,10 +721,6 @@ def set_up_sandbox(a):
     problem = vm.make_ready()
     if problem:
         print("That did not work, so each run will do it: %s" % problem)
-    policy.follow(_path("config.json"))
-    if policy.settings["vm_slots"] < 1:
-        policy.save(_path("config.json"), {"vm_slots": policy.DEFAULTS["vm_slots"]})
-    print("Ready: work runs here in a throwaway Linux VM, deleted when it ends.")
 
 
 def leave(a):
@@ -774,7 +822,10 @@ def _print_job(job):
 
 
 def _os_need(value):
-    """--os: "here" means this machine's system, "any" means no need."""
+    """--os: "here" means this machine's system, "any" means no need. A machine set to act as a Mac
+    (act_as_mac) means a Mac by "here", and by saying nothing."""
+    if policy.settings["act_as_mac"] and value in (None, "here"):
+        return "darwin"
     return sys.platform if value == "here" else None if value in (None, "any") else value
 
 
@@ -793,8 +844,8 @@ def _ship(client, cwd):
     return sha, inside
 
 
-NO_WINDOWS_SANDBOX = ("A Windows PC has no sandbox yet. To run on one itself, where its owner allows that, "
-                      "add --direct (in a job file, \"direct\": true).")
+NO_WINDOWS_SANDBOX = ("A sandbox runs Linux or macOS, not Windows. To run on a Windows PC itself, where its owner "
+                      "allows that, add --direct (in a job file, \"direct\": true).")
 
 
 def _vm_need(a):
@@ -832,7 +883,7 @@ def fetch_results(client, job, to):
         try:
             if client.get_result(p["id"], packed):
                 with tarfile.open(packed) as tar:
-                    skipped = _extract(tar, folder)
+                    skipped = ship.extract_results(tar, folder)
                 if skipped:
                     print("  %s: left out %d entries that were not plain files inside its folder" % (p["id"], skipped))
                 got += 1
@@ -842,39 +893,6 @@ def fetch_results(client, job, to):
             if os.path.exists(packed):
                 os.unlink(packed)
     return got
-
-
-RESULTS_UNPACK_MAX = 4 * 2**30        # a lender's results unpack to at most this: no gzip bombs
-
-
-def _extract(tar, folder, limit=None):
-    """Unpack results, writing only plain files and folders inside `folder`: nothing absolute, no .., no links,
-    no devices, no permissions from the archive. The same on every Python. Returns how many entries were left out."""
-    root, skipped = os.path.realpath(folder), 0
-    limit = RESULTS_UNPACK_MAX if limit is None else limit
-    left = limit
-    for m in tar.getmembers():
-        target = os.path.realpath(os.path.join(root, m.name))
-        if not (m.isfile() or m.isdir()) or not target.startswith(root + os.sep):
-            skipped += 1 if target != root else 0
-            continue
-        if m.isdir():
-            os.makedirs(target, exist_ok=True)
-            continue
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        if os.path.islink(target):
-            os.unlink(target)
-        source = tar.extractfile(m)
-        with source, open(target, "wb") as f:
-            while True:
-                chunk = source.read(1 << 20)
-                if not chunk:
-                    break
-                left -= len(chunk)
-                if left < 0:
-                    raise OSError("the results unpack to more than %d MB" % (limit // 2**20))
-                f.write(chunk)
-    return skipped
 
 
 def results(a):
@@ -891,12 +909,14 @@ def _sandbox_piece(piece):
         sys.exit(NO_WINDOWS_SANDBOX)
     vm_need = None if piece.get("vm") or piece.get("direct") else sandbox.vm_for(_os_need(piece.get("os")))
     if not vm_need:
+        if piece.get("direct") and _os_need(piece.get("os")):
+            piece["os"] = _os_need(piece.get("os"))
         return
     if piece.get("cwd"):
         sys.exit("A sandbox cannot see the folder %s on the machine. For a piece that needs it, add "
                  "\"direct\": true to the job file." % piece["cwd"])
     gb, cores = sandbox.size(vm_need, piece.get("need_gb"), piece.get("need_cores"))
-    piece.update(vm=vm_need, os="darwin", need_gb=gb, need_cores=cores)
+    piece.update(vm=vm_need, os=sandbox.host_of(vm_need), need_gb=gb, need_cores=cores)
 
 
 def _why_waiting(client, state, job=None):
@@ -937,7 +957,7 @@ def _send_job(a):
         elif bundle:
             setup = a.setup
         pieces = [{"cmd": c, "cwd": cwd, "need_gb": gb, "need_cores": cores, "est_s": a.est_s,
-                   "limit_s": a.limit_s, "os": "darwin" if vm_need else _os_need(a.os), "full_speed": a.full_speed,
+                   "limit_s": a.limit_s, "os": sandbox.host_of(vm_need) if vm_need else _os_need(a.os), "full_speed": a.full_speed,
                    "vm": vm_need, "direct": a.direct} for c in cmds]
     if not pieces:
         sys.exit("Nothing to run: give --cmd once per piece, or a job file.")
@@ -1010,7 +1030,7 @@ def run_pytest(a):
     vm_need = _vm_need(a)
     if vm_need and os.path.isabs(a.python):
         sys.exit("--python %s is on this machine, and a sandbox cannot see it. Leave it out, or add --direct." % a.python)
-    os_need = "darwin" if vm_need else _os_need(a.os or "here")
+    os_need = sandbox.host_of(vm_need) if vm_need else _os_need(a.os or "here")
     gb, cores = _sizes(a, vm_need)
     target_s = a.target_s if a.target_s is not None else 240 if vm_need else 60    # a VM takes a while to get ready
     pieces = pytest_adapter.pieces(cwd, a.python, files, seconds, target_s, gb, cores,
@@ -1146,7 +1166,7 @@ def _pytest_args(p):
     _sandbox_args(p)
     p.add_argument("--results", metavar="DIR", help="with --wait: download what pieces wrote to $SPAREPOOL_OUT")
     p.add_argument("--os", help="the system it must run on: linux (default; with --direct, here), darwin (a macOS "
-                   "sandbox), here, any, win32 (no sandbox there yet)")
+                   "sandbox), here, any, win32 (with --direct)")
     p.add_argument("--full-speed", action="store_true", help="only where the owner is away, never behind them")
     p.add_argument("--scheduler")
     p.add_argument("--name")
@@ -1170,7 +1190,7 @@ def parser():
     p = sub.add_parser("run", help="run a command on your machines, with this folder, and wait")
     p.add_argument("words", nargs="+", metavar="COMMAND", help='in quotes, e.g. "npm test"')
     _sandbox_args(p)
-    p.add_argument("--os", default="any", help="darwin for a macOS sandbox (default: Linux)")
+    p.add_argument("--os", help="darwin for a macOS sandbox (default: Linux)")
     p.add_argument("--need-gb", type=float, help="memory it needs (default: Linux 2, macOS 4, --direct 1)")
     p.add_argument("--cores", type=int, help="cores it needs (default 2; with --direct 1)")
     p.add_argument("--scheduler")
@@ -1263,7 +1283,7 @@ def parser():
         p = sub.add_parser(mode, help=text)
         p.set_defaults(run=set_mode, mode=mode)
 
-    p = sub.add_parser("sandbox", help="get this Mac ready to run work in a sandbox (installs Tart)")
+    p = sub.add_parser("sandbox", help="get this machine ready to run work in a sandbox (installs Tart, or QEMU on Windows)")
     p.add_argument("--yes", action="store_true", help="install Tart without asking")
     p.set_defaults(run=set_up_sandbox)
 
@@ -1294,8 +1314,8 @@ def parser():
     p.add_argument("--ship", action="store_true",
                    help="send the project at --cwd (its git-tracked files, as they are now) so any Mac can run it")
     p.add_argument("--setup", help="with --ship: a command each Mac runs once in its copy before any piece")
-    p.add_argument("--os", default="any", help="the system it must run on: any (default: Linux), here, darwin (a macOS "
-                   "sandbox), linux, win32 (no sandbox there yet)")
+    p.add_argument("--os", help="the system it must run on: any (default: Linux), here, darwin (a macOS "
+                   "sandbox), linux, win32 (with --direct)")
     p.add_argument("--full-speed", action="store_true", help="only where the owner is away, never behind them")
     p.add_argument("--wait", action="store_true", help="wait for the job and print how it went")
     p.add_argument("--retries", type=int, default=0,

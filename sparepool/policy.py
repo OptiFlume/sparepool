@@ -31,6 +31,8 @@ DEFAULTS = {
     "vm_local": 0,            # 1: senders may also name one of this Mac's own VMs, with whatever is inside it
     "allow_direct": 0,        # 1: work may run on this machine itself, outside a sandbox, if its sender asks
     "results_mb": 200,        # the most a piece may send back from $SPAREPOOL_OUT
+    "act_as_mac": 0,          # 1: work sent from this machine runs on macOS, on one of your Macs, unless it says
+                              # otherwise (for a Windows PC whose owner also has a Mac)
     # For pools with people you do not know (`sparepool join CODE --strangers` sets all three):
     "only_vm": 0,             # 1: run work only inside a throwaway VM, cut off from this home's network
     "vm_macos": 1,            # 0: no macOS VMs for others' work (Apple's licence is about your own use)
@@ -404,7 +406,7 @@ def may_run_directly(piece, offer, machine):
     (offer["direct"], `sparepool config allow_direct=1`): a direct run can read
     their files, and sparepool cannot yet tell their own work from a friend's.
     It also needs a reason: the sender asked (piece["direct"]), or the work must
-    run on Windows, which has no sandbox here. Strangers' work never gets this
+    run on Windows itself (a Windows PC's sandbox runs Linux). Strangers' work never gets this
     far: only_vm refuses it first.
     """
     if not offer.get("direct"):
@@ -446,6 +448,8 @@ def suits(piece, offer, machine):
         if offer.get("vm_slots", 0) < 1:
             return False
         image, local = spec.get("image", ""), offer.get("vm_images") or {}
+        if "vm_only" in offer and image not in (offer["vm_only"] or ()):
+            return False                   # a Windows PC's sandbox runs one image, the usual Linux one
         if offer.get("only_vm"):
             # A stranger's image: only from a registry this Mac's owner trusts, never one of the owner's own
             # VMs, and what it runs is judged from its name, not from what the job says.

@@ -6,12 +6,16 @@ repository is only read, never written: no stash, no index refresh, no lock.
 """
 import gzip
 import hashlib
+import io
 import os
 import posixpath
 import shutil
 import subprocess
 import tarfile
 import tempfile
+
+
+WINDOWS = os.name == "nt"
 
 
 def _git(cwd, *args):
@@ -38,6 +42,7 @@ def pack(cwd):
     top = _git(cwd, "rev-parse", "--show-toplevel").strip()
     inside = os.path.relpath(os.path.realpath(cwd), os.path.realpath(top))
     names = sorted(n for n in _git(top, "ls-files", "-z").split("\0") if n)
+    kept = _as_git_keeps_them(top) if WINDOWS else {}
     try:
         stamp = int(_git(top, "log", "-1", "--format=%ct").strip())     # every file dated as the last commit
     except ValueError:
@@ -52,12 +57,36 @@ def pack(cwd):
                 continue                                                # deleted but not committed, or a submodule
             entry = tar.gettarinfo(full, arcname=name)
             entry.mtime, entry.uid, entry.gid, entry.uname, entry.gname = stamp, 0, 0, "", ""
-            if entry.isreg():
+            if entry.isreg() and name in kept:
+                _add_as_kept(tar, entry, full, *kept[name])
+            elif entry.isreg():
                 with open(full, "rb") as f:
                     tar.addfile(entry, f)
             else:
                 tar.addfile(entry)                                      # a symlink
-    return sha256_of(path), path, "" if inside == "." else inside
+    return sha256_of(path), path, "" if inside == "." else inside.replace(os.sep, "/")
+
+
+def _as_git_keeps_them(top):
+    """{name: (mode, whether git gave it Windows's line endings)}. A checkout on Windows has no run bits, its links
+    may be plain files, and its text may end lines in a way no Mac or Linux shell reads: git knows how they were."""
+    out = {}
+    for line in _git(top, "ls-files", "-s", "--eol", "-z").split("\0"):
+        about, _, name = line.rpartition("\t")
+        if name:
+            out[name] = (about.split()[0], "i/lf" in about.split() and "w/crlf" in about.split())
+    return out
+
+
+def _add_as_kept(tar, entry, full, mode, crlf):
+    with open(full, "rb") as f:
+        data = f.read()
+    if mode == "120000":                                                # a link, here a file that says where to
+        entry.type, entry.linkname, entry.size = tarfile.SYMTYPE, data.decode("utf-8", "surrogateescape"), 0
+        return tar.addfile(entry)
+    data = data.replace(b"\r\n", b"\n") if crlf else data
+    entry.mode, entry.size = 0o755 if mode == "100755" else 0o644, len(data)
+    tar.addfile(entry, io.BytesIO(data))
 
 
 def safe_extract(tar, folder):
@@ -109,7 +138,13 @@ def safe_extract(tar, folder):
                 raise ValueError("the pack holds a link that points outside its folder: %s" % name)
             if os.path.lexists(where):
                 raise ValueError("the pack holds a name twice: %s" % name)
-            os.symlink(m.linkname, where)
+            try:
+                os.symlink(m.linkname, where)
+            except OSError:
+                if os.name != "nt":
+                    raise
+                with open(where, "w", encoding="utf-8") as f:          # Windows may not let us: do as git does there
+                    f.write(m.linkname)
         else:
             source = tar.extractfile(m)
             fd = os.open(where, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
@@ -122,3 +157,36 @@ def safe_extract(tar, folder):
             path = os.path.join(here, name)
             if os.path.islink(path) and not inside(os.path.realpath(path)):
                 raise ValueError("the pack holds a link that points outside its folder: %s" % path[len(root) + 1:])
+
+
+RESULTS_UNPACK_MAX = 4 * 2**30        # results unpack to at most this: no gzip bombs
+
+
+def extract_results(tar, folder, limit=None):
+    """Unpack results, writing only plain files and folders inside `folder`: nothing absolute, no .., no links,
+    no devices, no permissions from the archive. The same on every Python. Returns how many entries were left out."""
+    root, skipped = os.path.realpath(folder), 0
+    limit = RESULTS_UNPACK_MAX if limit is None else limit
+    left = limit
+    for m in tar.getmembers():
+        target = os.path.realpath(os.path.join(root, m.name))
+        if not (m.isfile() or m.isdir()) or not target.startswith(root + os.sep):
+            skipped += 1 if target != root else 0
+            continue
+        if m.isdir():
+            os.makedirs(target, exist_ok=True)
+            continue
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        if os.path.islink(target):
+            os.unlink(target)
+        source = tar.extractfile(m)
+        with source, open(target, "wb") as f:
+            while True:
+                chunk = source.read(1 << 20)
+                if not chunk:
+                    break
+                left -= len(chunk)
+                if left < 0:
+                    raise OSError("the results unpack to more than %d MB" % (limit // 2**20))
+                f.write(chunk)
+    return skipped
