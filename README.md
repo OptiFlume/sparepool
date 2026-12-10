@@ -190,6 +190,7 @@ Its owner stays in charge of it:
 | `sparepool pause` | any running work is handed back at once, and none is taken |
 | `sparepool leave` | the agent stops and no longer starts at login |
 | `sparepool config` | this machine's rules (see Changing the rules) |
+| `sparepool tests`, `sparepool queue` | the tests you can queue, and the queue (see One queue for all your tests) |
 
 Once a minute each agent writes a line to `~/.sparepool/watch.jsonl`: what it
 could have lent, what it was lending, whether the owner was there, power and
@@ -257,6 +258,53 @@ every piece pays to get ready again; a file longer than that is a piece by
 itself. Give `--junit report.xml` from an earlier run so it knows how long
 each file takes. The summary shows what failed, the slowest pieces and how
 much memory each piece held.
+
+## One queue for all your tests
+
+List a project's tests in a file called `sparepool.tests.json`, at its top: what
+each proves, where it runs, what must be there first, and how to run it.
+[Sparepool's own](sparepool.tests.json) is an example.
+
+```sh
+sparepool tests                      # this project's tests, and which machine can run each
+sparepool queue add unit site        # put two in the queue; --all for every one
+sparepool queue                      # what runs, what waits and what for, what ended today
+sparepool queue first JOB            # move one to the front
+sparepool queue remove JOB           # take one out, or stop it
+sparepool tests share                # your other machines may queue them too: PROJECT/unit
+```
+
+| Question | Field | What it says |
+| --- | --- | --- |
+| What is tested? | `proves` | one sentence a person can read |
+| | `asks` | what to give when queueing it: `{"package": "the .pkg to test"}`, then `sparepool queue add mac package=FILE` |
+| Where? | `in` | `sandbox` (a throwaway VM, the default), `copy` (the machine itself, in a copy of the project) or `folder` (the machine itself, in the folder that is there) |
+| | `on` | `linux`, `mac`, `windows` or `any` |
+| | `machine`, `folder` | only on this machine; for `folder`, where the project is there |
+| | `memory_gb`, `cores`, `minutes` | the room it needs, and about how long it takes |
+| What first? | `needs` | commands that must succeed just before it: `{"Python 3.12": "command -v python3.12"}`. One that fails ends the test as "not ready", not as failed |
+| | `has` | what the machine's owner must say it has: `sparepool config has="xcode, test account"` |
+| | `mac_vms` | macOS VMs the test starts itself: it waits until that many are free |
+| | `alone` | tests that give the same name never run side by side on one machine |
+| | `hours` | only then, the machine's own time: `22:00-07:00` |
+| How? | `setup`, `run` | the commands; `"setup": "python"` gets pytest and the project's requirements |
+| | `keep` | files and folders to send back (`sparepool results JOB`) |
+| | `limit_minutes`, `retries` | when to stop it, and how often to try again |
+
+A test in a `folder` remembers the commit it was queued for, and is "not ready" if
+the folder has moved on by the time it runs. Queued from another checkout of the
+same project on that machine, it tests that checkout.
+
+**Your own tests on your own machine.** Work normally gives way as soon as you
+need the memory. For tests you queue yourself, say on that machine:
+
+```sh
+sparepool config allow_direct=1 own_tests=1
+```
+
+Tests marked `"kept": true` then run there at full speed, however short memory is,
+and are not stopped for it. Anyone who may send your pool work can mark a test
+so: set it only where those are all you.
 
 ## Run work on a Mac that does not have the project
 
@@ -462,6 +510,8 @@ restart:
 python3 -m sparepool config                      # show this Mac's settings and the rules on offer
 python3 -m sparepool config give_back=patient    # switch the give-back rule
 python3 -m sparepool config pause_limit_s=300 reserve_share=0.2
+python3 -m sparepool config has="xcode"          # what a queued test may need and this machine has
+python3 -m sparepool config own_tests=1          # your own queued tests do not give way (see the queue, above)
 python3 -m sparepool config act_as_mac=1         # what is sent from here runs on macOS, on one of your Macs
 python3 -m sparepool config --reset              # back to the defaults
 ```

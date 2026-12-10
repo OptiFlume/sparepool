@@ -1,0 +1,26 @@
+{
+  "project": "sparepool",
+  "tests": {
+    "site": {
+      "proves": "The website's pages, sign-in and installer do what they say",
+      "run": "node --test site/*.test.mjs",
+      "needs": {"Node": "command -v node"},
+      "in": "copy", "on": "any", "minutes": 1, "kept": true
+    },
+    "unit": {
+      "proves": "Every rule of the scheduler and the machines, on macOS",
+      "run": "python3 -W ignore -m unittest discover -s tests -t .",
+      "in": "copy", "on": "mac", "memory_gb": 1, "cores": 2, "minutes": 4, "kept": true
+    },
+    "unit-linux": {
+      "proves": "The same rules, on Linux",
+      "run": "python3 -W ignore -m unittest discover -s tests -t .",
+      "in": "sandbox", "on": "linux", "minutes": 4
+    },
+    "selftest": {
+      "proves": "This machine can measure, slow down, pause and stop work",
+      "run": "python3 -m sparepool selftest",
+      "in": "copy", "on": "mac", "cores": 2, "minutes": 1, "kept": true
+    }
+  }
+}

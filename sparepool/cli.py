@@ -8,6 +8,14 @@
     sparepool pause | lend           stop lending, or start again
     sparepool ui                     all of it on a page in your browser
 
+One queue for all your tests:
+    sparepool tests                  this project's tests, and which machine can run each
+    sparepool tests share            let your other machines queue them by name too
+    sparepool queue                  what is running, what waits and why, what ended today
+    sparepool queue add NAME...      put tests in the queue (--all for every one; what=value if it asks)
+    sparepool queue first JOB        move one to the front
+    sparepool queue remove JOB       take one out, or stop it
+
 Everything else.
 
 Your own machines, with an account on sparepool.dev:
@@ -61,7 +69,7 @@ import time
 import urllib.error
 import webbrowser
 
-from . import __version__, capacity, door, login, policy, readings, sandbox, selftest, ship, signin, vm
+from . import __version__, capacity, catalog, door, login, policy, readings, sandbox, selftest, ship, signin, vm
 from .adapters import pytest as pytest_adapter
 from .agent import Agent
 from .client import Client
@@ -1073,6 +1081,211 @@ def run_pytest(a):
         return 0 if state["counts"].get("failed", 0) == 0 else 1
 
 
+# --- the queue of tests ---------------------------------------------------------
+
+def _name_here():
+    """What the pool calls this machine."""
+    return _joined().get("name") or _this_machine()
+
+
+def _tests_here():
+    """(this project's tests file, its folder), or (None, None)."""
+    try:
+        return catalog.read(os.getcwd())
+    except catalog.Wrong as e:
+        sys.exit(str(e))
+
+
+def _who_can(test, status):
+    """Which machines that are here could run this test when they are free, as "mac-a, mac-b", or why none can."""
+    piece = catalog.piece(test, {n: "" for n in test.get("asks") or {}})
+    able = [m["name"] for m in status["agents"] if status["now"] - m["seen"] < sandbox.HERE_S and m.get("offer")
+            and policy.for_machine(piece, m["name"])
+            and policy.could_ever(piece, m["offer"], m.get("machine") or {}, later=True)]
+    if able:
+        return "can run on " + ", ".join(able)
+    why = sandbox.why_waiting([dict(piece, want=json.dumps(piece["want"]))], status)
+    return why or "no machine here is big enough for it"
+
+
+def show_tests(a):
+    """`sparepool tests`: the tests that can be queued, where each runs, and whether anything here can run it."""
+    spec, _ = _tests_here()
+    client = _client(a.scheduler)
+    if a.do == "share":
+        if a.file:
+            try:
+                with open(a.file, encoding="utf-8") as f:
+                    spec = catalog.checked(json.load(f), a.file)
+            except (OSError, ValueError) as e:
+                sys.exit(str(e) if isinstance(e, catalog.Wrong) else "%s cannot be read: %s" % (a.file, e))
+        if not spec:
+            sys.exit("This folder's project has no %s." % catalog.FILE)
+        client.keep_tests(spec["project"], spec)
+        return print("Your machines can now queue %s's %d tests by name, for example %s/%s." % (
+            spec["project"], len(spec["tests"]), spec["project"], sorted(spec["tests"])[0]))
+    known = {p: s["tests"] for p, s in client.tests().items()}
+    if spec:
+        known[spec["project"]] = spec["tests"]
+    if not known:
+        sys.exit("No tests to queue yet: list this project's in a file called %s (see the README)." % catalog.FILE)
+    status = client.status()
+    for project in sorted(known):
+        print(project)
+        for name, test in sorted(known[project].items()):
+            print("  %-18s %s" % (name, test["proves"]))
+            print("  %-18s %s; %s" % ("", catalog.where(test), _who_can(test, status)))
+
+
+def _pick_tests(a, client):
+    """The tests `queue add` names: a list of (project, name, test, the project's folder here or None)."""
+    spec, folder = _tests_here()
+    names = [n for n in a.names if "=" not in n]
+    if a.all:
+        if not spec:
+            sys.exit("This folder's project has no %s." % catalog.FILE)
+        names = names + [n for n, t in sorted(spec["tests"].items()) if not t.get("asks") and n not in names]
+    if not names:
+        sys.exit("Say which tests: `sparepool tests` lists them.")
+    out, shared = [], None
+    for said in names:
+        project, _, name = said.rpartition("/")
+        if spec and project in ("", spec["project"]):
+            known, project, at = spec["tests"], spec["project"], folder
+        else:
+            if not project:
+                sys.exit("This folder's project has no %s, so say whose test %s is: PROJECT/%s." % (catalog.FILE, name, name))
+            shared = client.tests() if shared is None else shared
+            known, at = (shared.get(project) or {}).get("tests") or {}, None
+        if name not in known:
+            sys.exit("There is no test called %s. `sparepool tests` lists them." % said)
+        out.append((project, name, known[name], at))
+    return out
+
+
+def _queue_add(a, client):
+    given = dict(n.split("=", 1) for n in a.names if "=" in n)
+    picked, shipped, made = _pick_tests(a, client), {}, []
+    if given and len(picked) > 1:
+        sys.exit("Give what=value for one test at a time.")
+    waiting = {(j["about"]["project"], j["about"]["test"], j["about"].get("version"), json.dumps(j["about"].get("given")),
+                j["about"].get("folder")): j["id"] for j in client.queue()["going"] if j.get("about") and not j["counts"].get("running")}
+    for project, name, test, folder in picked:
+        called = "%s/%s" % (project, name)
+        place = test.get("in", "sandbox")
+        if place != "folder" and not folder:
+            sys.exit("%s runs in a copy of %s: queue it from that project's folder." % (called, project))
+        at = folder
+        if place == "folder":                              # the folder is on that machine: look only if that is this one
+            at = None
+            if a.folder:
+                test = dict(test, folder=a.folder)
+            elif test["machine"] == _name_here():          # queued from another checkout of it: that one is meant
+                like = catalog.checkout_like(os.path.expanduser(test["folder"]), os.getcwd())
+                test = dict(test, folder=like) if like else test
+            if test["machine"] == _name_here():
+                at = os.path.expanduser(test["folder"])
+        commit, changed = catalog.version(at) if at and os.path.isdir(at) else (None, False)
+        try:
+            piece = catalog.piece(test, given, commit if place == "folder" else None)
+        except catalog.Wrong as e:
+            sys.exit("%s: %s" % (called, e))
+        key = (project, name, commit, json.dumps(given or None), test["folder"] if place == "folder" else None)
+        if key in waiting and not changed and not a.again:
+            print("%s is already waiting, as job %s. (--again queues it once more.)" % (called, waiting[key]))
+            made.append(waiting[key])
+            continue
+        bundle = None
+        if place != "folder":
+            if folder not in shipped:
+                new = catalog.new_files(folder)
+                if new:
+                    print("%d new file%s there not sent: `git add` what the tests need." % (
+                        new, " is" if new == 1 else "s are"), file=sys.stderr)
+                shipped[folder] = _ship(client, folder)
+            bundle, piece["cwd"] = shipped[folder]
+        about = {"project": project, "test": name, "folder": test["folder"] if place == "folder" else None, "proves": test["proves"], "version": commit, "changed": changed,
+                 "given": given or None}
+        try:
+            job = client.submit(called, [piece], bundle, None, test.get("retries", 0), about)
+        except ValueError as e:
+            sys.exit(str(e))
+        made.append(job)
+        print("Queued %s as job %s.%s" % (called, job, " It has changes that are not committed." if changed else ""))
+        _say_waiting(client, job)
+    return made
+
+
+def _minutes_text(seconds):
+    return "%d s" % seconds if seconds < 90 else "%d min" % round(seconds / 60) if seconds < 5400 else "%.1f h" % (seconds / 3600)
+
+
+def _queue_line(job, now):
+    """(which list a job of the queue belongs in, its one line)."""
+    about, pieces = job.get("about") or {}, job["pieces"]
+    called = job["name"] + (" %s" % about["version"][:8] if about.get("version") else "") + \
+        (" with changes" if about.get("changed") else "")
+    running = [p for p in pieces if p["state"] == "running"]
+    if running:
+        said = ["on " + ", ".join(sorted({p["agent"] for p in running}))]
+        if len(pieces) == 1 and running[0]["started"]:
+            said.append("%s of about %s" % (_minutes_text(now - running[0]["started"]), _minutes_text(running[0]["est_s"])))
+        else:
+            said.append(_counts(job))
+        return "running", "%s  %s: %s" % (job["id"], called, ", ".join(said))
+    if job["counts"].get("waiting"):
+        return "waiting", "%s  %s" % (job["id"], called)
+    missing = next(filter(None, map(catalog.not_ready, pieces)), "")
+    bad = [p for p in pieces if p["state"] == "failed"]
+    one = (bad or pieces or [{}])[0]
+    if one.get("note") == policy.TAKEN_OUT:
+        return "ended", "%s  %-9s %s" % (job["id"], "taken out", called)
+    word = "not ready" if missing else "FAILED" if bad else "passed"
+    said = [missing or (one.get("note") if bad else "") or ""]
+    if not missing and one.get("seconds") is not None and len(pieces) == 1:
+        said.append("%s on %s" % (_minutes_text(one["seconds"]), one["agent"]))
+    return "ended", "%s  %-9s %s: %s" % (job["id"], word, called, ", ".join(filter(None, said)) or _counts(job))
+
+
+def show_queue(client):
+    q, status = client.queue(), client.status()
+    lists = {"running": [], "waiting": [], "ended": []}
+    first = lambda j: max([policy.wants(p).get("first", 0) for p in j["pieces"]] or [0])     # noqa: E731
+    for j in sorted(q["going"], key=lambda j: (-first(j), j["created"])) + q["ended"]:
+        which, line = _queue_line(j, q["now"])
+        if which == "waiting":
+            why = sandbox.why_waiting(j["pieces"], status)
+            line += ": " + (why or "next when a machine has room").replace("Waiting: ", "").rstrip(".")
+        lists[which].append(line)
+    for which, title in (("running", "Running"), ("waiting", "Waiting"), ("ended", "Ended in the last day")):
+        print("%s: %s" % (title, "" if lists[which] else "nothing"))
+        for line in lists[which]:
+            print("  " + line)
+
+
+def queue(a):
+    """`sparepool queue`: every test that runs, waits or has ended lately; add one, move one first, take one out."""
+    client = _client(a.scheduler)
+    if not a.do:
+        return show_queue(client)
+    if a.do != "add":
+        if len(a.names) != 1:
+            sys.exit("Say which job: `sparepool queue` lists them.")
+        changed = client.change_queue(a.do, a.names[0])
+        if not changed:
+            sys.exit("No job %s is %s." % (a.names[0], "waiting" if a.do == "first" else "waiting or running"))
+        return print("Job %s %s." % (a.names[0], "goes first" if a.do == "first" else "is out of the queue"))
+    made, bad = _queue_add(a, client), 0
+    for job in made if a.wait else ():
+        state, _ = _wait(client, job)
+        _print_job(state)
+        for p in state["pieces"]:
+            if p["state"] == "failed":
+                bad = 1
+                print((p["output"] or "").rstrip()[-2000:])
+    return bad
+
+
 def status(a):
     client = _client(a.scheduler)
     if a.job:
@@ -1207,6 +1420,22 @@ def parser():
     p.add_argument("--cores", type=int, help="cores it needs (default 2; with --direct 1)")
     p.add_argument("--scheduler")
     p.set_defaults(run=run_command)
+
+    p = sub.add_parser("tests", help="the tests you can queue, and which machine can run each")
+    p.add_argument("do", nargs="?", choices=["share"], help="share: let your other machines queue this project's")
+    p.add_argument("file", nargs="?", help="share: the tests file (default: this project's)")
+    p.add_argument("--scheduler")
+    p.set_defaults(run=show_tests)
+
+    p = sub.add_parser("queue", help="one queue for all your tests: see it, add to it, change it")
+    p.add_argument("do", nargs="?", choices=["add", "first", "remove"])
+    p.add_argument("names", nargs="*", help="add: tests, and what=value for what one asks; first, remove: a job")
+    p.add_argument("--all", action="store_true", help="add: every test of this project that asks for nothing")
+    p.add_argument("--again", action="store_true", help="add: even if the same test of the same version waits")
+    p.add_argument("--wait", action="store_true", help="add: wait, and print how it went")
+    p.add_argument("--folder", help="add: the checkout to test, for a test that runs in a folder on its machine")
+    p.add_argument("--scheduler")
+    p.set_defaults(run=queue)
 
     p = sub.add_parser("schedule", help="show or set when this machine lends")
     p.add_argument("when", nargs="*", help="any-time, away (only while nobody is using it), or hours such as 10pm-7am")

@@ -72,13 +72,18 @@ class Client:
                 self._conn.close()
                 self._conn = None
 
-    def submit(self, name, pieces, bundle=None, setup=None, retries=None):
+    def submit(self, name, pieces, bundle=None, setup=None, retries=None, about=None):
         """`retries`: how many more times a failed piece runs, each time on another machine (None: the
         scheduler's default, no retries)."""
         if any(p.get("vm") for p in pieces) and "vm" not in self.status().get("features", []):
             # An older scheduler would drop the VM and run the command on the lending Mac itself.
             raise ValueError("this scheduler is older than VM pieces: update it before sending VM work")
+        if any(p.get("want") for p in pieces) and "queue" not in self.status().get("features", []):
+            # An older scheduler would drop the wants and run the test on any machine, at any time.
+            raise ValueError("this scheduler is older than the test queue: update it first")
         body = {"name": name, "pieces": pieces, "bundle": bundle, "setup": setup}
+        if about:
+            body["about"] = about
         if retries:
             body["retries"] = retries
         return self.call("/jobs", body)["job"]
@@ -183,6 +188,19 @@ class Client:
 
     def status(self):
         return self.call("/status")
+
+    def queue(self):
+        return self.call("/queue")
+
+    def change_queue(self, do, job):
+        """Move a job to the front ("first") or take it out ("remove"). Returns how many pieces that changed."""
+        return self.call("/queue", {"do": do, "job": job})["pieces"]
+
+    def tests(self):
+        return self.call("/tests")["tests"]
+
+    def keep_tests(self, project, spec):
+        return self.call("/tests", {"project": project, "spec": spec})
 
     # --- a group's own keys (a send key) -----------------------------------------
 

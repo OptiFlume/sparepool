@@ -42,7 +42,10 @@ SCHEMA = """
 create table if not exists jobs (id text primary key, name text, created real,
   bundle text,                   -- sha256 of the project pack shipped with the job, or null
   setup text,                    -- command each Mac runs once in the unpacked project, or null
-  retries integer default 0);    -- times a failed piece is run again, each time on another machine
+  retries integer default 0,     -- times a failed piece is run again, each time on another machine
+  about text);                   -- JSON: the test this job runs {"project", "test", "proves", "version"}, or null
+create table if not exists tests (   -- the tests a group may queue by name, from any machine (tests.py)
+  grp text, project text, spec text, sent real, primary key (grp, project)) without rowid;
 create table if not exists pieces (
   id text primary key, job text, idx integer,
   cmd text, cwd text, need_gb real, need_cores integer, est_s real,
@@ -62,7 +65,8 @@ create table if not exists pieces (
   est_known integer default 0,   -- 1: est_s is a measured time (the pytest adapter's), not a guess
   started real,                  -- when its current run began
   copy_agent text, copy_lease real, copy_started real,   -- a second run of a slow piece, on another machine
-  copies integer default 0);     -- second runs started for it
+  copies integer default 0,      -- second runs started for it
+  want text);                    -- JSON: what a test wants besides a system and room (policy.WANTS); null: nothing
 create table if not exists agents (name text primary key, seen real, offer text, machine text,
   failing text,                  -- JSON list of pieces that failed here one after another, or null
   failing_since real,
@@ -148,14 +152,14 @@ class ReadyQueue:
     """The waiting pieces, in memory: {shape: heap of (-est_s, rowid, id)}.
 
     A shape is what decides whether a piece suits a machine: (job, os,
-    full_speed, need_gb, need_cores, vm, avoid). Every piece of one shape suits
+    full_speed, need_gb, need_cores, vm, avoid, want). Every piece of one shape suits
     the same machines, so only the longest of each shape (the top of its heap)
     needs to be shown to the placement rule. The job is part of it because a
     machine may be unsuitable for one job (it could not set it up); `avoid`, the
     machines a piece failed or went silent on, because those take it last. A
     job's pieces mostly share one shape, so looks still grow with jobs, not pieces.
     """
-    COLUMNS = "rowid, id, os, full_speed, need_gb, need_cores, est_s, grp, vm, direct, job, avoid"
+    COLUMNS = "rowid, id, os, full_speed, need_gb, need_cores, est_s, grp, vm, direct, job, avoid, want"
 
     def __init__(self, rows=(), group=""):
         self.shapes, self.size, self.group = {}, 0, group
@@ -165,7 +169,7 @@ class ReadyQueue:
     @staticmethod
     def shape(row):
         return (row.get("job"), row["os"], int(row["full_speed"] or 0), row["need_gb"], row["need_cores"],
-                row.get("vm"), int(row.get("direct") or 0), row.get("avoid"))
+                row.get("vm"), int(row.get("direct") or 0), row.get("avoid"), row.get("want"))
 
     def add(self, row):
         heapq.heappush(self.shapes.setdefault(self.shape(row), []), (-row["est_s"], row["rowid"], row["id"]))
@@ -174,11 +178,11 @@ class ReadyQueue:
     def tops(self):
         """The longest waiting piece of each shape, oldest first, as the placement rule reads pieces."""
         out = []
-        for (job, os_name, full_speed, need_gb, need_cores, vm, direct, avoid), heap in self.shapes.items():
+        for (job, os_name, full_speed, need_gb, need_cores, vm, direct, avoid, want), heap in self.shapes.items():
             neg_est, rowid, piece_id = heap[0]
             out.append({"id": piece_id, "est_s": -neg_est, "os": os_name, "full_speed": full_speed,
                         "need_gb": need_gb, "need_cores": need_cores, "rowid": rowid, "grp": self.group,
-                        "vm": vm, "direct": direct, "job": job, "avoid": avoid})
+                        "vm": vm, "direct": direct, "job": job, "avoid": avoid, "want": want})
         return sorted(out, key=lambda p: p["rowid"])      # ties between equal lengths go to the older piece
 
     def take(self, piece):
@@ -258,11 +262,12 @@ class Store:
                              ("avoid", "text default null"), ("est_known", "integer default 0"),
                              ("started", "real default null"), ("copy_agent", "text default null"),
                              ("copy_lease", "real default null"), ("copy_started", "real default null"),
-                             ("copies", "integer default 0")):
+                             ("copies", "integer default 0"), ("want", "text default null")):
             if column not in have:
                 self._db.execute("alter table pieces add column %s %s" % (column, kind))   # an older pool file
         have = {row[1] for row in self._db.execute("pragma table_info(jobs)")}
-        for column, kind in (("bundle", "text"), ("setup", "text"), ("retries", "integer default 0")):
+        for column, kind in (("bundle", "text"), ("setup", "text"), ("retries", "integer default 0"),
+                             ("about", "text")):
             if column not in have:
                 self._db.execute("alter table jobs add column %s %s" % (column, kind))   # from before shipping
         have = {row[1] for row in self._db.execute("pragma table_info(agents)")}
@@ -711,10 +716,10 @@ class Store:
 
     # --- jobs and pieces -----------------------------------------------
 
-    def add_job(self, name, pieces, bundle=None, setup=None, group=HOME, retries=0):
+    def add_job(self, name, pieces, bundle=None, setup=None, group=HOME, retries=0, about=None):
         """`pieces` is a list of {"cmd", and optionally "cwd", "need_gb", "need_cores", "est_s", "limit_s",
         "os" (the system it must run on), "full_speed" (true: only where the owner is away), "direct" (true: the
-        sender asks for it to run on the machine itself, outside a sandbox), "timed" (true:
+        sender asks for it to run on the machine itself, outside a sandbox), "want" (policy.WANTS), "timed" (true:
         est_s was measured, as the pytest adapter's times are)}.
 
         `retries`: how many more times a piece that fails is run, each time on a machine it has not
@@ -729,24 +734,27 @@ class Store:
             raise ValueError("a setup runs on the Mac itself: for VM pieces, put it in front of each command")
         if not isinstance(retries, int) or isinstance(retries, bool) or not 0 <= retries <= MAX_RETRIES:
             raise ValueError("retries is a whole number from 0 to %d" % MAX_RETRIES)
+        if about is not None and not (isinstance(about, dict) and len(json.dumps(about)) <= 4096):
+            raise ValueError("what a job is about is a small JSON object")
         job = uuid.uuid4().hex[:8]
         rows = [("%s-%d" % (job, i), job, i, p["cmd"], p.get("cwd"),
                  float(p.get("need_gb", 1)), int(p.get("need_cores", 1)), float(p.get("est_s", 60)),
                  float(p["limit_s"]) if p.get("limit_s") else None,
                  p.get("os") or None, 1 if p.get("full_speed") else 0, _vm_text(p.get("vm")),
-                 1 if p.get("timed") else 0, group, 1 if p.get("direct") else 0)
+                 1 if p.get("timed") else 0, group, 1 if p.get("direct") else 0, policy.want_text(p.get("want")))
                 + (("waiting", None) if policy.says_where(p) else ("failed", TOO_OLD))
                 for i, p in enumerate(pieces)]
         with self._change():
             ready = self.ready()
             self._within(group, "jobs_per_hour")
             self._within(group, "waiting", len(rows))
-            self._db.execute("insert into jobs (id, name, created, bundle, setup, retries, grp)"
-                             " values (?,?,?,?,?,?,?)", (job, name, time.time(), bundle, setup, retries, group))
+            self._db.execute("insert into jobs (id, name, created, bundle, setup, retries, grp, about)"
+                             " values (?,?,?,?,?,?,?,?)", (job, name, time.time(), bundle, setup, retries, group,
+                                                           json.dumps(about) if about else None))
             self._db.executemany(
                 "insert into pieces (id, job, idx, cmd, cwd, need_gb, need_cores, est_s, limit_s, os,"
-                " full_speed, vm, est_known, grp, direct, state, note)"
-                " values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+                " full_speed, vm, est_known, grp, direct, want, state, note)"
+                " values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
             added = self._rows("select %s from pieces where job=? and state='waiting' order by rowid"
                                % ReadyQueue.COLUMNS, (job,))
         for row in added:
@@ -810,25 +818,16 @@ class Store:
 
     @staticmethod
     def _could_take(piece, machine_row, later=False):
-        """Could this machine run this piece once its own work is done? Its system, its size (all of its memory
-        but the owner's reserve, all its cores but the spare one) and the kind of offer it makes say. Work
-        that needs the owner away counts only if they are away now, or with later=True, ever."""
-        offer = json.loads(machine_row["offer"] or "null") or {}
-        machine = json.loads(machine_row["machine"] or "null") or {}
-        if offer.get("held") or not machine.get("memory_gb") or not machine.get("cores"):
-            return False                                  # watching or paused, or it never said how big it is
-        total = float(machine["memory_gb"])
-        rules = policy.DEFAULTS
-        some = dict(offer, gb=total - max(rules["reserve_min_gb"], rules["reserve_share"] * total),
-                    cores=int(machine["cores"]) - rules["spare_cores"], away=later or bool(offer.get("away")))
-        if "vm_slots" in offer:                           # it lends VMs, even if all its slots are busy now
-            some.update(vm_slots=max(1, offer["vm_slots"]), macos_free=max(1, offer.get("macos_free", 0)))
-        return policy.suits(piece, some, machine)
+        """policy.could_ever, of a machine as the file keeps it."""
+        return policy.could_ever(piece, json.loads(machine_row["offer"] or "null") or {},
+                                 json.loads(machine_row["machine"] or "null") or {}, later)
 
     def _others(self, piece, but, now, live=None, resting=False):
         """Is there a machine here, other than those in `but`, that could run this piece? With resting=True,
         also one that could later: a resting machine, or one whose owner is not away now. Call inside a change."""
         for other in live if live is not None else self._live(piece["grp"] or HOME, now):
+            if not policy.for_machine(piece, local(other["name"])):
+                continue
             if other["name"] in but or (not resting and (other["rest_until"] or 0) > now):
                 continue
             if self._db.execute("select 1 from unsuitable where agent=? and job=?",
@@ -860,7 +859,8 @@ class Store:
             return None                                   # resting after too many failures in a row
         barred = {r["job"] for r in self._rows("select job from unsuitable where agent=?", (agent,))}
         cache = {}
-        tops = [t for t in ready.tops(group) if t["job"] not in barred and not self._held_back(t, agent, now, cache)]
+        tops = [t for t in ready.tops(group) if t["job"] not in barred and policy.for_machine(t, local(agent))
+                and not self._held_back(t, agent, now, cache)]
         piece = policy.choose(tops, offer, machine)
         if piece:
             self._db.execute("update pieces set state='running', agent=?, lease_until=?, started=? where id=?",
@@ -888,7 +888,7 @@ class Store:
         """
         rows = self._rows(
             "select p.*, j.setup from pieces p join jobs j on j.id = p.job where p.grp=? and p.state='running'"
-            " and p.copy_agent is null and p.agent != ? and p.started is not null and not exists"
+            " and p.want is null and p.copy_agent is null and p.agent != ? and p.started is not null and not exists"
             " (select 1 from pieces w where w.job = p.job and w.state='waiting')", (group, agent))
         best, medians = None, {}
         for p in rows:
@@ -1187,6 +1187,82 @@ class Store:
             counts[p["state"]] = counts.get(p["state"], 0) + 1
         return dict(jobs[0], pieces=pieces, counts=counts, done=all(p["state"] in DONE for p in pieces))
 
+    # --- the queue of tests ---------------------------------------------
+
+    def queue(self, group=HOME, done_s=86400):
+        """The group's jobs that wait or run, oldest first, and those that ended lately, newest first. A job's
+        pieces come with what says where they may run; of a large job, only some of them."""
+        now = time.time()
+        with self._change():
+            self._reclaim(now, self.ready())
+        with self._lock:
+            going = self._rows("select * from jobs j where grp=? and exists (select 1 from pieces p where p.job=j.id"
+                               " and p.state in ('waiting', 'running')) order by created", (group,))
+            ended = self._rows("select * from jobs j where grp=? and created > ? and not exists (select 1 from pieces p"
+                               " where p.job=j.id and p.state in ('waiting', 'running'))", (group, now - 7 * 86400))
+            for j in going + ended:
+                j["about"] = json.loads(j["about"] or "null")
+                j["counts"] = {r["state"]: r["n"] for r in self._rows(
+                    "select state, count(*) n from pieces where job=? group by state", (j["id"],))}
+                j["ended"] = self._rows("select max(a.ended) t from attempts a join pieces p on p.id = a.piece"
+                                        " where p.job=?", (j["id"],))[0]["t"] or j["created"]
+                j["pieces"] = self._rows(
+                    "select id, state, agent, started, est_s, seconds, exit_code, note, os, vm, direct, full_speed,"
+                    " need_gb, need_cores, want, job, substr(output, -2000) output from pieces where job=?"
+                    " order by state in ('waiting', 'running') desc, state='failed' desc, idx limit 20", (j["id"],))
+                for p in j["pieces"]:
+                    p["agent"] = local(p["agent"])
+        ended = [j for j in ended if j["ended"] > now - done_s]
+        return {"going": going, "ended": sorted(ended, key=lambda j: -j["ended"])[:20], "now": now}
+
+    def move_first(self, job, group=HOME):
+        """Put a job's waiting pieces at the front of the queue. Returns how many."""
+        with self._change():
+            waiting = self._rows("select id, want from pieces where job=? and grp=? and state='waiting'", (job, group))
+            most = max([policy.wants(r).get("first", 0) for r in self._rows(
+                "select distinct want from pieces where grp=? and state='waiting'", (group,))] or [0])
+            for p in waiting:
+                self._db.execute("update pieces set want=? where id=?",
+                                 (policy.want_text(dict(policy.wants(p), first=most + 1)), p["id"]))
+            self._ready = None                                # rebuilt from the file, in its new order
+        return len(waiting)
+
+    def take_out(self, job, group=HOME):
+        """End a job's pieces that wait or run; a machine running one hears so at its next heartbeat.
+        Returns how many."""
+        now = time.time()
+        with self._change():
+            going = self._rows("select * from pieces where job=? and grp=? and state in ('waiting', 'running')",
+                               (job, group))
+            for p in going:
+                for agent, began, copy in ((p["agent"], p["started"], False), (p["copy_agent"], p["copy_started"], True)):
+                    if p["state"] == "running" and agent:
+                        self._attempt(p, agent, "stopped", now, copy, seconds=now - (began or now),
+                                      note=policy.TAKEN_OUT)
+                        self._drop_results(p["id"], agent)
+                self._db.execute("update pieces set state='failed', note=?, copy_agent=null,"
+                                 " copy_lease=null, copy_started=null where id=?", (policy.TAKEN_OUT, p["id"]))
+            self._ready = None
+        return len(going)
+
+    def keep_tests(self, project, spec, group=HOME):
+        """Keep a project's tests, so any machine of the group that may send work can queue them by name."""
+        if not re.fullmatch(NAME, project or ""):
+            raise ValueError("a project's name is letters, digits, dots, dashes and underscores")
+        if not isinstance(spec, dict) or len(json.dumps(spec)) > 2**18:
+            raise ValueError("a project's tests are one JSON object, of at most 256 KB")
+        with self._change():
+            if len(set(self.tests(group)) | {project}) > 100:
+                raise Full("a group may keep the tests of 100 projects")
+            self._db.execute("insert or replace into tests values (?,?,?,?)",
+                             (group, project, json.dumps(spec), time.time()))
+
+    def tests(self, group=HOME):
+        """{project: its tests}, as keep_tests got them."""
+        with self._lock:
+            return {r["project"]: json.loads(r["spec"]) for r in
+                    self._rows("select project, spec from tests where grp=? order by project", (group,))}
+
     def status(self, group=HOME):
         """One group's machines, how many of its pieces are in each state, and its latest jobs."""
         now = time.time()
@@ -1364,12 +1440,14 @@ class Hosted:
 
 ACTIONS = {("GET", "/status"): "status", ("POST", "/jobs"): "submit", ("POST", "/pull"): "pull",
            ("POST", "/beat"): "beat", ("POST", "/beats"): "beat", ("POST", "/done"): "done",
-           ("GET", "/keys"): "keys", ("POST", "/keys"): "invite", ("POST", "/forget"): "forget"}
+           ("GET", "/keys"): "keys", ("POST", "/keys"): "invite", ("POST", "/forget"): "forget",
+           ("GET", "/queue"): "queue", ("POST", "/queue"): "change_queue",
+           ("GET", "/tests"): "queue", ("POST", "/tests"): "change_queue"}
 MAX_HEADERS = 16 * 1024          # a request's first line and headers together
 MAX_JSON = 64 * 2**20            # a request's JSON body (a job of many pieces)
 REFUSED_READ = 64 * 1024         # a refused request's body is read (and dropped) up to this size
 IDLE_S = 120                     # a kept connection with nothing said for this long is closed
-FEATURES = ["vm", "results", "failover"]     # what this scheduler understands; a client checks before relying on one
+FEATURES = ["vm", "results", "failover", "queue"]     # what this scheduler understands; a client checks before relying on one
 RESULT_MAX = 2 * 2**30           # the most a piece may send back from $SPAREPOOL_OUT, on your own scheduler
 
 
@@ -1583,6 +1661,10 @@ class Door:
                 return await self._send_pack(store.bundle_path(sha), writer, keep)
             if path == "/status":
                 return await self._reply(writer, 200, store.status(group), keep) or True
+            if path == "/queue":
+                return await self._reply(writer, 200, store.queue(group), keep) or True
+            if path == "/tests":
+                return await self._reply(writer, 200, {"tests": store.tests(group)}, keep) or True
             if path == "/keys":
                 return await self._reply(writer, 200, {"keys": store.keys(group)}, keep) or True
             if path.startswith("/readings/"):
@@ -1598,7 +1680,14 @@ class Door:
             data = json.loads(body or b"{}")
             if path == "/jobs":
                 answer = {"job": store.add_job(data.get("name", ""), data["pieces"], data.get("bundle"),
-                                               data.get("setup"), group, data.get("retries") or 0)}
+                                               data.get("setup"), group, data.get("retries") or 0,
+                                               data.get("about"))}
+            elif path == "/queue":
+                changes = {"first": store.move_first, "remove": store.take_out}
+                answer = {"pieces": changes[data["do"]](str(data["job"]), group)}
+            elif path == "/tests":
+                store.keep_tests(data["project"], data["spec"], group)
+                answer = {"kept": data["project"]}
             elif path == "/keys":
                 answer = {"key": store.add_key(data["name"], data.get("kind", "lend"), group)}
             elif path == "/forget":
