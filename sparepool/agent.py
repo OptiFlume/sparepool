@@ -367,21 +367,51 @@ class Agent:
         for info in list(self.parked):
             project = info["bundle"]
             state = self.workspaces.state(project)
+            if state in ("fetched", "ready"):
+                refused = self._not_allowed(info, self._rules(vms=bool(info.get("vm"))))
+                if refused:                                     # its owner changed their mind while it was fetched
+                    self.parked.remove(info)
+                    self._tell(info["id"], "cut_off", refused)
+                    continue
             if state == "fetched" and not info.get("setup"):
                 self.workspaces.mark_ready(project)             # nothing to set up
                 state = "ready"
             if state == "ready":
                 self.parked.remove(info)
                 self._start(info, away)
-            elif state == "fetched" and policy.settings["only_vm"]:
-                self.parked.remove(info)                        # never a setup on this Mac for others' work
-                self._tell(info["id"], "cut_off", "this Mac runs no setup for others' work")
             elif state == "fetched" and not any(p.info.get("setup_for") == project for p in self.pieces):
                 room = policy.offer(reading, self.machine, views)
                 if room["gb"] >= 1 and room["cores"] >= 1:
                     self._start({"id": "setup " + project[:8], "cmd": info["setup"], "need_gb": SETUP_GB,
                                  "need_cores": 1, "limit_s": SETUP_LIMIT_S, "setup_for": project,
                                  "cwd": self.workspaces.path(project)}, away)
+
+    def _rules(self, vms=True, mine=0, booting=0):
+        """What this machine's owner allows as of now: the part of its offer that is about where work runs."""
+        allowed = policy.strangers_offer()
+        allowed["direct"] = bool(policy.settings["allow_direct"])
+        if vms and time.time() >= self._no_vms_until:
+            allowed.update(self.vms.offer(policy.settings["vm_slots"], mine, booting,
+                                          isolate=bool(policy.settings["only_vm"]),
+                                          macos=bool(policy.settings["vm_macos"])))
+            if policy.settings["only_vm"] or not policy.settings["vm_local"]:
+                allowed.pop("vm_images", None)    # the owner's own VMs, and their names, are theirs
+        return allowed
+
+    def _not_allowed(self, info, offer):
+        """Why this machine's rules do not let it run this piece, or "". The scheduler is asked to keep them too,
+        but an older one does not know them all, and none is trusted to."""
+        if offer.get("only_vm") and not policy.suits(info, dict(offer, gb=1e9, cores=10**6, away=True), self.machine):
+            return "this Mac runs others' work only in a VM it trusts"
+        if info.get("vm") and not policy.settings["vm_local"] and not vm.is_remote(vm.spec_of(info).get("image", "")):
+            # A copy of the owner's own VM would hand over whatever is signed in or saved inside it.
+            return "this machine does not lend its own VMs"
+        if info.get("vm") and offer.get("vm_slots", 0) < 1:
+            return "this machine has no sandbox to run it in"
+        if (not info.get("vm") or info.get("setup")) and not policy.may_run_directly(info, offer, self.machine):
+            # A setup command runs on the machine itself, whatever the piece it is for runs in.
+            return "this machine runs this work only in a sandbox"
+        return ""
 
     def _ask_for_work(self, reading, views, away):
         if time.time() < self._next_ask:
@@ -391,14 +421,7 @@ class Agent:
         # A macOS VM counts against Apple's limit once it runs; until then (cloning, waiting) it is held here.
         booting = sum(1 for p in self.pieces if p.is_vm() and not p.box.vm_pid() and p.guest() == "darwin")
         booting += sum(1 for i in self.parked if i.get("vm") and vm.guest_of(i, self.vms) == "darwin")
-        offer.update(policy.strangers_offer())
-        offer["direct"] = bool(policy.settings["allow_direct"])
-        if time.time() >= self._no_vms_until:
-            offer.update(self.vms.offer(policy.settings["vm_slots"], mine, booting,
-                                        isolate=bool(policy.settings["only_vm"]),
-                                        macos=bool(policy.settings["vm_macos"])))
-            if policy.settings["only_vm"] or not policy.settings["vm_local"]:
-                offer.pop("vm_images", None)      # the owner's own VMs, and their names, are theirs
+        offer.update(self._rules(True, mine, booting))
         got = False
         while len(self.pieces) < self.max_pieces:
             try:
@@ -420,22 +443,9 @@ class Agent:
                 self.log("refused a piece with the id %r from the scheduler" % (info.get("id"),))
                 self._next_ask = time.time() + self.ask_max_s
                 return
-            if offer.get("only_vm") and not policy.suits(info, dict(offer, gb=1e9, cores=10**6, away=True),
-                                                         self.machine):
-                # The scheduler is not trusted to keep this Mac's rule: it is checked here again, and a
-                # scheduler that breaks it is not asked again for a while.
-                self._tell(info["id"], "cut_off", "this Mac runs others' work only in a VM it trusts")
-                self._next_ask = time.time() + self.ask_max_s
-                return
-            if info.get("vm") and not policy.settings["vm_local"] and not vm.is_remote(vm.spec_of(info).get("image", "")):
-                # A copy of the owner's own VM would hand over whatever is signed in or saved inside it.
-                self._tell(info["id"], "cut_off", "this machine does not lend its own VMs")
-                self._next_ask = time.time() + self.ask_max_s
-                return
-            if (not info.get("vm") or info.get("setup")) and not policy.may_run_directly(info, offer, self.machine):
-                # This machine's rule, so it is kept here too: an older scheduler does not know it. A setup
-                # command runs on the machine itself, whatever the piece it is for runs in.
-                self._tell(info["id"], "cut_off", "this machine runs this work only in a sandbox")
+            refused = self._not_allowed(info, offer)
+            if refused:                           # and a scheduler that sends such work is not asked again for a while
+                self._tell(info["id"], "cut_off", refused)
                 self._next_ask = time.time() + self.ask_max_s
                 return
             if info.get("bundle"):

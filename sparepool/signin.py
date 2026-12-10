@@ -7,6 +7,7 @@ one only to whoever also holds this wait's secret.
 import http.server
 import os
 import queue
+import re
 import sys
 import threading
 import urllib.parse
@@ -28,6 +29,16 @@ def browser_here(environ=os.environ, platform=sys.platform):
     if platform in ("darwin", "win32"):
         return True
     return bool(environ.get("DISPLAY") or environ.get("WAYLAND_DISPLAY"))
+
+
+WEB_PAGE = re.compile(r"(?:https://[A-Za-z0-9.-]+|http://(?:localhost|127\.0\.0\.1))(?::[0-9]{1,5})?"
+                      r"(?:/[A-Za-z0-9._~/-]*)?(?:\?[A-Za-z0-9._~=&%-]*)?")
+
+
+def is_web_page(address):
+    """Whether an address the coordinator sent may be shown and opened: a secure web page, or one on this
+    computer. Opened unchecked, it could name a file or a program, and Windows would run it."""
+    return isinstance(address, str) and WEB_PAGE.fullmatch(address) is not None
 
 
 class Listener:

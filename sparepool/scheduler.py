@@ -261,10 +261,6 @@ class Store:
                              ("copies", "integer default 0")):
             if column not in have:
                 self._db.execute("alter table pieces add column %s %s" % (column, kind))   # an older pool file
-        if "direct" not in have:             # from before sandboxes: no machine would ever take what waits here
-            for p in self._rows("select id, vm, os, direct from pieces where state='waiting'"):
-                if not policy.says_where(p):
-                    self._db.execute("update pieces set state='failed', note=? where id=?", (TOO_OLD, p["id"]))
         have = {row[1] for row in self._db.execute("pragma table_info(jobs)")}
         for column, kind in (("bundle", "text"), ("setup", "text"), ("retries", "integer default 0")):
             if column not in have:
@@ -305,6 +301,11 @@ class Store:
         """The waiting pieces in memory, read from the file the first time."""
         with self._lock:
             if self._ready is None:
+                # From before sandboxes: no machine would ever take it. Looked for every time the queue is read, not
+                # once at an update: an older coordinator may have run on this file since.
+                for p in self._rows("select id, vm, direct from pieces where state='waiting'"):
+                    if not policy.says_where(p):
+                        self._db.execute("update pieces set state='failed', note=? where id=?", (TOO_OLD, p["id"]))
                 self._ready = Queues(self._rows(
                     "select %s from pieces where state='waiting' order by rowid" % ReadyQueue.COLUMNS))
             return self._ready
@@ -718,11 +719,12 @@ class Store:
 
         `retries`: how many more times a piece that fails is run, each time on a machine it has not
         failed on yet. A piece that fails and then passes ends "flaky", not "ok".
+
+        A piece that does not say where it may run (policy.says_where) ends at once, with the reason as its
+        note. Refusing the job would say nothing: a sparepool that old shows its user the status alone.
         """
         if bundle and group != HOME and not self.has_pack(bundle, group):
             raise ValueError("this group has not sent the pack %s" % bundle)
-        if not all(policy.says_where(p) for p in pieces):
-            raise ValueError(TOO_OLD)
         if setup and any(p.get("vm") for p in pieces):
             raise ValueError("a setup runs on the Mac itself: for VM pieces, put it in front of each command")
         if not isinstance(retries, int) or isinstance(retries, bool) or not 0 <= retries <= MAX_RETRIES:
@@ -733,6 +735,7 @@ class Store:
                  float(p["limit_s"]) if p.get("limit_s") else None,
                  p.get("os") or None, 1 if p.get("full_speed") else 0, _vm_text(p.get("vm")),
                  1 if p.get("timed") else 0, group, 1 if p.get("direct") else 0)
+                + (("waiting", None) if policy.says_where(p) else ("failed", TOO_OLD))
                 for i, p in enumerate(pieces)]
         with self._change():
             ready = self.ready()
@@ -742,9 +745,10 @@ class Store:
                              " values (?,?,?,?,?,?,?)", (job, name, time.time(), bundle, setup, retries, group))
             self._db.executemany(
                 "insert into pieces (id, job, idx, cmd, cwd, need_gb, need_cores, est_s, limit_s, os,"
-                " full_speed, vm, est_known, grp, direct, state)"
-                " values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'waiting')", rows)
-            added = self._rows("select %s from pieces where job=? order by rowid" % ReadyQueue.COLUMNS, (job,))
+                " full_speed, vm, est_known, grp, direct, state, note)"
+                " values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+            added = self._rows("select %s from pieces where job=? and state='waiting' order by rowid"
+                               % ReadyQueue.COLUMNS, (job,))
         for row in added:
             ready.add(row)
         return job
@@ -786,6 +790,9 @@ class Store:
             avoid = self._avoiding(p, p["agent"])
             if p["copy_agent"]:
                 self._promote(p["id"], ", lost=lost+1, avoid=?", (avoid,))
+            elif not policy.says_where(p):                    # no machine would ever take it again
+                self._db.execute("update pieces set state='failed', started=null, lost=lost+1, note=? where id=?",
+                                 (TOO_OLD, p["id"]))
             else:
                 self._db.execute("update pieces set state='waiting', agent=null, started=null, lost=lost+1, avoid=?"
                                  " where id=?", (avoid, p["id"]))
@@ -1032,6 +1039,10 @@ class Store:
                 again = bool(other) or failures <= p["retries"]   # with another run going, that one decides
             else:
                 again = False
+            if again and not other and not policy.says_where(p):   # no machine would ever take it again
+                again = False
+                if outcome != "failed":
+                    final, note = "failed", TOO_OLD
             cut = 1 if outcome == "cut_off" and not copy else 0   # a second run's cut-offs are not the piece's
             if outcome == "cut_off" and copy:
                 avoid = self._avoiding(p, agent)                  # and that machine gets no second run again soon
@@ -1234,6 +1245,7 @@ def make_server(store, host="127.0.0.1", port=7878, token="", may=None, ssl_cont
     with its limits. Without it, POST /groups is refused and only the home
     pool and groups made on this machine exist.
     """
+    store.ready()                        # what could never run ends now, not when the first machine asks for work
     return Door(store, host, port, token, may or policy.key_may, ssl_context, hosted)
 
 

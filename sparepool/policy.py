@@ -376,6 +376,8 @@ def is_piece_id(value):
 def trusted_image(image, registries):
     """Is this registry image under one of these places? Compared a whole segment at a time, so
     ghcr.io/cirruslabs never matches ghcr.io/cirruslabsevil, and nothing with . or .. segments passes."""
+    if not is_registry_image(image):
+        return False
     segments = image.split("@")[0].split("/")
     segments[-1] = segments[-1].split(":")[0]
     if len(segments) < 2 or any(s in ("", ".", "..") for s in segments):
@@ -411,7 +413,7 @@ def may_run_directly(piece, offer, machine):
 
 
 REGISTRY_IMAGE = re.compile(
-    r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9-]+)+(?::\d{1,5})?|[a-z0-9][a-z0-9-]*:\d{1,5})"   # a host with a dot or a port
+    r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9-]+)+(?::[0-9]{1,5})?|[a-z0-9][a-z0-9-]*:[0-9]{1,5})"   # a host with a dot or a port
     r"(?:/[a-z0-9]+(?:[._-]+[a-z0-9]+)*)+"                                                        # /org/name: never . or ..
     r"(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?(?:@sha256:[0-9a-f]{64})?")
 
@@ -425,7 +427,7 @@ def is_registry_image(image):
 def says_where(piece):
     """Whether a piece says where it may run: in a sandbox, or directly on a machine whose owner allows it.
     A sparepool from before sandboxes says neither, and no machine would ever take it."""
-    return bool(piece.get("vm") or piece.get("direct") or piece.get("os") == "win32")
+    return bool(piece.get("vm") or piece.get("direct"))
 
 
 def suits(piece, offer, machine):

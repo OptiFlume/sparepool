@@ -13,8 +13,9 @@ import threading
 import time
 import unittest
 import urllib.error
+from unittest import mock
 
-from sparepool import signin
+from sparepool import cli, signin
 from sparepool.client import Client
 from sparepool.scheduler import Hosted, Store
 
@@ -477,6 +478,26 @@ class LoginCommand(unittest.TestCase):
         own = Client(pool.client.url, read(os.path.join(home, "key")).strip())
         self.addCleanup(own.close)
         self.assertEqual(own.status()["group"]["id"], joined["group"])
+
+
+class WhereItSendsYou(unittest.TestCase):
+    """The coordinator says which page to sign in on. It is opened, so it must be a page."""
+
+    def test_only_a_web_page_is_ever_opened(self):
+        for good in ("https://sparepool.dev/connect?request=ABCD-1234", "https://pool.example.com:8443/connect",
+                     "http://localhost:8787/connect?request=ABCD-1234", "http://127.0.0.1:8787/connect"):
+            self.assertTrue(signin.is_web_page(good), good)
+        for bad in (r"\\evil.example\share\payload.exe", "file:///Applications/Calculator.app", "C:/Windows/calc.exe",
+                    "http://evil.example/connect", "javascript:alert(1)", "ms-settings:", "https://", "", None, 7,
+                    "https://x.dev/\x1b[2J", "https://x.dev/a b", "https://x.dev/\n", "https://you@evil.example/",
+                    "http://localhost.evil.example/", "HTTPS://x.dev/\" & calc"):
+            self.assertFalse(signin.is_web_page(bad), bad)
+            for through in (cli._through_browser, cli._by_typed_code):
+                client = mock.Mock()
+                client.call.return_value = {"browser": True, "url": bad, "code": "ABCD-1234", "secret": "s"}
+                with mock.patch("webbrowser.open") as opened, self.assertRaisesRegex(SystemExit, "Nothing was opened"):
+                    through(client, "https://pool.example.com", mock.Mock(name_here="mac"))
+                opened.assert_not_called()
 
 
 if __name__ == "__main__":
