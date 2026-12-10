@@ -15,14 +15,16 @@ On the machine that runs the scheduler:
     sparepool key list | remove NAME the keys, and taking one away
     sparepool submit --cmd "..."     give the pool a job (one --cmd per piece)
     sparepool pytest --cwd DIR       give the pool a test suite, cut into pieces
-    sparepool submit --vm IMAGE ...  each piece in a throwaway Tart VM on a lending Mac
+    sparepool submit --vm IMAGE ...  each piece in a sandbox of your choice (default: a throwaway Linux VM)
+    sparepool submit --direct ...    outside a sandbox, on machines whose owner allows that
     sparepool results JOB            download what the pieces wrote to $SPAREPOOL_OUT
     sparepool status [JOB]           what the pool, or one job, is doing
 
 On a machine that lends (its owner's commands):
     sparepool selftest               prove this machine's layer works
     sparepool join CODE              join the pool; starts at login, watching only
-    sparepool join CODE --lend --vm-slots 1   join and lend at once, VMs included
+    sparepool join CODE --lend       join and lend at once
+    sparepool sandbox                get this Mac ready to run work in a sandbox
     sparepool lend | watch | pause   lend, only report, or hand everything back
     sparepool leave                  stop, and no longer start at login
     sparepool capacity               what this machine could lend right now
@@ -35,6 +37,7 @@ On any machine:
 import argparse
 import json
 import os
+import platform
 import re
 import secrets
 import shlex
@@ -48,7 +51,7 @@ import time
 import urllib.error
 import webbrowser
 
-from . import __version__, capacity, door, login, policy, readings, selftest, ship
+from . import __version__, capacity, door, login, policy, readings, sandbox, selftest, ship, vm
 from .adapters import pytest as pytest_adapter
 from .agent import Agent
 from .client import Client
@@ -441,7 +444,6 @@ def join(a):
 def _join_extras(a):
     """join and create: --vm-slots, --strangers and --lend, so a Mac is ready in one command."""
     if getattr(a, "strangers", False):
-        from . import vm
         policy.save(_path("config.json"), {"only_vm": 1, "vm_macos": 0,
                                            "vm_slots": a.vm_slots if a.vm_slots is not None else 1})
         print("Strangers: their work runs here only inside a throwaway Linux VM (images from %s), cut off from "
@@ -455,6 +457,7 @@ def _join_extras(a):
     if getattr(a, "lend", False):
         write_mode("lend")
         print("Lending now: work runs when this machine has room. `sparepool pause` stops it.")
+        _say_sandbox()
 
 
 MODES = ("lend", "watch", "pause")
@@ -478,6 +481,45 @@ def set_mode(a):
     print({"lend": "Lending: work runs when this machine has room, behind you while you work.",
            "watch": "Watching: no work runs; this machine only reports what it could lend.",
            "pause": "Paused: any work running here is handed back, and none is taken."}[a.mode])
+    if a.mode == "lend":
+        _say_sandbox()
+
+
+def _say_sandbox():
+    """On a Mac that lends and has no sandbox yet, the one thing left to do."""
+    if sys.platform == "darwin" and not vm.tart():
+        print("One more step: `sparepool sandbox`. Work runs in a sandbox, and this Mac has none yet.")
+    elif sys.platform == "darwin" and not vm.ready():
+        print("`sparepool sandbox` gets a Linux VM ready here, so runs start sooner.")
+
+
+def set_up_sandbox(a):
+    """Tart, the Linux image, and a Mac that offers them."""
+    if sys.platform != "darwin" or platform.machine() != "arm64":
+        sys.exit("Only a Mac with Apple silicon has a sandbox for now. Any other machine runs work directly, "
+                 "once its owner allows it: sparepool config allow_direct=1")
+    if not vm.tart():
+        brew = shutil.which("brew") or "/opt/homebrew/bin/brew"
+        if not os.access(brew, os.X_OK):
+            sys.exit("This needs Tart, which Homebrew installs. Get Homebrew from https://brew.sh, then run this again.")
+        if not a.yes:
+            if not sys.stdin.isatty():
+                sys.exit("This would install Tart (https://tart.run) with Homebrew. Run it with --yes to go ahead.")
+            if input("Install Tart, which runs the sandbox, with Homebrew? [y/N] ").strip().lower() not in ("y", "yes"):
+                sys.exit("Nothing was installed.")
+        if subprocess.call([brew, "install", "cirruslabs/cli/tart"]) != 0 or not vm.tart():
+            sys.exit("Homebrew could not install Tart.")
+    print("Fetching the Linux image (about 5 GB the first time)...", flush=True)
+    if subprocess.call([vm.tart(), "pull", sandbox.IMAGES["linux"]]) != 0:
+        sys.exit("Could not fetch %s." % sandbox.IMAGES["linux"])
+    print("Putting pytest in it, so runs start sooner (about a minute)...", flush=True)
+    problem = vm.make_ready()
+    if problem:
+        print("That did not work, so each run will do it: %s" % problem)
+    policy.follow(_path("config.json"))
+    if policy.settings["vm_slots"] < 1:
+        policy.save(_path("config.json"), {"vm_slots": policy.DEFAULTS["vm_slots"]})
+    print("Ready: work runs here in a throwaway Linux VM, deleted when it ends.")
 
 
 def leave(a):
@@ -536,13 +578,13 @@ def _print_summary(job, wall_s):
     if peaks:
         print("  memory per piece: most %.2f GB, typical %.2f GB" % (peaks[0], peaks[len(peaks) // 2]))
     for p in sorted(ran, key=lambda p: -p["seconds"])[:5]:
-        print("  slow: %5.0f s  %.2f GB  %s" % (p["seconds"], p["peak_gb"] or 0.0, " ".join(pytest_adapter.files_of(p)) or p["cmd"][:60]))
+        print("  slow: %5.0f s  %.2f GB  %s" % (p["seconds"], p["peak_gb"] or 0.0, " ".join(pytest_adapter.files_of(p)) or sandbox.command(p["cmd"])[:60]))
     for p in pieces:
         if p["state"] == "flaky":
-            print("  FLAKY %s: %s" % (" ".join(pytest_adapter.files_of(p)) or p["cmd"][:60], _runs(p)))
+            print("  FLAKY %s: %s" % (" ".join(pytest_adapter.files_of(p)) or sandbox.command(p["cmd"])[:60], _runs(p)))
     for p in pieces:
         if p["state"] == "failed":
-            print("  FAILED %s (%s) %s" % (" ".join(pytest_adapter.files_of(p)) or p["cmd"][:60],
+            print("  FAILED %s (%s) %s" % (" ".join(pytest_adapter.files_of(p)) or sandbox.command(p["cmd"])[:60],
                                           "exit %s" % p["exit_code"] if p["exit_code"] is not None else "no exit code", p["note"] or ""))
             if len(p.get("attempts") or []) > 1:
                 print("      runs: " + _runs(p))
@@ -568,7 +610,7 @@ def _print_job(job):
             extra.append("runs: " + _runs(p))
         if p.get("copy_agent"):
             extra.append("second run on " + p["copy_agent"])
-        print("  %-12s %-8s %s   %s" % (p["id"], p["state"], p["cmd"][:50], "; ".join(extra)))
+        print("  %-12s %-8s %s   %s" % (p["id"], p["state"], sandbox.command(p["cmd"])[:50], "; ".join(extra)))
 
 
 def _os_need(value):
@@ -592,16 +634,18 @@ def _ship(client, cwd):
 
 
 def _vm_need(a):
-    """--vm IMAGE: the VM a piece runs in, sized by --need-gb and --cores. None without --vm."""
-    if not getattr(a, "vm", None):
-        return None
-    from .vm import guess_guest
-    return {"image": a.vm, "insecure": bool(getattr(a, "vm_insecure", False)),
-            "guest": getattr(a, "vm_guest", None) or guess_guest(a.vm)}
+    """The VM each piece runs in: --vm IMAGE, else the usual sandbox. None: on the machine itself (--direct)."""
+    if a.vm and a.direct:
+        sys.exit("--vm asks for a sandbox and --direct for none: give one of them.")
+    if not a.vm:
+        return None if a.direct else sandbox.vm_for(_os_need(a.os))
+    return {"image": a.vm, "insecure": a.vm_insecure, "guest": a.vm_guest or vm.guess_guest(a.vm)}
 
 
 def _sizes(a, vm_need):
     """--need-gb and --cores, or their defaults: a VM needs more room than a command."""
+    if vm_need and not a.vm:
+        return sandbox.size(vm_need, a.need_gb, a.cores)
     gb = a.need_gb if a.need_gb is not None else (4.0 if vm_need else 1.0)
     cores = a.cores if a.cores is not None else (2 if vm_need else 1)
     return gb, cores
@@ -675,6 +719,28 @@ def results(a):
     print("%d of %d pieces sent results back%s" % (got, len(job["pieces"]), "; in " + to if got else ""))
 
 
+def _sandbox_piece(piece):
+    """Put a job file's piece in the usual sandbox, unless it names its own or asks for none."""
+    vm_need = None if piece.get("vm") or piece.get("direct") else sandbox.vm_for(_os_need(piece.get("os")))
+    if not vm_need:
+        return
+    if piece.get("cwd"):
+        sys.exit("A sandbox cannot see the folder %s on the machine. For a piece that needs it, add "
+                 "\"direct\": true to the job file." % piece["cwd"])
+    gb, cores = sandbox.size(vm_need, piece.get("need_gb"), piece.get("need_cores"))
+    piece.update(vm=vm_need, os="darwin", need_gb=gb, need_cores=cores)
+
+
+def _say_waiting(client, job):
+    """If nothing here can run the job yet, say so on stderr, where it is in nobody's way."""
+    try:
+        why = sandbox.why_waiting(client.job(job)["pieces"], client.status())
+    except OSError:
+        return                                     # only a hint: the job is in either way
+    if why:
+        print(why, file=sys.stderr, flush=True)
+
+
 def submit(a):
     client = _client(a.scheduler)
     bundle, setup = None, None
@@ -683,13 +749,13 @@ def submit(a):
         spec = json.load(open(a.file))
         name, pieces = spec.get("name", a.name), spec["pieces"]
         retries = spec.get("retries", retries)
+        for p in pieces:
+            _sandbox_piece(p)
     else:
         name, cwd = a.name, a.cwd
         vm_need = _vm_need(a)
-        if a.ship:
-            bundle, cwd = _ship(client, os.path.abspath(a.cwd or "."))
-        elif vm_need and cwd:
-            sys.exit("--cwd with --vm: the VM sees only a shipped project. Add --ship.")
+        if a.ship or (vm_need and cwd):            # a sandbox sees a project only if it is sent along
+            bundle, cwd = _ship(client, os.path.abspath(cwd or "."))
         gb, cores = _sizes(a, vm_need)
         cmds = a.cmd
         if vm_need and a.setup:
@@ -698,7 +764,7 @@ def submit(a):
             setup = a.setup
         pieces = [{"cmd": c, "cwd": cwd, "need_gb": gb, "need_cores": cores, "est_s": a.est_s,
                    "limit_s": a.limit_s, "os": "darwin" if vm_need else _os_need(a.os), "full_speed": a.full_speed,
-                   "vm": vm_need} for c in cmds]
+                   "vm": vm_need, "direct": a.direct} for c in cmds]
     if not pieces:
         sys.exit("Nothing to run: give --cmd once per piece, or a job file.")
     try:
@@ -706,6 +772,7 @@ def submit(a):
     except ValueError as e:
         sys.exit(str(e))
     print(job)
+    _say_waiting(client, job)
     if a.wait:
         state, _ = _wait(client, job)
         _print_job(state)
@@ -723,17 +790,30 @@ def run_pytest(a):
         sys.exit("No test files (test_*.py) under %s in %s." % (", ".join(a.paths or ["tests"]), cwd))
     seconds = pytest_adapter.seconds_from_junit(a.junit, cwd) if a.junit else {}
     seconds.update(pytest_adapter.recall(HOME, cwd))             # our own runs know better than an old report
-    pieces = pytest_adapter.pieces(cwd, a.python, files, seconds, a.target_s, a.need_gb, a.cores,
-                                   shlex.split(a.pytest_args), a.limit_s, _os_need(a.os), a.full_speed)
+    vm_need = _vm_need(a)
+    if vm_need and os.path.isabs(a.python):
+        sys.exit("--python %s is on this machine, and a sandbox cannot see it. Leave it out, or add --direct." % a.python)
+    os_need = "darwin" if vm_need else _os_need(a.os or "here")
+    gb, cores = _sizes(a, vm_need)
+    target_s = a.target_s if a.target_s is not None else 240 if vm_need else 60    # a VM takes a while to get ready
+    pieces = pytest_adapter.pieces(cwd, a.python, files, seconds, target_s, gb, cores,
+                                   shlex.split(a.pytest_args), a.limit_s, os_need, a.full_speed)
+    for p in pieces:
+        p.update(direct=a.direct, vm=vm_need)
+        if vm_need:
+            p["cmd"] = sandbox.prepared(a.setup or sandbox.PYTEST, p["cmd"])
+            p["timed"] = False                     # the time known is the tests', without getting the VM ready
+            p["limit_s"] = a.limit_s or max(1800.0, p["limit_s"])
     bundle = None
-    if a.ship:
+    if a.ship or vm_need:
         bundle, inside = _ship(client, cwd)
         for p in pieces:
             p["cwd"] = inside                      # each Mac runs it in its own copy of the project
-    job = client.submit(a.name or "pytest " + os.path.basename(cwd), pieces, bundle, a.setup if bundle else None,
-                        a.retries)
+    job = client.submit(a.name or "pytest " + os.path.basename(cwd), pieces, bundle,
+                        a.setup if bundle and not vm_need else None, a.retries)
     print("%s: %d test files in %d pieces, %d with a known time (expected work %.0f s)" % (
         job, len(files), len(pieces), sum(1 for f in files if f in seconds), sum(p["est_s"] for p in pieces)), flush=True)
+    _say_waiting(client, job)
     if a.wait:
         state, wall_s = _wait(client, job)
         _print_summary(state, wall_s)
@@ -747,7 +827,8 @@ def run_pytest(a):
 def status(a):
     client = _client(a.scheduler)
     if a.job:
-        return _print_job(client.job(a.job))
+        _print_job(client.job(a.job))
+        return _say_waiting(client, a.job)
     s = client.status()
     if s.get("group"):
         print("group %s (%s)" % (s["group"]["name"], s["group"]["id"]))
@@ -815,6 +896,17 @@ def config(a):
     for name, rule in policy.GIVE_BACK.items():
         print("  %-15s %s" % (name, (rule.__doc__ or "").strip().splitlines()[0]))
     print("A running agent picks up a change within a few seconds.")
+
+
+def _sandbox_args(p):
+    """submit and pytest: which sandbox, or none."""
+    p.add_argument("--vm", metavar="IMAGE", help="the sandbox each piece runs in: a Tart image, e.g. "
+                   "ghcr.io/cirruslabs/macos-sequoia-base:latest (default: a throwaway Linux VM)")
+    p.add_argument("--vm-insecure", action="store_true", help="pull --vm over plain HTTP (a registry on your LAN)")
+    p.add_argument("--vm-guest", choices=["darwin", "linux"],
+                   help="what the --vm image runs (default: guessed from its name; macOS VMs are limited to 2 a Mac)")
+    p.add_argument("--direct", action="store_true",
+                   help="run on the machine itself, outside a sandbox, where its owner allows that")
 
 
 def main(argv=None):
@@ -905,6 +997,10 @@ def main(argv=None):
         p = sub.add_parser(mode, help=text)
         p.set_defaults(run=set_mode, mode=mode)
 
+    p = sub.add_parser("sandbox", help="get this Mac ready to run work in a sandbox (installs Tart)")
+    p.add_argument("--yes", action="store_true", help="install Tart without asking")
+    p.set_defaults(run=set_up_sandbox)
+
     p = sub.add_parser("leave", help="stop the agent and no longer start it at login")
     p.set_defaults(run=leave)
 
@@ -921,21 +1017,19 @@ def main(argv=None):
     p.add_argument("--scheduler")
     p.add_argument("--name", default="job")
     p.add_argument("--cmd", action="append", default=[], help="one piece of work; repeat for more")
-    p.add_argument("--cwd", help="folder to run in (must exist on the Mac that runs it)")
-    p.add_argument("--need-gb", type=float, help="memory one piece needs (default 1; with --vm 4, the VM's size)")
-    p.add_argument("--cores", type=int, help="cores one piece needs (default 1; with --vm 2, the VM's size)")
+    p.add_argument("--cwd", help="your project's folder, sent along (with --direct and no --ship: a folder on "
+                   "the machine that runs it)")
+    p.add_argument("--need-gb", type=float, help="memory one piece needs (default: Linux 2, macOS 4, --direct 1)")
+    p.add_argument("--cores", type=int, help="cores one piece needs (default 2; with --direct 1)")
     p.add_argument("--est-s", type=float, default=60, help="roughly how long one piece takes")
-    p.add_argument("--vm", metavar="IMAGE", help="run each piece in a throwaway Tart VM of this image, e.g. "
-                   "ghcr.io/cirruslabs/macos-sequoia-base:latest or a local VM's name")
-    p.add_argument("--vm-insecure", action="store_true", help="pull --vm over plain HTTP (a registry on your LAN)")
-    p.add_argument("--vm-guest", choices=["darwin", "linux"],
-                   help="what the --vm image runs (default: guessed from its name; macOS VMs are limited to 2 a Mac)")
+    _sandbox_args(p)
     p.add_argument("--results", metavar="DIR", help="with --wait: download what pieces wrote to $SPAREPOOL_OUT")
     p.add_argument("--limit-s", type=float, default=0, help="stop a piece as failed after this long (0: no limit)")
     p.add_argument("--ship", action="store_true",
                    help="send the project at --cwd (its git-tracked files, as they are now) so any Mac can run it")
     p.add_argument("--setup", help="with --ship: a command each Mac runs once in its copy before any piece")
-    p.add_argument("--os", default="any", help="the system it must run on: any (default), here, darwin, win32, linux")
+    p.add_argument("--os", default="any", help="the system it must run on: any (default: Linux), here, darwin (a macOS "
+                   "sandbox), linux, win32 (no sandbox there yet)")
     p.add_argument("--full-speed", action="store_true", help="only where the owner is away, never behind them")
     p.add_argument("--wait", action="store_true", help="wait for the job and print how it went")
     p.add_argument("--retries", type=int, default=0,
@@ -944,22 +1038,25 @@ def main(argv=None):
 
     p = sub.add_parser("pytest", help="give the pool a test suite, cut into pieces")
     p.add_argument("paths", nargs="*", help="test folders or files, relative to --cwd (default: tests)")
-    p.add_argument("--cwd", default=".", help="the project folder (must exist on every Mac that runs a piece)")
+    p.add_argument("--cwd", default=".", help="the project folder, sent along (with --direct: only with --ship)")
     p.add_argument("--python", default="python3", help="the Python that has pytest and the project's libraries")
     p.add_argument("--pytest-args", default="", help='extra arguments for every piece, e.g. "--timeout=600"')
     p.add_argument("--junit", help="junit.xml from an earlier run, for how long each file takes")
-    p.add_argument("--target-s", type=float, default=60,
-                   help="group short test files into pieces about this long (0: one file per piece)")
+    p.add_argument("--target-s", type=float,
+                   help="group short test files into pieces about this long (default 240; with --direct 60; 0: one "
+                        "file per piece)")
     p.add_argument("--limit-s", type=float, default=0,
                    help="stop a piece as hung after this long (0: five times its expected length, at least 600)")
     p.add_argument("--ship", action="store_true",
                    help="send the project (its git-tracked files, as they are now) so any Mac can run it; "
                         "then --python is a path inside the project or a command every Mac has")
     p.add_argument("--setup", help="with --ship: a command each Mac runs once in its copy before any piece")
-    p.add_argument("--need-gb", type=float, default=1.0)
-    p.add_argument("--cores", type=int, default=1)
+    p.add_argument("--need-gb", type=float, help="memory one piece needs (default: Linux 2, macOS 4, --direct 1)")
+    p.add_argument("--cores", type=int, help="cores one piece needs (default 2; with --direct 1)")
+    _sandbox_args(p)
     p.add_argument("--results", metavar="DIR", help="with --wait: download what pieces wrote to $SPAREPOOL_OUT")
-    p.add_argument("--os", default="here", help="the system it must run on: here (default), any, darwin, win32, linux")
+    p.add_argument("--os", help="the system it must run on: linux (default; with --direct, here), darwin (a macOS "
+                   "sandbox), here, any, win32 (no sandbox there yet)")
     p.add_argument("--full-speed", action="store_true", help="only where the owner is away, never behind them")
     p.add_argument("--scheduler")
     p.add_argument("--name")

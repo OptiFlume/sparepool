@@ -27,11 +27,11 @@ sparepool key add kitchen-air
 On the new Mac:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/OptiFlume/sparepool/main/install.py | python3 - join CODE --lend --vm-slots 1
+curl -fsSL https://raw.githubusercontent.com/OptiFlume/sparepool/main/install.py | python3 - join CODE --lend
 ```
 
 That installs sparepool, joins, starts it at every login and lends at once.
-Drop `--lend` to only watch first; drop `--vm-slots 1` if it should run no VMs.
+Drop `--lend` to only watch first.
 
 - `sparepool pause` hands everything back now; `sparepool lend` lends again.
 - `sparepool leave` takes the Mac out (and `sparepool key remove kitchen-air` on
@@ -40,12 +40,17 @@ Drop `--lend` to only watch first; drop `--vm-slots 1` if it should run no VMs.
 ## 3. Tart on the Macs that run VMs
 
 ```sh
-brew install cirruslabs/cli/tart
+sparepool sandbox
 ```
 
-A Mac with `vm_slots` above 0 and Tart offers VM room. A registry image
-(`ghcr.io/cirruslabs/...`) is pulled there the first time; a local VM (one you
-built with `tart clone` and set up by hand) goes only to the Macs that have it.
+That installs Tart, fetches the Linux image and keeps a copy of it with pytest
+already in, so runs start sooner. Run it again now and then: that brings the
+copy up to date. A Mac with Tart offers VM room
+(`sparepool config vm_slots=0` turns that off). A registry image
+(`ghcr.io/cirruslabs/...`) is pulled there the first time. A local VM (one you
+built with `tart clone` and set up by hand) goes only to the Macs that have it,
+and only if their owner says so (`sparepool config vm_local=1`): whoever sends
+work can read what is inside it.
 
 ## 4. Send work
 
@@ -60,8 +65,8 @@ sparepool submit --vm ghcr.io/cirruslabs/macos-sequoia-base:latest --ship \
 sparepool submit --vm my-ready-image --ship --need-gb 8 --cores 4 \
     --cmd "./ci/run.sh part-1" --cmd "./ci/run.sh part-2" --wait --results ./out
 
-# A Python suite cut into pieces, on the Macs themselves (no VM):
-sparepool pytest --ship --wait
+# A Python suite cut into pieces, each in a fresh Linux VM:
+sparepool pytest --wait
 
 sparepool status                  # the Macs, what each offers, the jobs
 sparepool results JOB --to ./out  # results of a job you did not wait for

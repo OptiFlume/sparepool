@@ -50,6 +50,7 @@ create table if not exists pieces (
   os text,                       -- the system it must run on (darwin, win32, linux); null = any
   full_speed integer default 0,  -- 1: only on a machine whose owner is away, never behind the owner
   vm text,                       -- JSON {"image", "cpu", "memory_gb"}: run inside a throwaway VM of this image; null = no VM
+  direct integer default 0,      -- 1: its sender asked for it to run on the machine itself, outside a sandbox
   state text,                    -- waiting, running, ok, failed
   agent text, lease_until real,
   cut_offs integer default 0,    -- times a Mac took its room back mid-run
@@ -151,7 +152,7 @@ class ReadyQueue:
     machines a piece failed or went silent on, because those take it last. A
     job's pieces mostly share one shape, so looks still grow with jobs, not pieces.
     """
-    COLUMNS = "rowid, id, os, full_speed, need_gb, need_cores, est_s, grp, vm, job, avoid"
+    COLUMNS = "rowid, id, os, full_speed, need_gb, need_cores, est_s, grp, vm, direct, job, avoid"
 
     def __init__(self, rows=(), group=""):
         self.shapes, self.size, self.group = {}, 0, group
@@ -161,7 +162,7 @@ class ReadyQueue:
     @staticmethod
     def shape(row):
         return (row.get("job"), row["os"], int(row["full_speed"] or 0), row["need_gb"], row["need_cores"],
-                row.get("vm"), row.get("avoid"))
+                row.get("vm"), int(row.get("direct") or 0), row.get("avoid"))
 
     def add(self, row):
         heapq.heappush(self.shapes.setdefault(self.shape(row), []), (-row["est_s"], row["rowid"], row["id"]))
@@ -170,11 +171,11 @@ class ReadyQueue:
     def tops(self):
         """The longest waiting piece of each shape, oldest first, as the placement rule reads pieces."""
         out = []
-        for (job, os_name, full_speed, need_gb, need_cores, vm, avoid), heap in self.shapes.items():
+        for (job, os_name, full_speed, need_gb, need_cores, vm, direct, avoid), heap in self.shapes.items():
             neg_est, rowid, piece_id = heap[0]
             out.append({"id": piece_id, "est_s": -neg_est, "os": os_name, "full_speed": full_speed,
                         "need_gb": need_gb, "need_cores": need_cores, "rowid": rowid, "grp": self.group,
-                        "vm": vm, "job": job, "avoid": avoid})
+                        "vm": vm, "direct": direct, "job": job, "avoid": avoid})
         return sorted(out, key=lambda p: p["rowid"])      # ties between equal lengths go to the older piece
 
     def take(self, piece):
@@ -250,6 +251,7 @@ class Store:
         have = {row[1] for row in self._db.execute("pragma table_info(pieces)")}
         for column, kind in (("limit_s", "real"), ("os", "text"), ("full_speed", "integer default 0"),
                              ("vm", "text"), ("results", "integer"), ("failures", "integer default 0"),
+                             ("direct", "integer default 0"),
                              ("avoid", "text default null"), ("est_known", "integer default 0"),
                              ("started", "real default null"), ("copy_agent", "text default null"),
                              ("copy_lease", "real default null"), ("copy_started", "real default null"),
@@ -641,7 +643,8 @@ class Store:
 
     def add_job(self, name, pieces, bundle=None, setup=None, group=HOME, retries=0):
         """`pieces` is a list of {"cmd", and optionally "cwd", "need_gb", "need_cores", "est_s", "limit_s",
-        "os" (the system it must run on), "full_speed" (true: only where the owner is away), "timed" (true:
+        "os" (the system it must run on), "full_speed" (true: only where the owner is away), "direct" (true: the
+        sender asks for it to run on the machine itself, outside a sandbox), "timed" (true:
         est_s was measured, as the pytest adapter's times are)}.
 
         `retries`: how many more times a piece that fails is run, each time on a machine it has not
@@ -658,7 +661,7 @@ class Store:
                  float(p.get("need_gb", 1)), int(p.get("need_cores", 1)), float(p.get("est_s", 60)),
                  float(p["limit_s"]) if p.get("limit_s") else None,
                  p.get("os") or None, 1 if p.get("full_speed") else 0, _vm_text(p.get("vm")),
-                 1 if p.get("timed") else 0, group)
+                 1 if p.get("timed") else 0, group, 1 if p.get("direct") else 0)
                 for i, p in enumerate(pieces)]
         with self._change():
             ready = self.ready()
@@ -668,7 +671,8 @@ class Store:
                              " values (?,?,?,?,?,?,?)", (job, name, time.time(), bundle, setup, retries, group))
             self._db.executemany(
                 "insert into pieces (id, job, idx, cmd, cwd, need_gb, need_cores, est_s, limit_s, os,"
-                " full_speed, vm, est_known, grp, state) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'waiting')", rows)
+                " full_speed, vm, est_known, grp, direct, state)"
+                " values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'waiting')", rows)
             added = self._rows("select %s from pieces where job=? order by rowid" % ReadyQueue.COLUMNS, (job,))
         for row in added:
             ready.add(row)

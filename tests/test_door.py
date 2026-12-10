@@ -121,8 +121,8 @@ class JoinThroughTheCommands(Commands):
         # memory and no core back for this machine's owner, and ask for no core
         # of its own, since a busy runner can have none idle at all.
         with open(os.path.join(air, "config.json"), "w") as f:
-            json.dump({"reserve_share": 0, "reserve_min_gb": 0, "spare_cores": 0}, f)
-        job = self.run_cmd(owner, "submit", "--scheduler", url, "--cmd", "echo from-the-air",
+            json.dump({"reserve_share": 0, "reserve_min_gb": 0, "spare_cores": 0, "allow_direct": 1}, f)
+        job = self.run_cmd(owner, "submit", "--scheduler", url, "--cmd", "echo from-the-air", "--direct",
                            "--need-gb", "0.05", "--cores", "0").stdout.strip()
         self.start(air, "agent")
         self.until(lambda: "watching" in self.run_cmd(owner, "status", "--scheduler", url).stdout)
@@ -185,8 +185,8 @@ class JoinAHostedGroup(Commands):
         self.assertNotIn("our-macs", self.run_cmd(coordinator, "status", "--scheduler", url).stdout)
 
         with open(os.path.join(air, "config.json"), "w") as f:
-            json.dump({"reserve_share": 0, "reserve_min_gb": 0, "spare_cores": 0}, f)
-        job = self.run_cmd(studio, "submit", "--cmd", "echo from-the-air", "--need-gb", "0.05",
+            json.dump({"reserve_share": 0, "reserve_min_gb": 0, "spare_cores": 0, "allow_direct": 1}, f)
+        job = self.run_cmd(studio, "submit", "--cmd", "echo from-the-air", "--direct", "--need-gb", "0.05",
                            "--cores", "0").stdout.strip()          # a busy runner may have no idle core
         self.run_cmd(air, "lend")
         self.start(air, "agent")

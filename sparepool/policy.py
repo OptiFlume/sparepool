@@ -25,7 +25,9 @@ DEFAULTS = {
     "cool_down_s": 60.0,      # after giving room back, wait this long before asking for more work
     "lend_on_battery": 0,     # 1: a laptop lends on battery too; 0: only on mains power
     "max_heat": 1,            # lend up to this heat (0 nominal, 1 fair, 2 serious); above it, work freezes
-    "vm_slots": 0,            # VM pieces this Mac may run at once (0: none; at most 2 macOS VMs run on a Mac)
+    "vm_slots": 2,            # sandboxed (VM) pieces this Mac may run at once, if it has Tart (0: none)
+    "vm_local": 0,            # 1: senders may also name one of this Mac's own VMs, with whatever is inside it
+    "allow_direct": 0,        # 1: work may run on this machine itself, outside a sandbox, if its sender asks
     "results_mb": 200,        # the most a piece may send back from $SPAREPOOL_OUT
     # For pools with people you do not know (`sparepool join CODE --strangers` sets all three):
     "only_vm": 0,             # 1: run work only inside a throwaway VM, cut off from this home's network
@@ -294,6 +296,21 @@ def strangers_offer():
             "vm_registries": [r.strip() for r in settings["vm_registries"].split(",") if r.strip()]}
 
 
+def may_run_directly(piece, offer, machine):
+    """May this piece, which asks for no sandbox, run on the machine itself?
+
+    The sandbox is the rule. Running directly needs the owner's yes every time
+    (offer["direct"], `sparepool config allow_direct=1`): a direct run can read
+    their files, and sparepool cannot yet tell their own work from a friend's.
+    It also needs a reason: the sender asked (piece["direct"]), or the work must
+    run on Windows, which has no sandbox here. Strangers' work never gets this
+    far: only_vm refuses it first.
+    """
+    if not offer.get("direct"):
+        return False
+    return bool(piece.get("direct")) or piece.get("os") == "win32"
+
+
 def suits(piece, offer, machine):
     """Can this machine run this piece now? Its system must match, full-speed work needs the owner away,
     and a VM piece needs a free VM slot and its image (or an image in a registry, which it can pull)."""
@@ -303,6 +320,8 @@ def suits(piece, offer, machine):
         return False
     if offer.get("only_vm") and (not piece.get("vm") or piece.get("setup")):
         return False                       # others' work only inside a VM, and no setup on the Mac itself
+    if not piece.get("vm") and not may_run_directly(piece, offer, machine):
+        return False
     if piece.get("vm"):
         spec = json.loads(piece["vm"]) if isinstance(piece["vm"], str) else piece["vm"]
         if offer.get("vm_slots", 0) < 1:

@@ -16,7 +16,7 @@ seconds of work.
 
 ```sh
 python3 -m pytest -q --junitxml=junit.xml           # once, locally: how long each file takes
-sparepool pytest --ship --python python3 --junit junit.xml --target-s 60 --wait
+sparepool pytest --direct --ship --python python3 --junit junit.xml --target-s 60 --wait
 ```
 
 What it printed (with `--target-s 4` for the small test project):
@@ -45,7 +45,7 @@ One piece per browser. A Mac runs real WebKit, the engine of Safari.
 
 ```sh
 P='export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH";'
-sparepool submit --ship --cwd . --os darwin --name e2e --need-gb 2 --cores 2 \
+sparepool submit --ship --cwd . --direct --os darwin --name e2e --need-gb 2 --cores 2 \
   --setup "$P npm ci && npx playwright install chromium firefox webkit" \
   --cmd "$P PLAYWRIGHT_JUNIT_OUTPUT_NAME=\"\$SPAREPOOL_OUT/chromium.xml\" npx playwright test --project=chromium --reporter=junit" \
   --cmd "$P PLAYWRIGHT_JUNIT_OUTPUT_NAME=\"\$SPAREPOOL_OUT/firefox.xml\" npx playwright test --project=firefox --reporter=junit" \
@@ -63,8 +63,7 @@ sparepool submit --ship --cwd . --os darwin --name e2e --need-gb 2 --cores 2 \
 
 **Not run here:** it starts Tart VMs, which this test did not do.
 
-Each piece runs in a throwaway VM of one macOS version, on a Mac whose owner
-turned VMs on (`sparepool config vm_slots=1`) and has Tart.
+Each piece runs in a throwaway VM of one macOS version, on a Mac that has Tart.
 
 ```sh
 for os in sonoma sequoia tahoe; do

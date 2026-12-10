@@ -20,8 +20,8 @@ freezes, slows and ends it along with the piece.
 
 Apple's licence lets a Mac run at most two macOS VMs at once, for software
 development and testing, on a Mac its owner owns or controls. A Mac offers a
-VM only if its owner turned VMs on (`sparepool config vm_slots=1`), and never
-past two running macOS VMs, counting the ones other tools started.
+VM only if it has Tart (and vm_slots is not 0), and never past two running
+macOS VMs, counting the ones other tools started.
 """
 import json
 import os
@@ -32,6 +32,8 @@ import signal
 import subprocess
 import sys
 import time
+
+from . import sandbox
 
 MACOS_LIMIT = 2                  # macOS VMs a Mac may run at once (Apple's licence, and Virtualization.framework)
 BOOT_S = 300                     # how long a clone may take to answer through its guest agent
@@ -196,6 +198,52 @@ def sweep(agent, log=print):
             gone.append(vm["Name"])
             log("removed a VM left from an earlier run:", vm["Name"])
     return gone
+
+
+# --- the ready-made Linux VM -----------------------------------------------
+
+def ready():
+    """The VM this Mac keeps ready for the usual sandbox, or None when it has none (yet)."""
+    name = sandbox.ready_name()
+    return name if os.path.isdir(os.path.join(tart_home(), "vms", name)) else None
+
+
+def make_ready():
+    """Make that VM from the Linux image, replacing any earlier one. Returns why it could not, or ""."""
+    path, name = tart(), sandbox.ready_name()
+    making = name.replace("-ready-", "-making-")          # takes its real name only once it is finished
+    proc = None
+    _run([path, "stop", "--timeout", "0", making])
+    _run([path, "delete", making])
+    try:
+        done = _run([path, "clone", sandbox.IMAGES["linux"], making], timeout=6 * 3600)
+        if done.returncode != 0:
+            return (done.stderr or done.stdout).strip()[-500:] or "Tart could not copy the image"
+        _run([path, "set", making, "--cpu", "2", "--memory", "2048"])
+        proc = subprocess.Popen([path, "run", "--no-graphics", "--no-audio", "--no-clipboard", making],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + BOOT_S
+        while _run([path, "exec", making, "true"], timeout=20).returncode != 0:
+            if proc.poll() is not None or time.time() > deadline:
+                return "the Linux VM did not start"
+            time.sleep(1)
+        done = _run([path, "exec", making, "/bin/bash", "-lc", sandbox.MAKE_READY], timeout=1800)
+        if done.returncode != 0:
+            return (done.stderr or done.stdout).strip()[-500:] or "its setup failed"
+        _run([path, "stop", "--timeout", "30", making], timeout=60)
+        proc.wait(30)
+        for old in os.listdir(os.path.join(tart_home(), "vms")):
+            if re.fullmatch(r"sparepool-ready-[0-9a-f]{12}", old):
+                _run([path, "delete", old], timeout=120)
+        done = _run([path, "rename", making, name])
+        return "" if done.returncode == 0 else (done.stderr or done.stdout).strip()[-500:] or "Tart could not name it"
+    except subprocess.TimeoutExpired:
+        return "the Linux VM did not stop"
+    finally:
+        if proc and proc.poll() is None:
+            _run([path, "stop", "--timeout", "0", making])
+            proc.kill()
+        _run([path, "delete", making])
 
 
 # --- the VM's own process -------------------------------------------------
@@ -398,7 +446,10 @@ def drive(spec_path):
     try:
         args = [path, "clone", spec["image"], name] + (["--insecure"] if spec.get("insecure") else [])
         _say("cloning %s" % spec["image"])
-        done = _run(args, timeout=6 * 3600)                # a remote image may need pulling first
+        made = ready() if spec["image"] == sandbox.IMAGES["linux"] else None
+        done = made and _run([path, "clone", made, name], timeout=600)
+        if not done or done.returncode != 0:               # none, or it was being replaced: the image itself
+            done = _run(args, timeout=6 * 3600)            # a remote image may need pulling first
         if done.returncode != 0:
             return _failed(spec_path, "could not clone %s: %s" % (
                 spec["image"], (done.stderr or done.stdout).strip()[-500:]))
@@ -438,7 +489,7 @@ def drive(spec_path):
             if time.time() > deadline:
                 return _failed(spec_path, "the VM's guest agent did not answer in %d s (does the image have"
                                " the Tart Guest Agent?)" % BOOT_S)
-            time.sleep(3)
+            time.sleep(1)
         shell = "/bin/bash" if os_name == "linux" else "/bin/zsh"
         script = guest_script(os_name, bool(spec.get("work")), spec.get("cwd") or "", spec["cmd"])
         _say("running")

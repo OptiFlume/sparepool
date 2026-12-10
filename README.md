@@ -79,8 +79,8 @@ there. A
 new machine only **watches** at first: it reports what it could lend and runs
 nothing. It starts lending only when its own owner runs `sparepool lend`.
 
-On your own machines, install, join and lend in one line (add `--vm-slots 1` to
-let it run VM pieces):
+On your own machines, install, join and lend in one line, then run `sparepool
+sandbox` there so it can run work in a sandbox:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/OptiFlume/sparepool/main/install.py | python3 - join CODE --lend
@@ -92,8 +92,8 @@ Leaving is one line too: `sparepool leave`.
 
 ```sh
 cd ~/code/myproject
-sparepool pytest --ship --wait                                  # machines on the same system as this one
-sparepool submit --ship --os any --wait --cmd "python3 -m unittest"   # any machine, Windows too
+sparepool pytest --wait                                       # each piece in a throwaway Linux VM
+sparepool submit --ship --wait --cmd "python3 -m unittest"    # the same, for any command
 sparepool status                    # your machines, and what each is doing
 ```
 
@@ -154,7 +154,8 @@ python3 -m sparepool selftest            # prove this machine's layer works
 python3 -m sparepool capacity            # what this Mac could lend right now
 python3 -m sparepool serve               # terminal 1: the scheduler
 python3 -m sparepool agent               # terminal 2: lend this Mac's spare room
-python3 -m sparepool submit --wait \
+python3 -m sparepool config allow_direct=1   # this Mac may run your own work without a sandbox
+python3 -m sparepool submit --direct --wait \
     --cmd "echo one" --cmd "echo two"    # terminal 3: a job of two pieces
 python3 -m sparepool status
 ```
@@ -244,22 +245,29 @@ The rule is `key_may` in `policy.py`.
 ## Run a test suite through it
 
 ```sh
-python3 -m sparepool pytest --cwd ~/code/myproject --python ~/code/myproject/.venv/bin/python --wait
+python3 -m sparepool pytest --cwd ~/code/myproject --wait
 ```
 
-This cuts the suite into pieces by test file. Short files are grouped so a
-piece lasts about a minute (`--target-s`), because every piece pays to start
-Python and load the project again; a file longer than that is a piece by
+This sends the project along and runs each piece in a throwaway Linux VM,
+where it installs the project and its `requirements.txt` first, and pytest too
+on a Mac that has not run `sparepool sandbox`. `--setup "..."` runs your own
+command instead. To run on the machines
+themselves: `--direct --python ~/code/myproject/.venv/bin/python`.
+
+It cuts the suite into pieces by test file. Short files are grouped so a
+piece lasts about four minutes, or one with `--direct` (`--target-s`), because
+every piece pays to get ready again; a file longer than that is a piece by
 itself. Give `--junit report.xml` from an earlier run so it knows how long
 each file takes. The summary shows what failed, the slowest pieces and how
 much memory each piece held.
 
 ## Run work on a Mac that does not have the project
 
-Add `--ship` and the job carries the project with it:
+In a sandbox the project always travels with the job. With `--direct`, add
+`--ship` and it does too:
 
 ```sh
-python3 -m sparepool pytest --cwd ~/code/myproject --ship \
+python3 -m sparepool pytest --direct --cwd ~/code/myproject --ship \
     --setup "python3 -m venv .venv && .venv/bin/pip install -q -r requirements.txt" \
     --python .venv/bin/python --wait
 ```
@@ -286,11 +294,15 @@ The last five copies are kept on each Mac; older ones are removed.
 ```sh
 python3 -m sparepool submit --os win32 --cmd "..."     # only on Windows
 python3 -m sparepool pytest --cwd . --full-speed       # only where the owner is away
+python3 -m sparepool submit --direct --cmd "..."       # on the machine itself, no sandbox
 ```
 
-- `--os`: the system a piece must run on (`darwin`, `win32`, `linux`), `here`
-  for this machine's, or `any`. A test suite defaults to `here`; other jobs to
-  `any`.
+- `--os`: the system a piece must run on. Left out, or `linux` or `any`: a
+  Linux sandbox. `darwin`: a macOS one (about 33 GB the first time, and at
+  most two at once on a Mac). `win32`: a Windows PC, which has no sandbox yet,
+  so its owner must allow direct work. `here`: this machine's system.
+- `--direct`: no sandbox. It goes only to machines whose owner ran
+  `sparepool config allow_direct=1`, because it can read their files.
 - `--full-speed`: for work whose result depends on speed, such as tests with
   tight timings. It goes only to a machine whose owner is away, runs in front
   rather than behind, and is handed back to run elsewhere if the owner
@@ -298,7 +310,9 @@ python3 -m sparepool pytest --cwd . --full-speed       # only where the owner is
 
 ## Run each piece in a throwaway VM
 
-A piece can run inside a fresh [Tart](https://tart.run) virtual machine on the
+Work runs in a throwaway Linux VM unless its sender says otherwise. A Mac gets
+ready for that with `sparepool sandbox`. To choose another image, a piece can
+run inside any fresh [Tart](https://tart.run) virtual machine on the
 Mac that takes it, instead of on the Mac itself:
 
 ```sh
@@ -310,13 +324,12 @@ sparepool submit --vm ghcr.io/cirruslabs/macos-sequoia-base:latest --ship --cwd 
   pulled once and kept), the clone boots with no window, the project is copied
   in, the command runs through Tart's guest agent, and the clone is stopped and
   deleted whatever happened. Nothing it does reaches the Mac's own files.
-- **Which Macs:** only those whose owner turned VMs on
-  (`sparepool config vm_slots=1`, or `sparepool join CODE --vm-slots 1`), that
-  have Tart (`brew install cirruslabs/cli/tart`), and that have the image: a
-  registry image (`ghcr.io/...`) can be pulled anywhere, a local VM's name only
-  goes to the Macs that have it.
-- **Size:** `--need-gb` and `--cores` are the VM's memory and cores (4 GB and 2
-  by default with `--vm`). The VM is frozen, slowed and stopped like any other
+- **Which Macs:** those that have Tart (`sparepool sandbox` installs it; `sparepool
+  config vm_slots=0` offers no VMs) and can get the image: a registry image
+  (`ghcr.io/...`) can be pulled anywhere, a local VM's name only goes to the
+  Macs that have it and whose owner allows that (`sparepool config vm_local=1`).
+- **Size:** `--need-gb` and `--cores` are the VM's memory and cores (by default
+  2 GB and 2 cores, or 4 GB and 2 with `--vm`). The VM is frozen, slowed and stopped like any other
   piece when the owner needs the room.
 - **Apple's licence** lets a Mac run at most two macOS VMs at once, for
   development and testing, on a Mac its owner owns or controls. sparepool
@@ -373,6 +386,7 @@ Each file is one part, and each part can be replaced without touching the rest.
 | File | What it is | What could replace it |
 | --- | --- | --- |
 | `sparepool/policy.py` | **The rules**: what counts as spare, what to offer, which piece goes where, when to give room back. Numbers and the give-back rule are settings | More rules; later, a forecast per Mac |
+| `sparepool/sandbox.py` | Which sandbox a run gets, what a test suite needs inside it, and why a waiting run waits | Another kind of sandbox |
 | `sparepool/hosts/` | **One file per system**: `mac.py` and `windows.py` read memory, processors, the owner's last key press, power and heat, and hold a piece (a process group on macOS, a Job Object on Windows) | `linux.py` |
 | `sparepool/capacity.py`, `sparepool/runner.py` | The same on every system: a reading, and one piece held, watched, frozen and ended | A stronger box (another user, a virtual machine), for work you did not write |
 | `sparepool/scheduler.py` | Groups, jobs, pieces, leases and keys in one SQLite file written ahead to a log (WAL), each group's waiting pieces also in memory by shape, behind a small HTTPS door that checks each key and keeps each group within its limits | Several schedulers, each owning a slice; other stores |
@@ -502,9 +516,9 @@ runs `sparepool selftest` and the whole suite on macOS and on Windows.
 - **Proof on a Windows PC in use.** `sparepool selftest` passes on GitHub's
   Windows machines on every pull request, but no Windows PC has yet lent while
   its owner worked on it.
-- **A stronger box for every piece.** A piece without `--vm` runs as the
-  machine's user and can read their files. VM pieces are the stronger box,
-  for Macs with Tart; a separate user account for the rest.
+- **A sandbox on Windows.** Until there is one, a PC runs work as its user,
+  who must allow it. Also, a sandbox can still reach the home network it runs
+  on, except when lending to strangers.
 - A machine that cannot set a project up still takes its pieces and fails them,
   where it should leave them for another machine.
 - Pieces ask for more memory than they use (1 GB asked, 0.14 GB typical in

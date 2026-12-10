@@ -37,6 +37,10 @@ These hold for every recipe.
   of the command, for example
   `export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH";`.
   Every recipe that needs it has it.
+- **`--direct`.** Work runs in a throwaway Linux VM unless it says otherwise.
+  Recipes that use something on the machine itself (Docker, Xcode, a model)
+  say `--direct`, and go only to machines whose owner allows that:
+  `sparepool config allow_direct=1` there.
 - **`--os darwin`.** `submit` sends a piece to any system unless told, and a
   Windows PC runs pieces with `cmd.exe`. These commands are written for a Mac's
   `sh`, so they say `--os darwin`. Where a recipe has a Windows version, it says

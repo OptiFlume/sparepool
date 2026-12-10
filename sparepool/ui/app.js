@@ -228,7 +228,7 @@ async function showJob(id) {
         (piece.attempts || []).length > 1 && "runs: " + piece.attempts.map(runWords).join(", then ")]
         .filter(Boolean).join("; ");
       const command = el("td");
-      command.append(el("code", piece.cmd));
+      command.append(el("code", piece.cmd.split(" && : ready && ").pop()));
       if (piece.output && piece.output.trim()) {
         const details = el("details");
         details.open = openOutput.has(piece.id);
